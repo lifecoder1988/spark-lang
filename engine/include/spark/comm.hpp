@@ -48,4 +48,7 @@ public:
 
 std::unique_ptr<Communicator> create_communicator(const TopologyConfig& topo);
 
+// Cross-rank verification via Communicator::all_gather_bytes_host; throws on any rank hash mismatch.
+void verify_cluster_consistency(Communicator& comm, uint64_t config_hash);
+
 }  // namespace spark

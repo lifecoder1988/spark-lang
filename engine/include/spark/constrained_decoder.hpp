@@ -5,6 +5,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include "spark/json_lite.hpp"
@@ -19,6 +20,7 @@ struct VocabByteIndex {
     std::vector<std::string> token_bytes;
     std::vector<uint8_t> is_special;
     std::vector<uint8_t> is_plain_utf8_str_safe;  // Safe inside unconstrained JSON string (no ", \, or < 0x20, valid UTF-8)
+    std::vector<uint16_t> utf8_char_len;          // Number of UTF-8 codepoints in token_bytes[id] (for fast maxLength checks)
     std::array<std::vector<int32_t>, 256> by_first_byte;
 
     static std::shared_ptr<VocabByteIndex> build(const Tokenizer& tokenizer, int model_vocab_size);
@@ -84,6 +86,7 @@ private:
 
     struct PropSpec {
         std::string name;
+        std::string escaped_name;  // Precomputed json_escape(name) (zero per-byte heap allocs in PDA)
         int node_id = -1;
         bool required = false;
     };
@@ -124,7 +127,7 @@ private:
         int node_id = 0;
         uint8_t sub = 0;         // Sub-state inside FrameKind
         uint8_t utf8_rem = 0;    // Remaining UTF-8 continuation bytes inside String/ObjectKey
-        uint16_t count = 0;      // String char length / array item count / literal offset
+        uint32_t count = 0;      // String char length / array item count / literal offset (no 65K wrap!)
         uint64_t seen_mask = 0;  // Seen property bitmask for props[0..63]
         int16_t matched_prop = -1;
         std::string key_buf;     // Current key buffer in Object::InKey or String::enum check
@@ -146,12 +149,15 @@ private:
     int compile_node(const JsonValue& node,
                      const JsonValue& root_doc,
                      int depth,
+                     std::unordered_map<const JsonValue*, int>& ref_memo,
                      std::string* err);
     const JsonValue* resolve_ref(const std::string& ref, const JsonValue& root_doc) const;
 
     void step_byte_state(const PdaState& st, uint8_t b, std::vector<PdaState>& out) const;
     bool step_bytes_all(const std::vector<PdaState>& cur, std::string_view bytes, std::vector<PdaState>& next) const;
-    bool is_pure_unconstrained_string_state() const;
+    // Returns max additional plain-UTF8 characters allowed via O(1) fast path:
+    //  -1 = fast path not applicable, 0 = unbounded plain UTF-8 string/key allowed, >0 = bounded by returned char budget.
+    int fast_plain_string_char_budget() const;
 
     std::vector<SchemaNode> nodes_;
     int root_node_ = 0;

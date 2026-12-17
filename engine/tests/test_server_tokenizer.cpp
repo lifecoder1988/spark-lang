@@ -547,9 +547,50 @@ int test_http_sse_loopback(const std::string& tok_path) {
         }
     }
 
+    // 7. HTTP request smuggling & malformed chunk hardening regressions
+    {
+        // Whitespace before colon (RFC 9112 §5.1) -> 400
+        std::string sm1 = tcp_exchange(port, {"GET /health HTTP/1.1\r\nHost : localhost\r\n\r\n"});
+        if (sm1.find("400 Bad Request") == std::string::npos) {
+            std::cerr << "FAIL: whitespace before header colon was not rejected:\n" << sm1 << "\n";
+            rc = 1;
+        }
+        // Unsupported/compound Transfer-Encoding -> 501
+        std::string sm2 = tcp_exchange(port, {"POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n"});
+        if (sm2.find("501 Not Implemented") == std::string::npos) {
+            std::cerr << "FAIL: compound Transfer-Encoding was not rejected:\n" << sm2 << "\n";
+            rc = 1;
+        }
+        // Negative/0x chunk size -> 400
+        std::string sm3 = tcp_exchange(port, {"POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n0x4\r\ntest\r\n0\r\n\r\n"});
+        if (sm3.find("400 Bad Request") == std::string::npos) {
+            std::cerr << "FAIL: 0x chunk size was not rejected:\n" << sm3 << "\n";
+            rc = 1;
+        }
+    }
+
+    // 8. JsonParser safety regressions (out-of-range double as_int, lone surrogate rewind)
+    {
+        JsonValue v;
+        if (!JsonParser::parse("{\"big\":1e30,\"s\":\"\\uD800\\u0041\"}", v)) {
+            std::cerr << "FAIL: valid JSON with big double & lone surrogate failed to parse\n";
+            rc = 1;
+        } else {
+            if (v.find("big")->as_int(-7) != -7) {
+                std::cerr << "FAIL: out-of-range double as_int did not return safe default\n";
+                rc = 1;
+            }
+            const std::string& sv = v.find("s")->str_val;
+            if (sv.empty() || sv.back() != 'A') {
+                std::cerr << "FAIL: lone high surrogate swallowed following \\u0041 ('A')\n";
+                rc = 1;
+            }
+        }
+    }
+
     srv.request_stop();
     srv_th.join();
-    if (rc == 0) std::cout << "[PASS] test_http_sse_loopback (split-TCP, SSE, chunked, /ready, /metrics, 400 validation, graceful stop)\n";
+    if (rc == 0) std::cout << "[PASS] test_http_sse_loopback (split-TCP, SSE, chunked, smuggling, /ready, /metrics, 400 validation, graceful stop)\n";
     return rc;
 }
 

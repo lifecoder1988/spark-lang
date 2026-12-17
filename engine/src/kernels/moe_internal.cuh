@@ -1,5 +1,6 @@
 #pragma once
 
+#include "device_primitives.cuh"
 #include "spark/kernels.cuh"
 #include "spark/exl3_codebook.cuh"
 #include "spark/memory.hpp"
@@ -18,53 +19,17 @@ namespace kernels {
 
 namespace detail {
 
-__device__ static const float kMoeFP4Table[16] = {
-    0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
-    0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
-};
-
-__device__ __forceinline__ float moe_ue8m0_decode(uint8_t u) {
-    return (u == 255) ? 0.0f : __uint_as_float(static_cast<uint32_t>(u) << 23);
-}
-
-__device__ __forceinline__ float moe_warp_sum(float v) {
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffff, v, off);
-    return v;
-}
-
-__device__ __forceinline__ float moe_fwht16(float v, int lane16) {
-    const uint32_t hw_mask = (threadIdx.x & 16) ? 0xFFFF0000u : 0x0000FFFFu;
-    #pragma unroll
-    for (int stride = 1; stride < 16; stride <<= 1) {
-        float peer = __shfl_xor_sync(hw_mask, v, stride);
-        v = (lane16 & stride) ? (peer - v) : (v + peer);
-    }
-    return v * 0.25f;
-}
-
-__device__ __forceinline__ uint4 moe_ld_cs_u4(const uint4* p) {
-    uint4 v;
-    asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
-                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
-    return v;
-}
-
+// Thin aliases onto shared device_primitives.cuh (preserves existing MoE kernel call sites).
+__device__ __forceinline__ float moe_ue8m0_decode(uint8_t u) { return ue8m0_decode(u); }
+__device__ __forceinline__ float moe_warp_sum(float v) { return warp_sum(v); }
+__device__ __forceinline__ float moe_fwht16(float v, int lane16) { return fwht16_exact(v, lane16); }
+__device__ __forceinline__ uint4 moe_ld_cs_u4(const uint4* p) { return ld_cs_u4(p); }
 __device__ __forceinline__ void moe_extract_smem_u32x2(
     const uint32_t* st, int n_words, int bit_off, uint32_t& lo, uint32_t& hi) {
-    int wi = bit_off >> 5;
-    int br = bit_off & 31;
-    uint32_t w0 = st[wi];
-    uint32_t w1 = (wi + 1 < n_words) ? st[wi + 1] : 0u;
-    uint32_t w2 = (wi + 2 < n_words) ? st[wi + 2] : 0u;
-    lo = __funnelshift_r(w0, w1, br);
-    hi = __funnelshift_r(w1, w2, br);
+    extract_smem_u32x2(st, n_words, bit_off, lo, hi);
 }
-
 __device__ __forceinline__ uint64_t moe_extract_smem_u64(const uint32_t* st, int n_words, int bit_off) {
-    uint32_t lo, hi;
-    moe_extract_smem_u32x2(st, n_words, bit_off, lo, hi);
-    return static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32);
+    return extract_smem_u64(st, n_words, bit_off);
 }
 
 // High-bandwidth 128-bit vectorized MXFP4 matvec for 1 output row on 1 warp (32 lanes).
@@ -94,8 +59,8 @@ __device__ __forceinline__ float warp_mxfp4_row(
             for (int j = 0; j < 4; ++j) {
                 uint8_t byte_v = pb[g * 4 + j];
                 float2 xf = __bfloat1622float2(x2[j]);
-                blk_acc = fmaf(xf.x, __ldg(&kMoeFP4Table[byte_v & 0x0Fu]), blk_acc);
-                blk_acc = fmaf(xf.y, __ldg(&kMoeFP4Table[(byte_v >> 4) & 0x0Fu]), blk_acc);
+                blk_acc = fmaf(xf.x, __ldg(&kFP4Table[byte_v & 0x0Fu]), blk_acc);
+                blk_acc = fmaf(xf.y, __ldg(&kFP4Table[(byte_v >> 4) & 0x0Fu]), blk_acc);
             }
         }
         acc = fmaf(blk_acc, sc, acc);
@@ -134,8 +99,8 @@ __device__ __forceinline__ void warp_mxfp4_row_grouped(
         #pragma unroll
         for (int i = 0; i < 16; ++i) {
             uint8_t bv = pb[i];
-            w_dec[i * 2]     = __ldg(&kMoeFP4Table[bv & 0x0Fu]) * sc;
-            w_dec[i * 2 + 1] = __ldg(&kMoeFP4Table[(bv >> 4) & 0x0Fu]) * sc;
+            w_dec[i * 2]     = __ldg(&kFP4Table[bv & 0x0Fu]) * sc;
+            w_dec[i * 2 + 1] = __ldg(&kFP4Table[(bv >> 4) & 0x0Fu]) * sc;
         }
         #pragma unroll
         for (int j = 0; j < MAX_G; ++j) {

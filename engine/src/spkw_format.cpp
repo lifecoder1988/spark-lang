@@ -1,4 +1,6 @@
 #include "spark/spkw_format.hpp"
+#include "spark/json_lite.hpp"
+#include "spark/log.hpp"
 #include "spark/memory.hpp"
 #include "spark/runtime_config.hpp"
 
@@ -42,6 +44,26 @@ inline uint64_t checked_add_u64(uint64_t a, uint64_t b, const char* what) {
         throw std::overflow_error(std::string("WeightStore u64 overflow in ") + what);
     }
     return a + b;
+}
+
+inline uint64_t checked_mul_u64(uint64_t a, uint64_t b, const char* what) {
+    if (a != 0 && b > std::numeric_limits<uint64_t>::max() / a) {
+        throw std::overflow_error(std::string("WeightStore u64 mul overflow in ") + what);
+    }
+    return a * b;
+}
+
+inline bool is_allowed_spko_tensor(const std::string& name) {
+    // Abliteration rules (docs/domain/abliteration/rules.md): ONLY layers.{L}.attn.wo_b.weight
+    // or layers.{L}.ffn.shared_experts.w2.weight may be overlaid (never mtp.* or routed experts).
+    if (name.rfind("layers.", 0) != 0) return false;
+    size_t dot = name.find('.', 7);
+    if (dot == std::string::npos || dot == 7) return false;
+    for (size_t i = 7; i < dot; ++i) {
+        if (name[i] < '0' || name[i] > '9') return false;
+    }
+    std::string suffix = name.substr(dot + 1);
+    return suffix == "attn.wo_b.weight" || suffix == "ffn.shared_experts.w2.weight";
 }
 
 inline size_t dtype_elem_bytes_for_slice(TensorDType dt, const std::string& name) {
@@ -222,8 +244,11 @@ void WeightStore::load_spkw(const std::string& path, bool cuda_register) {
                              !rcfg.keep_bf16_head);
     auto is_mxfp8_head = [&](const SpkwTensorEntry& e) -> bool {
         if (!mxfp8_head || e.dtype != static_cast<uint32_t>(TensorDType::BF16) || e.ndims != 2) return false;
+        if (e.shape[0] <= 0 || e.shape[1] <= 0) return false;
         if ((e.shape[0] % 32) != 0 || (e.shape[1] % 32) != 0 || e.data_offset == 0) return false;
-        uint64_t expected_bf16 = static_cast<uint64_t>(e.shape[0]) * static_cast<uint64_t>(e.shape[1]) * 2ULL;
+        uint64_t expected_bf16 = checked_mul_u64(
+            checked_mul_u64(static_cast<uint64_t>(e.shape[0]), static_cast<uint64_t>(e.shape[1]), "head elems"),
+            2ULL, "head bf16 bytes");
         if (e.data_bytes < expected_bf16) return false;
         std::string nm(e.name, strnlen(e.name, sizeof(e.name)));
         return nm == "head.weight" || nm.ends_with("markov_head.head.weight");
@@ -240,17 +265,24 @@ void WeightStore::load_spkw(const std::string& path, bool cuda_register) {
             uint64_t db = e.data_bytes;
             uint64_t sb = e.scale_bytes;
             if (sk == 1) {
-                db = e.data_bytes / 2;
-                sb = e.scale_bytes / 2;
+                db = checked_mul_u64(static_cast<uint64_t>(e.shape[0] / 2), static_cast<uint64_t>(e.shape[1]), "row-shard db");
+                sb = checked_mul_u64(static_cast<uint64_t>(e.shape[0] / 64), static_cast<uint64_t>(e.shape[1] / 32), "row-shard sb");
+                if (e.data_bytes < checked_mul_u64(db, 2ULL, "row-shard db2") ||
+                    e.scale_bytes < checked_mul_u64(sb, 2ULL, "row-shard sb2") ||
+                    e.data_offset == 0 || e.scale_offset == 0) {
+                    throw std::runtime_error("Invalid row-shard tensor byte sizes/offsets in .spkw");
+                }
             } else if (sk == 2) {
-                db = static_cast<uint64_t>(e.shape[0]) * static_cast<uint64_t>(e.shape[1] / 2);
-                sb = static_cast<uint64_t>(e.shape[0] / 32) * static_cast<uint64_t>(e.shape[1] / 64);
-                if (e.data_bytes < db * 2 || e.scale_bytes < sb * 2 || e.data_offset == 0 || e.scale_offset == 0) {
+                db = checked_mul_u64(static_cast<uint64_t>(e.shape[0]), static_cast<uint64_t>(e.shape[1] / 2), "col-shard db");
+                sb = checked_mul_u64(static_cast<uint64_t>(e.shape[0] / 32), static_cast<uint64_t>(e.shape[1] / 64), "col-shard sb");
+                if (e.data_bytes < checked_mul_u64(db, 2ULL, "col-shard db2") ||
+                    e.scale_bytes < checked_mul_u64(sb, 2ULL, "col-shard sb2") ||
+                    e.data_offset == 0 || e.scale_offset == 0) {
                     throw std::runtime_error("Invalid col-shard tensor byte sizes in .spkw");
                 }
             } else if (is_mxfp8_head(e)) {
-                db = static_cast<uint64_t>(e.shape[0]) * static_cast<uint64_t>(e.shape[1]);
-                sb = static_cast<uint64_t>(e.shape[0] / 32) * static_cast<uint64_t>(e.shape[1] / 32);
+                db = checked_mul_u64(static_cast<uint64_t>(e.shape[0]), static_cast<uint64_t>(e.shape[1]), "mxfp8 head db");
+                sb = checked_mul_u64(static_cast<uint64_t>(e.shape[0] / 32), static_cast<uint64_t>(e.shape[1] / 32), "mxfp8 head sb");
             }
             if (db > 0 && e.data_offset > 0) {
                 total_gpu_bytes = checked_add_u64(total_gpu_bytes, checked_align256(db), "total_gpu_bytes");
@@ -452,6 +484,16 @@ void WeightStore::load_spkw(const std::string& path, bool cuda_register) {
 }
 
 void WeightStore::apply_overlay(const std::string& spko_path, bool cuda_register) {
+    // Always release the overlay file on exception; when cuda_register=true we always copy into
+    // owned GPU memory so the .spko mmap + page cache are ALWAYS released immediately after fusion!
+    struct OverlayCleanupGuard {
+        WeightStore* self;
+        bool active = true;
+        ~OverlayCleanupGuard() {
+            if (active && self) self->release_overlay();
+        }
+    } ov_guard{this, true};
+
     release_overlay();
     overlay_fd_ = ::open(spko_path.c_str(), O_RDONLY);
     if (overlay_fd_ < 0) {
@@ -459,56 +501,90 @@ void WeightStore::apply_overlay(const std::string& spko_path, bool cuda_register
     }
     struct stat st{};
     if (::fstat(overlay_fd_, &st) != 0 || st.st_size < static_cast<off_t>(sizeof(SpkoHeader))) {
-        release_overlay();
         throw std::runtime_error("Invalid .spko overlay size: " + spko_path);
     }
     overlay_file_size_ = static_cast<size_t>(st.st_size);
     overlay_mapped_ = ::mmap(nullptr, overlay_file_size_, PROT_READ, MAP_PRIVATE, overlay_fd_, 0);
     if (overlay_mapped_ == MAP_FAILED) {
         overlay_mapped_ = nullptr;
-        release_overlay();
         throw std::runtime_error("mmap failed for .spko overlay: " + spko_path);
-    }
-
-    if (cuda_register) {
-        if (cudaHostRegister(overlay_mapped_, overlay_file_size_,
-                             cudaHostRegisterReadOnly | cudaHostRegisterMapped) == cudaSuccess) {
-            overlay_cuda_registered_ = true;
-        } else {
-            cudaGetLastError();
-        }
     }
 
     const uint8_t* base = static_cast<const uint8_t*>(overlay_mapped_);
     SpkoHeader oh{};
     std::memcpy(&oh, base, sizeof(SpkoHeader));
     if (std::memcmp(oh.magic, SPKO_MAGIC, 8) != 0 || oh.version != 1) {
-        release_overlay();
         throw std::runtime_error("Invalid .spko header in: " + spko_path);
     }
-    uint64_t table_bytes = static_cast<uint64_t>(oh.n_tensors) * sizeof(SpkwTensorEntry);
+    if (oh.meta_json_len > (64ULL * 1024 * 1024)) {
+        throw std::runtime_error("Unreasonable .spko meta_json_len in: " + spko_path);
+    }
+    if (oh.meta_json_len > 0) {
+        check_file_range(oh.meta_json_offset, oh.meta_json_len, overlay_file_size_, ".spko meta_json");
+        std::string meta_str(reinterpret_cast<const char*>(base + oh.meta_json_offset),
+                             static_cast<size_t>(oh.meta_json_len));
+        JsonValue meta_doc;
+        std::string parse_err;
+        if (!JsonParser::parse(meta_str, meta_doc, &parse_err)) {
+            throw std::runtime_error("Malformed .spko meta_json: " + parse_err);
+        }
+        if (meta_doc.is_object()) {
+            const JsonValue* kl_v = meta_doc.find("kl_divergence");
+            if (!kl_v || kl_v->is_null()) kl_v = meta_doc.find("kl_measured");
+            if (kl_v && !kl_v->is_null()) {
+                if (!kl_v->is_number()) {
+                    throw std::runtime_error("Invalid non-numeric kl_divergence in .spko meta_json");
+                }
+                double kl = kl_v->as_double();
+                if (!std::isfinite(kl) || kl < 0.0 || kl > 0.02 + 1e-12) {
+                    throw std::runtime_error(
+                        "Rejected .spko overlay: kl_divergence=" + std::to_string(kl) +
+                        " violates hard intelligence guard (<= 0.02)");
+                }
+            }
+        }
+    }
+    uint64_t table_bytes = checked_mul_u64(static_cast<uint64_t>(oh.n_tensors), sizeof(SpkwTensorEntry), ".spko table");
     check_file_range(oh.table_offset, table_bytes, overlay_file_size_, ".spko tensor_table");
 
     const auto* entries = reinterpret_cast<const SpkwTensorEntry*>(base + oh.table_offset);
-    int applied = 0;
-    bool any_refs_overlay_mmap = false;
+    // Pre-validate every entry before mutating tensors_ (atomic all-or-nothing validation).
+    for (uint32_t i = 0; i < oh.n_tensors; ++i) {
+        const SpkwTensorEntry& e = entries[i];
+        std::string name(e.name, strnlen(e.name, sizeof(e.name)));
+        if (!is_allowed_spko_tensor(name)) {
+            throw std::runtime_error(
+                "Rejected .spko overlay tensor outside allowlist (only layers.{L}.attn.wo_b / shared_experts.w2 allowed): " +
+                name);
+        }
+        if (e.ndims > 4) {
+            throw std::runtime_error("Invalid overlay ndims > 4: " + name);
+        }
+        for (uint32_t d = 0; d < e.ndims; ++d) {
+            if (e.shape[d] < 0) {
+                throw std::runtime_error("Negative overlay shape for: " + name);
+            }
+        }
+        if (e.data_bytes == 0) {
+            throw std::runtime_error("Empty overlay tensor data_bytes=0 for: " + name);
+        }
+        check_file_range(e.data_offset, e.data_bytes, overlay_file_size_, ".spko tensor data");
+        if (e.scale_bytes > 0) {
+            check_file_range(e.scale_offset, e.scale_bytes, overlay_file_size_, ".spko tensor scale");
+        } else if (static_cast<TensorDType>(e.dtype) == TensorDType::MXFP8_UE8M0) {
+            throw std::runtime_error("MXFP8 overlay missing scale_bytes for: " + name);
+        }
+    }
 
+    int applied = 0;
     for (uint32_t i = 0; i < oh.n_tensors; ++i) {
         const SpkwTensorEntry& e = entries[i];
         std::string name(e.name, strnlen(e.name, sizeof(e.name)));
         auto it = tensors_.find(name);
         if (it == tensors_.end()) continue;
 
-        if (e.ndims > 4) {
-            throw std::runtime_error("Invalid overlay ndims > 4: " + name);
-        }
-        check_file_range(e.data_offset, e.data_bytes, overlay_file_size_, ".spko tensor data");
-        if (e.scale_bytes > 0) {
-            check_file_range(e.scale_offset, e.scale_bytes, overlay_file_size_, ".spko tensor scale");
-        }
-
         MappedTensor& dst = it->second;
-        const uint8_t* src_data = (e.data_bytes > 0) ? (base + e.data_offset) : nullptr;
+        const uint8_t* src_data = base + e.data_offset;
         const uint8_t* src_scale = (e.scale_bytes > 0) ? (base + e.scale_offset) : nullptr;
 
         // If base weight is column-sharded (e.g., TP_EP_2X wo_b [5120, 4096] vs overlay full [5120, 8192]),
@@ -534,25 +610,9 @@ void WeightStore::apply_overlay(const std::string& spko_path, bool cuda_register
             dst.aux = nullptr;
             dst.aux_bytes = 0;
 
-            if (!cuda_register) {
-                dst.data = src_data;
-                if (src_scale) {
-                    dst.scale = src_scale;
-                    dst.scale_bytes = static_cast<size_t>(e.scale_bytes);
-                }
-                any_refs_overlay_mmap = true;
-            } else if (overlay_cuda_registered_) {
-                void* dp = nullptr;
-                SPARK_CUDA_CHECK(cudaHostGetDevicePointer(&dp, const_cast<uint8_t*>(src_data), 0));
-                dst.data = dp;
-                if (src_scale) {
-                    void* sp = nullptr;
-                    SPARK_CUDA_CHECK(cudaHostGetDevicePointer(&sp, const_cast<uint8_t*>(src_scale), 0));
-                    dst.scale = sp;
-                    dst.scale_bytes = static_cast<size_t>(e.scale_bytes);
-                }
-                any_refs_overlay_mmap = true;
-            } else {
+            if (cuda_register) {
+                // Always copy into owned GPU memory (even for full-width EP_3X tensors!) so the
+                // .spko mmap + page cache can be unmapped immediately with zero lingering RAM/pinning.
                 GpuBuffer db(static_cast<size_t>(e.data_bytes), false);
                 SPARK_CUDA_CHECK(cudaMemcpy(db.data(), src_data, static_cast<size_t>(e.data_bytes), cudaMemcpyHostToDevice));
                 dst.data = db.data();
@@ -566,11 +626,26 @@ void WeightStore::apply_overlay(const std::string& spko_path, bool cuda_register
                     resident_bytes_ += sb.bytes();
                     owned_cuda_buffers_.push_back(std::move(sb));
                 }
+            } else {
+                auto hb = std::make_unique<uint8_t[]>(static_cast<size_t>(e.data_bytes));
+                std::memcpy(hb.get(), src_data, static_cast<size_t>(e.data_bytes));
+                dst.data = hb.get();
+                owned_host_buffers_.push_back(std::move(hb));
+                if (src_scale) {
+                    auto sb = std::make_unique<uint8_t[]>(static_cast<size_t>(e.scale_bytes));
+                    std::memcpy(sb.get(), src_scale, static_cast<size_t>(e.scale_bytes));
+                    dst.scale = sb.get();
+                    dst.scale_bytes = static_cast<size_t>(e.scale_bytes);
+                    owned_host_buffers_.push_back(std::move(sb));
+                }
             }
         } else {
             // RowParallel column slice along dim=1 (supports BF16, FP16, FP32, INT32, UINT8, MXFP8_UE8M0)
             int64_t rows = e.shape[0];
             int64_t full_cols = e.shape[1];
+            if (rows <= 0 || full_cols <= 0 || full_cols > std::numeric_limits<int>::max()) {
+                throw std::runtime_error("Invalid overlay slice dimensions for: " + name);
+            }
             int col_start = 0, col_count = 0;
             ModelConfig::shard_range(static_cast<int>(full_cols),
                                      static_cast<int>(header_.rank),
@@ -581,11 +656,16 @@ void WeightStore::apply_overlay(const std::string& spko_path, bool cuda_register
             }
             const auto dt = static_cast<TensorDType>(e.dtype);
             size_t elem_bytes = dtype_elem_bytes_for_slice(dt, name);
-            uint64_t expected_full_bytes = static_cast<uint64_t>(rows) * static_cast<uint64_t>(full_cols) * elem_bytes;
+            uint64_t expected_full_bytes = checked_mul_u64(
+                checked_mul_u64(static_cast<uint64_t>(rows), static_cast<uint64_t>(full_cols), "overlay full elems"),
+                static_cast<uint64_t>(elem_bytes), "overlay full bytes");
             if (e.data_bytes < expected_full_bytes) {
                 throw std::runtime_error("Overlay data_bytes too small for slice: " + name);
             }
-            size_t sliced_bytes = static_cast<size_t>(rows) * static_cast<size_t>(col_count) * elem_bytes;
+            uint64_t sliced_bytes_u64 = checked_mul_u64(
+                checked_mul_u64(static_cast<uint64_t>(rows), static_cast<uint64_t>(col_count), "overlay slice elems"),
+                static_cast<uint64_t>(elem_bytes), "overlay slice bytes");
+            size_t sliced_bytes = static_cast<size_t>(sliced_bytes_u64);
             auto sliced_host = std::make_unique<uint8_t[]>(sliced_bytes);
             for (int64_t r = 0; r < rows; ++r) {
                 std::memcpy(sliced_host.get() + static_cast<size_t>(r) * col_count * elem_bytes,
@@ -616,18 +696,19 @@ void WeightStore::apply_overlay(const std::string& spko_path, bool cuda_register
                 if ((col_start % 32) != 0) {
                     throw std::runtime_error("MXFP8 overlay col_start not divisible by 32 for: " + name);
                 }
-                int64_t sb_rows = (rows + 31) / 32;
-                int64_t sb_full_cols = (full_cols + 31) / 32;
-                int64_t sb_col_start = col_start / 32;
-                int64_t sb_col_count = (col_count + 31) / 32;
-                if (e.scale_bytes < static_cast<uint64_t>(sb_rows) * static_cast<uint64_t>(sb_full_cols)) {
+                uint64_t sb_rows = (static_cast<uint64_t>(rows) + 31ULL) / 32ULL;
+                uint64_t sb_full_cols = (static_cast<uint64_t>(full_cols) + 31ULL) / 32ULL;
+                uint64_t sb_col_start = static_cast<uint64_t>(col_start) / 32ULL;
+                uint64_t sb_col_count = (static_cast<uint64_t>(col_count) + 31ULL) / 32ULL;
+                uint64_t exp_scale_bytes = checked_mul_u64(sb_rows, sb_full_cols, "overlay scale full");
+                if (e.scale_bytes < exp_scale_bytes) {
                     throw std::runtime_error("Overlay scale_bytes too small for MXFP8 slice: " + name);
                 }
-                size_t s_bytes = static_cast<size_t>(sb_rows) * static_cast<size_t>(sb_col_count);
+                size_t s_bytes = static_cast<size_t>(checked_mul_u64(sb_rows, sb_col_count, "overlay scale slice"));
                 auto s_host = std::make_unique<uint8_t[]>(s_bytes);
-                for (int64_t r = 0; r < sb_rows; ++r) {
-                    std::memcpy(s_host.get() + static_cast<size_t>(r) * sb_col_count,
-                                src_scale + static_cast<size_t>(r) * sb_full_cols + sb_col_start,
+                for (uint64_t r = 0; r < sb_rows; ++r) {
+                    std::memcpy(s_host.get() + static_cast<size_t>(r * sb_col_count),
+                                src_scale + static_cast<size_t>(r * sb_full_cols + sb_col_start),
                                 static_cast<size_t>(sb_col_count));
                 }
                 if (cuda_register) {
@@ -647,12 +728,10 @@ void WeightStore::apply_overlay(const std::string& spko_path, bool cuda_register
         ++applied;
     }
 
-    // If every applied tensor was copied into owned GPU/host buffers (always true on GB10!),
-    // immediately unmap + POSIX_FADV_DONTNEED + close the .spko file so no page-cache/pinned copy lingers!
-    if (!any_refs_overlay_mmap) {
-        release_overlay();
-    }
-    std::cout << "[spark-infer] Applied .spko overlay (" << applied << " tensors fused, zero runtime overhead)\n";
+    // Always immediately unmap + POSIX_FADV_DONTNEED + close the .spko file (no page-cache/pinned copy lingers).
+    release_overlay();
+    ov_guard.active = false;
+    SPARK_LOG_INFO("Applied .spko overlay (" << applied << " tensors fused, zero runtime overhead, mmap released)");
 }
 
 void WeightStore::load_extra_spkw(const std::string& path, bool cuda_register) {
@@ -697,7 +776,10 @@ void WeightStore::load_extra_spkw(const std::string& path, bool cuda_register) {
     if (std::memcmp(eh.magic, SPKW_MAGIC, 8) != 0 || eh.version != 1) {
         throw std::runtime_error("Invalid auxiliary .spkw magic/version: " + path);
     }
-    if (eh.config_json_len > 0 && eh.config_json_len <= (64ULL * 1024 * 1024)) {
+    if (eh.config_json_len > (64ULL * 1024 * 1024)) {
+        throw std::runtime_error("Unreasonable auxiliary .spkw config_json_len: " + path);
+    }
+    if (eh.config_json_len > 0) {
         std::string cfg_s(static_cast<size_t>(eh.config_json_len), '\0');
         read_exact(eh.config_json_offset, cfg_s.data(), cfg_s.size());
         ModelConfig ec = ModelConfig::from_json_string(cfg_s);
@@ -716,22 +798,27 @@ void WeightStore::load_extra_spkw(const std::string& path, bool cuda_register) {
         }
     }
 
+    uint64_t extra_table_bytes = checked_mul_u64(static_cast<uint64_t>(eh.n_tensors), sizeof(SpkwTensorEntry), "extra table");
+    check_file_range(eh.table_offset, extra_table_bytes, fsz, "extra tensor_table");
     std::vector<SpkwTensorEntry> entries(eh.n_tensors);
     if (eh.n_tensors > 0) {
-        read_exact(eh.table_offset, entries.data(), static_cast<size_t>(eh.n_tensors) * sizeof(SpkwTensorEntry));
+        read_exact(eh.table_offset, entries.data(), static_cast<size_t>(extra_table_bytes));
     }
     uint64_t total_slab = 0;
     for (const auto& e : entries) {
         if (e.ndims > 4) throw std::runtime_error("Invalid ndims > 4 in auxiliary .spkw");
-        if (e.data_bytes > 0) {
+        for (uint32_t d = 0; d < e.ndims; ++d) {
+            if (e.shape[d] < 0) throw std::runtime_error("Negative shape in auxiliary .spkw");
+        }
+        if (e.data_bytes > 0 && e.data_offset > 0) {
             check_file_range(e.data_offset, e.data_bytes, fsz, "extra tensor data");
             total_slab = checked_add_u64(total_slab, checked_align256(e.data_bytes), "extra slab");
         }
-        if (e.scale_bytes > 0) {
+        if (e.scale_bytes > 0 && e.scale_offset > 0) {
             check_file_range(e.scale_offset, e.scale_bytes, fsz, "extra tensor scale");
             total_slab = checked_add_u64(total_slab, checked_align256(e.scale_bytes), "extra slab");
         }
-        if (e.aux_bytes > 0) {
+        if (e.aux_bytes > 0 && e.aux_offset > 0) {
             check_file_range(e.aux_offset, e.aux_bytes, fsz, "extra tensor aux");
             total_slab = checked_add_u64(total_slab, checked_align256(e.aux_bytes), "extra slab");
         }
@@ -755,7 +842,7 @@ void WeightStore::load_extra_spkw(const std::string& path, bool cuda_register) {
     std::vector<uint8_t> stage;
     uint64_t cursor = 0;
     auto copy_chunk = [&](uint64_t foff, uint64_t nbytes) -> const void* {
-        if (nbytes == 0) return nullptr;
+        if (nbytes == 0 || foff == 0) return nullptr;
         uint8_t* dst = slab_base + cursor;
         cursor += checked_align256(nbytes);
         if (cuda_register) {

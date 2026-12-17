@@ -1,16 +1,10 @@
 #include "spark/model.hpp"
 #include "spark/kernels.cuh"
-#include "spark/log.hpp"
 #include "spark/runtime_config.hpp"
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
-#include <cstdlib>
 #include <cstring>
-#include <iostream>
-#include <numeric>
-#include <stdexcept>
 
 namespace spark {
 
@@ -144,8 +138,9 @@ std::vector<int32_t> DeepSeekV41Model::run_dspark_draft_dev(int32_t last_tok,
     kernels::launch_broadcast_hc_init(emb_dev, h_d, pre_d, B, D, hc, stream_);
 
     // Positions: main token at cur_pos, draft tokens at cur_pos + 1 .. cur_pos + B
+    const int rope_max_pos = cfg_.runtime_max_seq_len + std::max(8, cfg_.dspark_block_size) - 1;
     std::vector<int32_t> dpos_h(B);
-    for (int s = 0; s < B; ++s) dpos_h[s] = cur_pos + 1 + s;
+    for (int s = 0; s < B; ++s) dpos_h[s] = std::min(cur_pos + 1 + s, rope_max_pos);
     auto* mpos_dev = scratch_.alloc<int32_t>(1);
     auto* dpos_dev = scratch_.alloc<int32_t>(B);
     SPARK_CUDA_CHECK(cudaMemcpyAsync(mpos_dev, &cur_pos, 4, cudaMemcpyHostToDevice, stream_));
@@ -345,6 +340,12 @@ std::vector<int32_t> DeepSeekV41Model::run_dspark_draft_dev(int32_t last_tok,
             }
             // Single stream sync via distributed_argmax_f32 (also completes clogit D2H copy!)
             int32_t tok = distributed_argmax_f32(row_local, 1, local_v, hs)[0];
+            if (has_conf && comm_->world_size() > 1) {
+                // Guarantee identical stopping decision across all ranks (prevents collective deadlock on 1-ULP drift).
+                std::vector<float> all_c(static_cast<size_t>(comm_->world_size()), 0.0f);
+                comm_->all_gather_bytes_host(&clogit, all_c.data(), sizeof(float));
+                clogit = all_c[0];
+            }
             float conf_prob = has_conf ? (1.0f / (1.0f + std::exp(-clogit))) : 1.0f;
             if (out_conf) out_conf->push_back(conf_prob);
             if (use_opt_stop) {
@@ -418,6 +419,13 @@ std::vector<int32_t> DeepSeekV41Model::run_dspark_draft_dev(int32_t last_tok,
             SPARK_CUDA_CHECK(cudaStreamSynchronize(stream_));
             conf_prob = 1.0f / (1.0f + std::exp(-clogit));
         }
+        if (comm_->world_size() > 1) {
+            struct DraftStepSync { int32_t tok; float conf_prob; } local_sync{tok, conf_prob};
+            std::vector<DraftStepSync> all_sync(static_cast<size_t>(comm_->world_size()));
+            comm_->all_gather_bytes_host(&local_sync, all_sync.data(), sizeof(DraftStepSync));
+            tok = all_sync[0].tok;
+            conf_prob = all_sync[0].conf_prob;
+        }
         if (out_conf) out_conf->push_back(conf_prob);
         if (conf_prob < conf_threshold) break;
         drafted.push_back(tok);
@@ -431,9 +439,8 @@ void DeepSeekV41Model::run_dspark_prefill_seed_batch_dev(const std::vector<SeedS
     if (reqs.size() == 1) {
         const auto& r = reqs[0];
         if (r.seqlen <= 0 || r.mh_dev == nullptr) return;
-        swap_in_slot(batch_slots_[r.slot_idx]);
+        SlotSwapGuard swap_guard(this, batch_slots_[r.slot_idx]);
         run_dspark_prefill_seed_dev(r.mh_dev, r.start_pos, r.seqlen);
-        swap_in_slot(batch_slots_[r.slot_idx]);
         return;
     }
     const int D = cfg_.hidden_size;
@@ -577,8 +584,9 @@ bool DeepSeekV41Model::run_dspark_draft_batch_dev(const std::vector<DraftSlotReq
     std::vector<int> idx_offs(C);
     std::vector<int32_t> all_d_idxs;
     all_d_idxs.reserve(static_cast<size_t>(C) * B * (win + B));
+    const int rope_max_pos = cfg_.runtime_max_seq_len + std::max(8, cfg_.dspark_block_size) - 1;
     for (int si = 0; si < C; ++si) {
-        for (int s = 0; s < B; ++s) dpos_h[si * B + s] = reqs[si].cur_pos + 1 + s;
+        for (int s = 0; s < B; ++s) dpos_h[si * B + s] = std::min(reqs[si].cur_pos + 1 + s, rope_max_pos);
         int valid_w = std::min(win, reqs[si].cur_pos + 1);
         int tk = valid_w + B;
         total_ks[si] = tk;
@@ -784,6 +792,12 @@ bool DeepSeekV41Model::run_dspark_draft_batch_dev(const std::vector<DraftSlotReq
             SPARK_CUDA_CHECK(cudaMemcpyAsync(h_clogits.data(), c_out, static_cast<size_t>(C) * 4, cudaMemcpyDeviceToHost, stream_));
         }
         auto toks = distributed_argmax_f32(row_step, C, local_v, hs);
+        if (has_conf && comm_->world_size() > 1) {
+            // Sync rank-0 confidence logits across all ranks so alive[] / break never diverge.
+            std::vector<float> all_c(static_cast<size_t>(comm_->world_size()) * C, 0.0f);
+            comm_->all_gather_bytes_host(h_clogits.data(), all_c.data(), static_cast<size_t>(C) * sizeof(float));
+            std::memcpy(h_clogits.data(), all_c.data(), static_cast<size_t>(C) * sizeof(float));
+        }
         for (int si = 0; si < C; ++si) {
             if (!alive[si]) continue;
             float conf_prob = has_conf ? (1.0f / (1.0f + std::exp(-h_clogits[si]))) : 1.0f;

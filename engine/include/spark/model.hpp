@@ -181,6 +181,19 @@ private:
 
     void ensure_batch_slot(int slot_idx);
     void swap_in_slot(SeqKVState& st);
+    // RAII guard guaranteeing swap_in_slot() is always reversed even if an exception is thrown.
+    struct SlotSwapGuard {
+        DeepSeekV41Model* model = nullptr;
+        SeqKVState* slot = nullptr;
+        SlotSwapGuard(DeepSeekV41Model* m, SeqKVState& s) : model(m), slot(&s) {
+            model->swap_in_slot(*slot);
+        }
+        SlotSwapGuard(const SlotSwapGuard&) = delete;
+        SlotSwapGuard& operator=(const SlotSwapGuard&) = delete;
+        ~SlotSwapGuard() {
+            if (model && slot) model->swap_in_slot(*slot);
+        }
+    };
     void run_seg_attn_post_and_allreduce(int layer_id,
                                          int seqlen,
                                          __nv_bfloat16* attn_o,

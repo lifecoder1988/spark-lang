@@ -114,6 +114,11 @@ struct ModelConfig {
 
     // Balanced sharding helpers that work cleanly for world_size = 1, 2, 3, ...
     static void shard_range(int total, int rank, int world_size, int& start, int& count) {
+        if (world_size <= 0 || rank < 0 || rank >= world_size) {
+            start = 0;
+            count = 0;
+            return;
+        }
         int base = total / world_size;
         int rem  = total % world_size;
         start = rank * base + (rank < rem ? rank : rem);

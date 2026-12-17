@@ -1,7 +1,7 @@
 #include "spark/runtime_config.hpp"
-#include "spark/comm.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -9,7 +9,6 @@
 #include <mutex>
 #include <sstream>
 #include <stdexcept>
-#include <vector>
 
 namespace spark {
 
@@ -71,6 +70,7 @@ struct GlobalRuntimeConfigState {
     std::mutex mu;
     bool initialized = false;
     RuntimeConfig cfg;
+    std::atomic<int> pdl_state{-1};  // -1=uninit, 0=disabled, 1=enabled
 };
 
 GlobalRuntimeConfigState& global_state() {
@@ -83,12 +83,18 @@ GlobalRuntimeConfigState& global_state() {
 RuntimeConfig RuntimeConfig::from_env() {
     RuntimeConfig c;
     if (const char* ll = std::getenv("SPARK_LOG_LEVEL"); ll && ll[0] != '\0') {
-        c.log_level = parse_log_level(ll);
+        std::string_view sv(ll);
+        if (sv == "debug" || sv == "DEBUG") c.log_level = LogLevel::DEBUG;
+        else if (sv == "info" || sv == "INFO") c.log_level = LogLevel::INFO;
+        else if (sv == "warn" || sv == "WARN" || sv == "warning" || sv == "WARNING") c.log_level = LogLevel::WARN;
+        else if (sv == "error" || sv == "ERROR") c.log_level = LogLevel::ERROR;
+        else throw std::invalid_argument(std::string("Invalid SPARK_LOG_LEVEL: '") + ll + "' (expected debug|info|warn|error)");
     }
 
     c.keep_full_engram_wkv   = parse_bool_env("SPARK_KEEP_FULL_ENGRAM_WKV", false);
     c.keep_bf16_head         = parse_bool_env("SPARK_KEEP_BF16_HEAD", false);
     c.disable_decode_graph   = parse_bool_env("SPARK_DISABLE_DECODE_GRAPH", false);
+    c.disable_pdl            = parse_bool_env("SPARK_DISABLE_PDL", false);
     c.disable_radix_cache    = parse_bool_env("SPARK_DISABLE_RADIX_CACHE", false);
     c.radix_cache_mb         = static_cast<size_t>(parse_long_env("SPARK_RADIX_CACHE_MB", 2048, 0, 32768));
     c.engram_cache_mb        = static_cast<size_t>(parse_long_env("SPARK_ENGRAM_CACHE_MB", 512, 1, 16384));
@@ -122,12 +128,13 @@ RuntimeConfig RuntimeConfig::from_env() {
     return c;
 }
 
-const RuntimeConfig& RuntimeConfig::global() {
+RuntimeConfig RuntimeConfig::global() {
     auto& st = global_state();
     std::lock_guard<std::mutex> lk(st.mu);
     if (!st.initialized) {
         st.cfg = RuntimeConfig::from_env();
         set_log_level(st.cfg.log_level);
+        st.pdl_state.store(st.cfg.disable_pdl ? 0 : 1, std::memory_order_release);
         st.initialized = true;
     }
     return st.cfg;
@@ -138,6 +145,7 @@ void RuntimeConfig::set_global(RuntimeConfig cfg) {
     std::lock_guard<std::mutex> lk(st.mu);
     st.cfg = std::move(cfg);
     set_log_level(st.cfg.log_level);
+    st.pdl_state.store(st.cfg.disable_pdl ? 0 : 1, std::memory_order_release);
     st.initialized = true;
 }
 
@@ -145,12 +153,21 @@ void RuntimeConfig::reload_from_env() {
     set_global(RuntimeConfig::from_env());
 }
 
+bool RuntimeConfig::pdl_enabled_fast() {
+    auto& st = global_state();
+    int v = st.pdl_state.load(std::memory_order_acquire);
+    if (v >= 0) return v != 0;
+    return !global().disable_pdl;
+}
+
 uint64_t RuntimeConfig::cluster_consistency_hash() const {
     uint64_t h = 14695981039346656037ULL;
     fnv1a_val(h, static_cast<uint8_t>(keep_full_engram_wkv));
     fnv1a_val(h, static_cast<uint8_t>(keep_bf16_head));
     fnv1a_val(h, static_cast<uint8_t>(disable_decode_graph));
+    fnv1a_val(h, static_cast<uint8_t>(disable_pdl));
     fnv1a_val(h, static_cast<uint8_t>(disable_radix_cache));
+    fnv1a_val(h, static_cast<uint64_t>(radix_cache_mb));
     fnv1a_val(h, static_cast<uint8_t>(allow_synthetic_engram));
     fnv1a_val(h, static_cast<int32_t>(prefill_chunk));
     uint32_t topp_bits = 0;
@@ -163,12 +180,19 @@ uint64_t RuntimeConfig::cluster_consistency_hash() const {
     fnv1a_val(h, static_cast<int32_t>(batch_max_draft));
     fnv1a_val(h, static_cast<uint8_t>(rdma_fp32));
     fnv1a_val(h, static_cast<uint64_t>(rdma_dual_kb));
+    fnv1a_val(h, static_cast<uint8_t>(skip_single_bench));
+    fnv1a_val(h, static_cast<uint8_t>(conf_sweep));
+    fnv1a_val(h, static_cast<uint8_t>(topp_sweep));
+    fnv1a_val(h, static_cast<uint8_t>(prefill_bench));
+    fnv1a_val(h, static_cast<int32_t>(prefill_max_len));
+    fnv1a_val(h, static_cast<uint8_t>(batch_extra));
     return h;
 }
 
 std::string RuntimeConfig::summary() const {
     std::ostringstream oss;
     oss << "RuntimeConfig{decode_graph=" << (!disable_decode_graph ? "on" : "off")
+        << ", pdl=" << (!disable_pdl ? "on" : "off")
         << ", radix_cache=" << (!disable_radix_cache ? std::to_string(radix_cache_mb) + "MiB" : "off")
         << ", engram_cache=" << engram_cache_mb << "MiB"
         << ", prefill_chunk=" << prefill_chunk
@@ -181,23 +205,6 @@ std::string RuntimeConfig::summary() const {
         << ", hash=0x" << std::hex << std::setw(16) << std::setfill('0') << cluster_consistency_hash()
         << "}";
     return oss.str();
-}
-
-void RuntimeConfig::verify_cluster_consistency(Communicator& comm, const RuntimeConfig& cfg) {
-    if (comm.world_size() <= 1) return;
-    const uint64_t my_hash = cfg.cluster_consistency_hash();
-    std::vector<uint64_t> all_hashes(static_cast<size_t>(comm.world_size()), 0);
-    comm.all_gather_bytes_host(&my_hash, all_hashes.data(), sizeof(uint64_t));
-    for (int r = 1; r < comm.world_size(); ++r) {
-        if (all_hashes[static_cast<size_t>(r)] != all_hashes[0]) {
-            std::ostringstream oss;
-            oss << "Cluster RuntimeConfig mismatch between rank 0 (hash=0x"
-                << std::hex << all_hashes[0] << ") and rank " << std::dec << r
-                << " (hash=0x" << std::hex << all_hashes[static_cast<size_t>(r)]
-                << ")! Ensure SPARK_* environment variables match across all DGX Spark nodes.";
-            throw std::runtime_error(oss.str());
-        }
-    }
 }
 
 }  // namespace spark

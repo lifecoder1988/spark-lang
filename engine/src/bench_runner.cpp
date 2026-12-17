@@ -3,7 +3,7 @@
 #include "spark/comm.hpp"
 #include "spark/model.hpp"
 #include "spark/runtime_config.hpp"
-#include "spark/server.hpp"
+#include "spark/tokenizer.hpp"
 
 #include <algorithm>
 #include <cstdio>

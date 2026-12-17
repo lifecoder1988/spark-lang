@@ -20,9 +20,10 @@ struct Mxfp8ActScratch {
     std::mutex mu;
 
     bool acquire(size_t elems, cudaStream_t stream, uint8_t*& out_fp8, uint8_t*& out_sc) {
+        std::lock_guard<std::mutex> lk(mu);
         Slot* slot = nullptr;
         for (int i = 0; i < kMaxStreams; ++i) {
-            if (slots[i].used.load(std::memory_order_acquire) && slots[i].stream == stream) {
+            if (slots[i].used.load(std::memory_order_relaxed) && slots[i].stream == stream) {
                 slot = &slots[i];
                 break;
             }
@@ -35,15 +36,6 @@ struct Mxfp8ActScratch {
         cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
         if (cudaStreamIsCapturing(stream, &cs) == cudaSuccess && cs != cudaStreamCaptureStatusNone) {
             return false;
-        }
-        std::lock_guard<std::mutex> lk(mu);
-        if (!slot) {
-            for (int i = 0; i < kMaxStreams; ++i) {
-                if (slots[i].used.load(std::memory_order_relaxed) && slots[i].stream == stream) {
-                    slot = &slots[i];
-                    break;
-                }
-            }
         }
         if (!slot) {
             for (int i = 0; i < kMaxStreams; ++i) {
@@ -758,6 +750,8 @@ void launch_tc_batched_gemm_bf16(const __nv_bfloat16* x, const void* w, const ui
     dim3 grid((N + 31) / 32, (M + 15) / 16);
     if (mode == 0) {
         launch_pdl(tc_batched_gemm_kernel<__nv_bfloat16, 0>, grid, dim3(128), 0, stream, x, w, ws, y, M, N, K, accumulate);
+    } else if (mode == 1) {
+        launch_pdl(tc_batched_gemm_kernel<__nv_bfloat16, 1>, grid, dim3(128), 0, stream, x, w, ws, y, M, N, K, accumulate);
     } else {
         launch_pdl(tc_batched_gemm_kernel<__nv_bfloat16, 2>, grid, dim3(128), 0, stream, x, w, ws, y, M, N, K, accumulate);
     }
@@ -775,6 +769,8 @@ void launch_tc_batched_gemm_f32(const __nv_bfloat16* x, const void* w, const uin
     dim3 grid((N + 31) / 32, (M + 15) / 16);
     if (mode == 0) {
         launch_pdl(tc_batched_gemm_kernel<float, 0>, grid, dim3(128), 0, stream, x, w, ws, y, M, N, K, accumulate);
+    } else if (mode == 1) {
+        launch_pdl(tc_batched_gemm_kernel<float, 1>, grid, dim3(128), 0, stream, x, w, ws, y, M, N, K, accumulate);
     } else {
         launch_pdl(tc_batched_gemm_kernel<float, 2>, grid, dim3(128), 0, stream, x, w, ws, y, M, N, K, accumulate);
     }

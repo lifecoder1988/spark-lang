@@ -1,14 +1,10 @@
 #include "spark/model.hpp"
-#include "spark/kernels.cuh"
-#include "spark/log.hpp"
 #include "spark/runtime_config.hpp"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
-#include <cstdlib>
 #include <cstring>
-#include <iostream>
 #include <numeric>
 #include <stdexcept>
 
@@ -88,32 +84,56 @@ std::vector<int32_t> DeepSeekV41Model::generate(const std::vector<int32_t>& prom
     uint64_t rng = params.seed ? params.seed : 42ULL;
     auto t0 = std::chrono::steady_clock::now();
 
+    // Apply expert_topp BEFORE prefill and RadixCache lookup so a prior lossy request never
+    // pollutes a lossless prefill or poisons the RadixPrefixCache with lossy KV snapshots!
+    if (params.expert_topp > 0.0f && params.expert_topp <= 1.0f &&
+        std::fabs(params.expert_topp - expert_topp_) > 1e-6f) {
+        set_expert_topp(params.expert_topp);
+    }
+
     const bool constrained = (logit_processor != nullptr || params.force_rank0_sampling);
     const bool has_images = (images != nullptr && !images->empty());
     const bool use_spec = (!constrained && params.enable_dspark && has_dspark_);
     const bool is_greedy = (params.temperature <= 0.0f);
     const bool use_gpu_greedy = (is_greedy && !constrained);
-    const bool use_radix = (!has_images && use_radix_cache_ && params.enable_radix_cache && radix_cache_ != nullptr);
+    const bool lossless_moe = (expert_topp_ >= 1.0f - 1e-6f);
+    const bool use_radix = (!has_images && lossless_moe && use_radix_cache_ && params.enable_radix_cache && radix_cache_ != nullptr);
     const int block_toks = radix_cache_ ? radix_cache_->block_tokens() : 4;
     const size_t mh_stride = static_cast<size_t>(cfg_.dspark_target_layer_ids.size()) * cfg_.hidden_size;
     bool has_last_mh = false;
 
     int matched_len = 0;
+    std::shared_ptr<const RadixKVSnapshot> matched_snap;
     if (use_radix && prompt_len > block_toks) {
-        auto [mlen, snap] = radix_cache_->match_prefix(prompt_tokens);
-        // Only restore snapshot into speculative mode if its MTP KV was also captured
-        const bool snap_compatible = (snap != nullptr && mlen > 0 && (!use_spec || snap->has_mtp_kv));
-        if (snap_compatible) {
-            restore_kv_snapshot(*snap, prompt_tokens);
-            if (use_spec && snap->last_main_hidden_bf16.size() == mh_stride && mh_stride > 0) {
-                SPARK_CUDA_CHECK(cudaMemcpyAsync(last_mh_dev_.data(), snap->last_main_hidden_bf16.data(),
-                                                 mh_stride * sizeof(uint16_t), cudaMemcpyHostToDevice, stream_));
-                has_last_mh = true;
-            }
+        auto [mlen, snap] = radix_cache_->match_prefix(prompt_tokens, use_spec);
+        if (snap != nullptr && mlen > 0) {
             matched_len = mlen;
+            matched_snap = std::move(snap);
         }
     }
-    if (matched_len == 0) {
+    if (comm_->world_size() > 1) {
+        // Ensure every rank agrees on matched_len (fallback to 0 on any cross-rank cache discrepancy).
+        std::vector<int32_t> all_mlen(static_cast<size_t>(comm_->world_size()), 0);
+        int32_t local_mlen = matched_len;
+        comm_->all_gather_bytes_host(&local_mlen, all_mlen.data(), sizeof(int32_t));
+        bool all_same = true;
+        for (int r = 1; r < comm_->world_size(); ++r) {
+            if (all_mlen[static_cast<size_t>(r)] != all_mlen[0]) all_same = false;
+        }
+        if (!all_same) {
+            matched_len = 0;
+            matched_snap.reset();
+        }
+    }
+    if (matched_len > 0 && matched_snap) {
+        restore_kv_snapshot(*matched_snap, prompt_tokens);
+        if (use_spec && matched_snap->last_main_hidden_bf16.size() == mh_stride && mh_stride > 0) {
+            SPARK_CUDA_CHECK(cudaMemcpyAsync(last_mh_dev_.data(), matched_snap->last_main_hidden_bf16.data(),
+                                             mh_stride * sizeof(uint16_t), cudaMemcpyHostToDevice, stream_));
+            has_last_mh = true;
+        }
+    } else {
+        matched_len = 0;
         reset_kv_cache();
     }
 
@@ -141,8 +161,15 @@ std::vector<int32_t> DeepSeekV41Model::generate(const std::vector<int32_t>& prom
     for (int seg_end : seg_ends) {
         if (seg_end <= prefill_pos) continue;
         while (prefill_pos < seg_end) {
-            // Keep idx_sc = cur_chunk * comp_len * 4 <= 128 MiB at long contexts (up to 32K)
-            const int cur_chunk = (prefill_pos >= 8192) ? std::min(max_prefill_chunk, 1024) : max_prefill_chunk;
+            // Keep idx_sc = cur_chunk * comp_len * 4 <= 128 MiB at all contexts (including 8K..32K+)
+            int cur_chunk = max_prefill_chunk;
+            while (cur_chunk > 256) {
+                int est_comp = prefill_pos + cur_chunk;
+                if (static_cast<uint64_t>(cur_chunk) * static_cast<uint64_t>(est_comp) * 4ULL <= (128ULL * 1024 * 1024)) {
+                    break;
+                }
+                cur_chunk /= 2;
+            }
             int step_end = std::min(seg_end, prefill_pos + cur_chunk);
             std::vector<int32_t> chunk(prompt_tokens.begin() + prefill_pos, prompt_tokens.begin() + step_end);
             int c_len = static_cast<int>(chunk.size());
@@ -187,14 +214,17 @@ std::vector<int32_t> DeepSeekV41Model::generate(const std::vector<int32_t>& prom
     auto select_next_token = [&](std::vector<float>& step_logits, const std::vector<int32_t>& g_ids) -> int32_t {
         if (use_gpu_greedy && !g_ids.empty()) return g_ids[0];
         int32_t tok = cfg_.eos_token_id;
-        if (!constrained || comm_->rank() == 0) {
+        if (comm_->rank() == 0) {
             if (logit_processor) {
                 logit_processor(step_logits.data(), cfg_.vocab_size);
             }
             tok = sample_logits(step_logits.data(), cfg_.vocab_size, params, rng);
         }
-        if (constrained && comm_->world_size() > 1) {
-            comm_->broadcast_ctrl_bytes_host(&tok, sizeof(int32_t), 0);
+        if (comm_->world_size() > 1) {
+            // Always broadcast rank-0 sampled token so non-greedy / constrained ranks stay in lockstep.
+            std::vector<int32_t> all_toks(static_cast<size_t>(comm_->world_size()), cfg_.eos_token_id);
+            comm_->all_gather_bytes_host(&tok, all_toks.data(), sizeof(int32_t));
+            tok = all_toks[0];
         }
         return tok;
     };
@@ -204,9 +234,6 @@ std::vector<int32_t> DeepSeekV41Model::generate(const std::vector<int32_t>& prom
     output.push_back(next_tok);
     if (on_token) on_token(next_tok);
 
-    if (params.expert_topp > 0.0f && params.expert_topp <= 1.0f && std::fabs(params.expert_topp - expert_topp_) > 1e-6f) {
-        set_expert_topp(params.expert_topp);
-    }
     int cur_pos = prompt_len;
     int total_drafted = 0, total_accepted = 0, skipped_steps = 0;
     int total_copy_drafted = 0, total_copy_accepted = 0;
@@ -315,10 +342,23 @@ std::vector<int32_t> DeepSeekV41Model::generate(const std::vector<int32_t>& prom
 
                 int accepted = 0;
                 int32_t bonus_tok = cfg_.eos_token_id;
+                std::vector<int32_t> verify_toks(drafts.size() + 1, cfg_.eos_token_id);
+                if (is_greedy) {
+                    for (size_t i = 0; i <= drafts.size(); ++i) verify_toks[i] = greedy_ids[i];
+                } else {
+                    if (comm_->rank() == 0) {
+                        for (size_t i = 0; i <= drafts.size(); ++i) {
+                            verify_toks[i] = sample_logits(all_l.data() + i * cfg_.vocab_size, cfg_.vocab_size, params, rng);
+                        }
+                    }
+                    if (comm_->world_size() > 1) {
+                        std::vector<int32_t> all_vt(static_cast<size_t>(comm_->world_size()) * verify_toks.size(), cfg_.eos_token_id);
+                        comm_->all_gather_bytes_host(verify_toks.data(), all_vt.data(), verify_toks.size() * sizeof(int32_t));
+                        std::memcpy(verify_toks.data(), all_vt.data(), verify_toks.size() * sizeof(int32_t));
+                    }
+                }
                 for (size_t i = 0; i < drafts.size(); ++i) {
-                    int32_t target_tok = is_greedy
-                                             ? greedy_ids[i]
-                                             : sample_logits(all_l.data() + i * cfg_.vocab_size, cfg_.vocab_size, params, rng);
+                    int32_t target_tok = verify_toks[i];
                     if (target_tok == drafts[i]) {
                         output.push_back(target_tok);
                         if (on_token) on_token(target_tok);
@@ -355,9 +395,7 @@ std::vector<int32_t> DeepSeekV41Model::generate(const std::vector<int32_t>& prom
                 if (accepted == static_cast<int>(drafts.size()) &&
                     static_cast<int>(output.size()) < eff_max_new &&
                     output.back() != cfg_.eos_token_id) {
-                    bonus_tok = is_greedy
-                                    ? greedy_ids[drafts.size()]
-                                    : sample_logits(all_l.data() + drafts.size() * cfg_.vocab_size, cfg_.vocab_size, params, rng);
+                    bonus_tok = verify_toks[drafts.size()];
                 }
                 if (static_cast<int>(output.size()) < eff_max_new && output.back() != cfg_.eos_token_id) {
                     output.push_back(bonus_tok);
@@ -384,6 +422,9 @@ std::vector<int32_t> DeepSeekV41Model::generate(const std::vector<int32_t>& prom
                 cur_pos += advance;
                 if (static_cast<int>(token_history_.size()) > cur_pos) {
                     token_history_.resize(cur_pos);
+                }
+                if (static_cast<int>(image_mask_history_.size()) > cur_pos) {
+                    image_mask_history_.resize(cur_pos);
                 }
                 continue;
             }

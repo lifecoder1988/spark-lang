@@ -1,12 +1,9 @@
 #include "spark/model.hpp"
 #include "spark/kernels.cuh"
-#include "spark/log.hpp"
 #include "spark/runtime_config.hpp"
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
-#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <numeric>
@@ -98,22 +95,23 @@ DeepSeekV41Model::~DeepSeekV41Model() {
 
 void DeepSeekV41Model::init_buffers() {
     const int max_seq = cfg_.runtime_max_seq_len;
+    const int rope_len = max_seq + std::max(8, cfg_.dspark_block_size);
     const int rope_half = cfg_.qk_rope_head_dim / 2;
 
-    rope_cos_sw_.allocate(static_cast<size_t>(max_seq) * rope_half * sizeof(float));
-    rope_sin_sw_.allocate(static_cast<size_t>(max_seq) * rope_half * sizeof(float));
-    rope_cos_comp_.allocate(static_cast<size_t>(max_seq) * rope_half * sizeof(float));
-    rope_sin_comp_.allocate(static_cast<size_t>(max_seq) * rope_half * sizeof(float));
+    rope_cos_sw_.allocate(static_cast<size_t>(rope_len) * rope_half * sizeof(float));
+    rope_sin_sw_.allocate(static_cast<size_t>(rope_len) * rope_half * sizeof(float));
+    rope_cos_comp_.allocate(static_cast<size_t>(rope_len) * rope_half * sizeof(float));
+    rope_sin_comp_.allocate(static_cast<size_t>(rope_len) * rope_half * sizeof(float));
 
     // SW-only layers use base rope_theta without YaRN; compressed layers use compress_rope_theta + YaRN
     kernels::launch_precompute_rope(
         rope_cos_sw_.as<float>(), rope_sin_sw_.as<float>(),
-        max_seq, cfg_.qk_rope_head_dim, 0, cfg_.rope_theta,
+        rope_len, cfg_.qk_rope_head_dim, 0, cfg_.rope_theta,
         cfg_.rope_factor, cfg_.rope_beta_fast, cfg_.rope_beta_slow, stream_);
 
     kernels::launch_precompute_rope(
         rope_cos_comp_.as<float>(), rope_sin_comp_.as<float>(),
-        max_seq, cfg_.qk_rope_head_dim, cfg_.original_max_position_embeddings,
+        rope_len, cfg_.qk_rope_head_dim, cfg_.original_max_position_embeddings,
         cfg_.compress_rope_theta, cfg_.rope_factor, cfg_.rope_beta_fast, cfg_.rope_beta_slow, stream_);
 
     // Per-layer CSA2 KV caches (compact FP4 E4M3 compressed KV = ~288 B/tok per source layer!)
@@ -233,8 +231,14 @@ void DeepSeekV41Model::init_buffers() {
                   << " (local_experts=" << mp.exp_count << ", local_inter=" << mp.inter_dim << ")\n";
     }
 
-    // Preallocate reusable activation buffers & scratch arena (zero per-step cudaMalloc)
-    const int max_chunk = std::min(RuntimeConfig::global().prefill_chunk, max_seq);
+    // Preallocate reusable activation buffers & scratch arena (zero per-step cudaMalloc).
+    // On EP=3 / single-node (!tp_attn, 64 local heads), cap prefill chunk at 2048 so
+    // q + attn_o + h_next + idx_sc stay comfortably inside the 768 MiB ScratchArena & 112 GiB RSS budget.
+    const bool tp_attn = (weights_->parallel_mode() == ParallelMode::TP_EP_2X && comm_->world_size() > 1);
+    int max_chunk = std::min(RuntimeConfig::global().prefill_chunk, max_seq);
+    if (!tp_attn && cfg_.num_attention_heads >= 64) {
+        max_chunk = std::min(max_chunk, 2048);
+    }
     max_prefill_chunk_ = max_chunk;
     h_buf_.allocate(static_cast<size_t>(max_chunk) * cfg_.hc_mult * cfg_.hidden_size * sizeof(__nv_bfloat16));
     pre_mix_buf_.allocate(static_cast<size_t>(max_chunk) * cfg_.hc_mult * sizeof(float));
@@ -255,7 +259,9 @@ void DeepSeekV41Model::init_buffers() {
     }
 
     // Scratch arena sized generously for chunked prefill (up to max_chunk=2048/4096) & decode
-    size_t scratch_bytes = (max_chunk > 2048) ? (768ULL * 1024 * 1024) : (512ULL * 1024 * 1024);
+    size_t scratch_bytes = (max_chunk > 2048 || (!tp_attn && cfg_.num_attention_heads >= 64 && max_chunk > 1024))
+                               ? (768ULL * 1024 * 1024)
+                               : (512ULL * 1024 * 1024);
     if (cfg_.hidden_size <= 1024) scratch_bytes = 32ULL * 1024 * 1024;
     scratch_.reserve(scratch_bytes);
 
@@ -501,6 +507,7 @@ RadixKVSnapshot DeepSeekV41Model::capture_kv_snapshot(int prefix_len,
 void DeepSeekV41Model::restore_kv_snapshot(const RadixKVSnapshot& snap,
                                            const std::vector<int32_t>& prefix_tokens) {
     token_history_.assign(prefix_tokens.begin(), prefix_tokens.begin() + snap.prefix_len);
+    image_mask_history_.clear();
     active_kv_source_layer_ = snap.active_kv_source_layer;
     shared_topk_seqlen_ = 0;
     shared_topk_comp_k_ = 0;
@@ -576,12 +583,21 @@ void DeepSeekV41Model::rollback_compressor_after_verify(const std::vector<Compre
         if (!cfg_.is_kv_source(l)) continue;
         int ratio = std::max(1, cfg_.compress_ratio(l));
         kv_caches_[l].comp_len = new_end_pos / ratio;
-        // If no new group completed and partial buffer was untouched before verify_start_pos,
-        // restore any pre-verify slots that rejected drafts could have wrapped over.
+        // Restore pre-verify partial slots [0 .. verify_start_pos % ratio - 1] if we stayed in the
+        // same partial group and rejected drafts could have wrapped modulo `ratio` over them.
         if (ratio > 1 && l < static_cast<int>(saved.size()) &&
-            !saved[l].comp_kv_state.empty() && new_end_pos == verify_start_pos) {
-            kv_caches_[l].comp_kv_state = saved[l].comp_kv_state;
-            kv_caches_[l].comp_score_state = saved[l].comp_score_state;
+            !saved[l].comp_kv_state.empty() &&
+            (new_end_pos / ratio) == (verify_start_pos / ratio)) {
+            int pre_slots = verify_start_pos % ratio;
+            if (pre_slots > 0) {
+                size_t elems = static_cast<size_t>(pre_slots) * cfg_.head_dim;
+                std::memcpy(kv_caches_[l].comp_kv_state.data(),
+                            saved[l].comp_kv_state.data(),
+                            elems * sizeof(float));
+                std::memcpy(kv_caches_[l].comp_score_state.data(),
+                            saved[l].comp_score_state.data(),
+                            elems * sizeof(float));
+            }
         }
     }
 }

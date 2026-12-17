@@ -8,8 +8,6 @@
 
 namespace spark {
 
-class Communicator;
-
 // Centralized, validated runtime configuration for all SPARK_* environment variables.
 // Eliminates scattered std::getenv() calls and provides cluster_consistency_hash() so
 // multi-rank deployments fail fast if nodes diverge on numerically/collectively relevant knobs.
@@ -23,6 +21,7 @@ struct RuntimeConfig {
 
     // Execution, caching & speculative decoding
     bool disable_decode_graph = false;   // SPARK_DISABLE_DECODE_GRAPH
+    bool disable_pdl = false;            // SPARK_DISABLE_PDL
     bool disable_radix_cache = false;    // SPARK_DISABLE_RADIX_CACHE
     size_t radix_cache_mb = 2048;        // SPARK_RADIX_CACHE_MB
     size_t engram_cache_mb = 512;        // SPARK_ENGRAM_CACHE_MB
@@ -59,18 +58,18 @@ struct RuntimeConfig {
     static RuntimeConfig from_env();
 
     // Process-wide validated configuration singleton (lazy-loaded from env; overridable in tests).
-    static const RuntimeConfig& global();
+    // Returns a thread-safe value copy so concurrent set_global()/reload_from_env() never causes UAF.
+    static RuntimeConfig global();
     static void set_global(RuntimeConfig cfg);
     static void reload_from_env();
+    // Lock-free fast-path accessor for hot CUDA kernel launchers (updated atomically on set_global).
+    static bool pdl_enabled_fast();
 
     // Deterministic FNV-1a 64-bit fingerprint over all collective/numerical fields that must match across ranks.
     uint64_t cluster_consistency_hash() const;
 
     // Human-readable startup summary (secrets such as api_key are never printed).
     std::string summary() const;
-
-    // Cross-rank verification via Communicator::all_gather_bytes_host; throws on any rank mismatch.
-    static void verify_cluster_consistency(Communicator& comm, const RuntimeConfig& cfg);
 };
 
 }  // namespace spark

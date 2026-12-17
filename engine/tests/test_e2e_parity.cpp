@@ -440,6 +440,41 @@ int test_tcp_2rank_allreduce() {
     return 0;
 }
 
+int test_tcp_3rank_allreduce() {
+    TopologyConfig t[3];
+    std::vector<std::string> peers = {"127.0.0.1:39520", "127.0.0.1:39521", "127.0.0.1:39522"};
+    for (int r = 0; r < 3; ++r) {
+        t[r].rank = r; t[r].world_size = 3; t[r].transport = "tcp";
+        t[r].peer_addrs = peers;
+    }
+    bool ok[3] = {false, false, false};
+    float vals[3] = {1.25f, 2.50f, 3.75f};
+    std::vector<float> outs[3];
+    auto run_rank = [](const TopologyConfig& topo, float init_v, bool& ok_out, std::vector<float>& out_v) {
+        auto comm = create_communicator(topo);
+        GpuBuffer dbuf(32 * sizeof(float));
+        std::vector<float> h(32, init_v);
+        cudaMemcpy(dbuf.data(), h.data(), 32 * sizeof(float), cudaMemcpyHostToDevice);
+        comm->all_reduce_sum_f32(dbuf.as<float>(), 32, nullptr);
+        cudaDeviceSynchronize();
+        out_v.resize(32);
+        cudaMemcpy(out_v.data(), dbuf.data(), 32 * sizeof(float), cudaMemcpyDeviceToHost);
+        ok_out = true;
+        for (float v : out_v) if (!(std::abs(v - 7.5f) <= 1e-4f)) ok_out = false;
+        comm->barrier();
+    };
+    std::thread th2(run_rank, std::cref(t[2]), vals[2], std::ref(ok[2]), std::ref(outs[2]));
+    std::thread th1(run_rank, std::cref(t[1]), vals[1], std::ref(ok[1]), std::ref(outs[1]));
+    std::thread th0(run_rank, std::cref(t[0]), vals[0], std::ref(ok[0]), std::ref(outs[0]));
+    th0.join(); th1.join(); th2.join();
+    if (!ok[0] || !ok[1] || !ok[2] || outs[0] != outs[1] || outs[1] != outs[2]) {
+        std::cerr << "FAIL: 3-rank TCP all_reduce_sum_f32 mismatch or non-bit-exact across ranks\n";
+        return 1;
+    }
+    std::cout << "[PASS] test_tcp_3rank_allreduce (3-rank deterministic bit-exact sum=7.5 verified)\n";
+    return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -447,7 +482,8 @@ int main() {
     rc |= test_radix_tree_split_and_lru();      // S5 RadixAttention Trie split & LRU eviction
     rc |= test_synthetic_dsv41_forward(true);   // 2x Spark EXL3 2.75 bpw + S5 Radix + Decode CUDA Graph
     rc |= test_synthetic_dsv41_forward(false);  // 3x Spark Native MXFP4 + S5 Radix + Decode CUDA Graph
-    rc |= test_tcp_2rank_allreduce();           // Multi-rank collective comm
+    rc |= test_tcp_2rank_allreduce();           // 2-rank collective comm
+    rc |= test_tcp_3rank_allreduce();           // 3-rank deterministic collective comm
     if (rc == 0) std::cout << "ALL E2E PARITY TESTS PASSED!\n";
     return rc;
 }

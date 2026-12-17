@@ -27,13 +27,23 @@ std::string trim_ws(std::string_view sv) {
 
 bool extract_attr(std::string_view tag_attrs, std::string_view attr_name, std::string& out_val) {
     std::string needle = std::string(attr_name) + "=\"";
-    size_t pos = tag_attrs.find(needle);
-    if (pos == std::string_view::npos) return false;
-    pos += needle.size();
-    size_t end = tag_attrs.find('"', pos);
-    if (end == std::string_view::npos) return false;
-    out_val.assign(tag_attrs.substr(pos, end - pos));
-    return true;
+    size_t search_pos = 0;
+    while (search_pos < tag_attrs.size()) {
+        size_t pos = tag_attrs.find(needle, search_pos);
+        if (pos == std::string_view::npos) return false;
+        // Require start-of-string or ASCII whitespace boundary before attribute name (prevents filename= matching name=).
+        if (pos > 0 && tag_attrs[pos - 1] != ' ' && tag_attrs[pos - 1] != '\t' &&
+            tag_attrs[pos - 1] != '\r' && tag_attrs[pos - 1] != '\n') {
+            search_pos = pos + 1;
+            continue;
+        }
+        pos += needle.size();
+        size_t end = tag_attrs.find('"', pos);
+        if (end == std::string_view::npos) return false;
+        out_val.assign(tag_attrs.substr(pos, end - pos));
+        return true;
+    }
+    return false;
 }
 
 bool parse_single_invoke(std::string_view invoke_block, int call_idx, ToolCall& out) {
@@ -111,6 +121,7 @@ bool parse_single_invoke(std::string_view invoke_block, int call_idx, ToolCall& 
     if (sep != std::string::npos) {
         out.namespace_name = full_name.substr(0, sep);
         out.name = full_name.substr(sep + 2);
+        if (out.name.empty()) return false;
     } else {
         out.name = full_name;
     }
@@ -280,9 +291,12 @@ std::string serialize_tool_calls_json(const std::vector<ToolCall>& calls) {
     oss << "[";
     for (size_t i = 0; i < calls.size(); ++i) {
         if (i) oss << ",";
+        std::string fn_name = calls[i].namespace_name.empty()
+            ? calls[i].name
+            : (calls[i].namespace_name + "::" + calls[i].name);
         oss << "{\"id\":\"" << json_escape(calls[i].id)
             << "\",\"type\":\"function\",\"function\":{\"name\":\""
-            << json_escape(calls[i].name)
+            << json_escape(fn_name)
             << "\",\"arguments\":\""
             << json_escape(calls[i].arguments) << "\"}}";
     }
@@ -294,6 +308,7 @@ ToolStreamParser::ToolStreamParser(bool thinking_enabled)
     : phase_(thinking_enabled ? Phase::Thinking : Phase::Content) {}
 
 void ToolStreamParser::parse_completed_invokes(std::vector<Delta>& out, bool final_flush) {
+    (void)final_flush;
     const size_t inv_close_len = std::char_traits<char>::length(kInvokeClose);
     while (true) {
         size_t is = dsml_buf_.find(kInvokePrefix);
@@ -306,10 +321,10 @@ void ToolStreamParser::parse_completed_invokes(std::vector<Delta>& out, bool fin
         }
         size_t ie = dsml_buf_.find(kInvokeClose, is);
         if (ie == std::string::npos) {
-            if (!final_flush) break;
-            ie = dsml_buf_.size();
+            // Never emit a truncated/unterminated <｜DSML｜ invoke> (e.g. cut off by max_tokens) as valid tool_calls!
+            break;
         }
-        size_t span_end = (ie < dsml_buf_.size()) ? (ie + inv_close_len) : dsml_buf_.size();
+        size_t span_end = ie + inv_close_len;
         ToolCall tc;
         int idx = static_cast<int>(emitted_tools_.size());
         if (parse_single_invoke(std::string_view(dsml_buf_).substr(is, span_end - is), idx + 1, tc)) {

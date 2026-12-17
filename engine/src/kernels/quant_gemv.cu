@@ -926,22 +926,22 @@ __global__ void fp32_batched_gemv_kernel(
 
 // High-occupancy Split-K FP32 batched GEMV (1 row/warp, split_k in blockIdx.z)
 // Eliminates low-occupancy stall on MoE router gate.weight [384, 5120] (384/4*4 = 384 blocks on 48 SMs!)
+// Deterministic Split-K FP32 GEMV for narrow small-M router / confidence-head projections:
+// Writes per-(m, n, ks) partial sums into g_gemv_splitk_scratch (ZERO atomicAdd, 100% rank-deterministic!).
 template <int M_TILE>
-__global__ void fp32_batched_splitk_kernel(
+__global__ void fp32_batched_gemv_splitk_kernel(
     const __nv_bfloat16* __restrict__ x,
     const float* __restrict__ w,
-    float* __restrict__ y,
-    int M, int N, int K, int split_k) {
+    float* __restrict__ partial,
+    int M, int N, int K) {
     int warp_id = threadIdx.x >> 5;
     int lane    = threadIdx.x & 31;
     int row_n   = blockIdx.x * 4 + warp_id;
-    int m_base  = blockIdx.y * M_TILE;
-    int ks      = blockIdx.z;
-    if (row_n >= N || m_base >= M) return;
-    int m_cnt = min(M_TILE, M - m_base);
+    int ks      = blockIdx.y;
+    if (row_n >= N) return;
 
     const int k8 = K >> 3;
-    const int chunk = (k8 + split_k - 1) / split_k;
+    const int chunk = (k8 + kGemvSplitK - 1) / kGemvSplitK;
     const int i_beg = ks * chunk;
     const int i_end = min(k8, i_beg + chunk);
     const float4* w_ptr = reinterpret_cast<const float4*>(w + static_cast<size_t>(row_n) * K);
@@ -955,8 +955,8 @@ __global__ void fp32_batched_splitk_kernel(
         float4 wb = __ldg(w_ptr + i * 2 + 1);
         #pragma unroll
         for (int m = 0; m < M_TILE; ++m) {
-            if (m < m_cnt) {
-                const uint4* xm8 = reinterpret_cast<const uint4*>(x + static_cast<size_t>(m_base + m) * K);
+            if (m < M) {
+                const uint4* xm8 = reinterpret_cast<const uint4*>(x + static_cast<size_t>(m) * K);
                 uint4 xv = __ldg(xm8 + i);
                 const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
                 float2 a0 = __bfloat1622float2(x2[0]);
@@ -974,9 +974,43 @@ __global__ void fp32_batched_splitk_kernel(
     }
     #pragma unroll
     for (int m = 0; m < M_TILE; ++m) {
-        if (m < m_cnt) {
+        if (m < M) {
             float v = warp_sum(acc[m]);
-            if (lane == 0) atomicAdd(&y[static_cast<size_t>(m_base + m) * N + row_n], v);
+            if (lane == 0) {
+                partial[(static_cast<size_t>(m) * N + row_n) * kGemvSplitK + ks] = v;
+            }
+        }
+    }
+}
+
+// Generic FP16 weight linear kernel (FP32 accumulation; satisfies MTP Confidence Head BF16/F16 contract).
+template <typename OutT>
+__global__ void fp16_linear_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const __half* __restrict__ w,
+    OutT* __restrict__ y,
+    int M, int N, int K,
+    bool accumulate) {
+    int warp_id = threadIdx.x >> 5;
+    int lane    = threadIdx.x & 31;
+    int row_n   = blockIdx.x * 4 + warp_id;
+    int row_m   = blockIdx.y;
+    if (row_n >= N || row_m >= M) return;
+
+    const __nv_bfloat16* xm = x + static_cast<size_t>(row_m) * K;
+    const __half* wn = w + static_cast<size_t>(row_n) * K;
+    float acc = 0.0f;
+    for (int k = lane; k < K; k += 32) {
+        acc = fmaf(__bfloat162float(xm[k]), __half2float(wn[k]), acc);
+    }
+    float sum = warp_sum(acc);
+    if (lane == 0) {
+        size_t idx = static_cast<size_t>(row_m) * N + row_n;
+        if constexpr (std::is_same_v<OutT, float>) {
+            y[idx] = accumulate ? (y[idx] + sum) : sum;
+        } else {
+            float prev = accumulate ? __bfloat162float(y[idx]) : 0.0f;
+            y[idx] = __float2bfloat16(prev + sum);
         }
     }
 }
@@ -994,6 +1028,7 @@ void launch_exl3_trellis_gemm(
     int bpw_x100,
     bool accumulate,
     cudaStream_t stream) {
+    if (M <= 0 || N <= 0 || K <= 0) return;
     dim3 grid((N + 15) / 16, M);
     int row_bits = (16 * bpw_x100) / 100;
     if (row_bits == 44) {
@@ -1019,6 +1054,7 @@ static void dispatch_linear_impl(
     int M, int N, int K,
     bool accumulate,
     cudaStream_t stream) {
+    if (M <= 0 || N <= 0 || K <= 0) return;
     switch (weight.dtype) {
         case TensorDType::BF16: {
             if (M >= 2 && M <= kGemvSplitKMaxM && N <= kGemvSplitKMaxN && K >= 2048 && (K % 8 == 0)) {
@@ -1073,17 +1109,34 @@ static void dispatch_linear_impl(
             }
             break;
         }
+        case TensorDType::FP16: {
+            dim3 grid((N + 3) / 4, M);
+            fp16_linear_kernel<OutT><<<grid, 128, 0, stream>>>(
+                x, static_cast<const __half*>(weight.data), y, M, N, K, accumulate);
+            break;
+        }
         case TensorDType::FP32: {
             if constexpr (std::is_same_v<OutT, float>) {
-                if (M >= 1 && M <= 16 && N <= 1024 && K >= 2048 && (K % 8 == 0)) {
-                    int split_k = (M == 1) ? 4 : 4;
-                    if (!accumulate) {
-                        cudaMemsetAsync(y, 0, static_cast<size_t>(M) * N * sizeof(float), stream);
+                if (M >= 1 && M <= kGemvSplitKMaxM && N <= kGemvSplitKMaxN && K >= 2048 && (K % 8 == 0)) {
+                    if (float* partial = g_gemv_splitk_scratch.get(stream)) {
+                        auto run_fp32_sk = [&](auto m_tag) {
+                            constexpr int MT = decltype(m_tag)::value;
+                            dim3 grid((N + 3) / 4, kGemvSplitK);
+                            fp32_batched_gemv_splitk_kernel<MT><<<grid, 128, 0, stream>>>(
+                                x, static_cast<const float*>(weight.data), partial, M, N, K);
+                        };
+                        if (M == 1) run_fp32_sk(std::integral_constant<int, 1>{});
+                        else if (M == 2) run_fp32_sk(std::integral_constant<int, 2>{});
+                        else if (M == 3) run_fp32_sk(std::integral_constant<int, 3>{});
+                        else if (M == 4) run_fp32_sk(std::integral_constant<int, 4>{});
+                        else if (M == 5) run_fp32_sk(std::integral_constant<int, 5>{});
+                        else if (M == 6) run_fp32_sk(std::integral_constant<int, 6>{});
+                        else run_fp32_sk(std::integral_constant<int, 8>{});
+                        int tot = M * N;
+                        gemv_splitk_reduce_kernel<OutT, kGemvSplitK><<<(tot + 255) / 256, 256, 0, stream>>>(
+                            partial, y, tot, accumulate);
+                        break;
                     }
-                    dim3 grid((N + 3) / 4, (M + 7) / 8, split_k);
-                    fp32_batched_splitk_kernel<8><<<grid, 128, 0, stream>>>(
-                        x, static_cast<const float*>(weight.data), y, M, N, K, split_k);
-                    break;
                 }
             }
             if (M >= 2 && M <= 16 && (K % 8 == 0)) {

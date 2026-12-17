@@ -18,7 +18,7 @@ from typing import Any
 import numpy as np
 
 from tools.quantizer.eaq_planner import EAQPlan, plan_1214_budget
-from tools.quantizer.spkw_io import (
+from tools.common.spkw_io import (
     ParallelMode,
     StreamingSpkwWriter,
     TensorDType,

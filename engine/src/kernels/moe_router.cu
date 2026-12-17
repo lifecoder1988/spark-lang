@@ -305,12 +305,14 @@ void launch_swiglu_clamped(
 }
 
 void launch_add_f32_to_bf16(__nv_bfloat16* dst, const float* src, size_t n, cudaStream_t stream) {
+    if (n == 0) return;
     int threads = 256;
     int blocks = static_cast<int>((n + threads - 1) / threads);
     add_f32_to_bf16_kernel<<<blocks, threads, 0, stream>>>(dst, src, n);
 }
 
 void launch_bf16_to_f32_add(float* dst, const __nv_bfloat16* src, size_t n, cudaStream_t stream) {
+    if (n == 0) return;
     int threads = 256;
     int blocks = static_cast<int>((n + threads - 1) / threads);
     bf16_to_f32_add_kernel<<<blocks, threads, 0, stream>>>(dst, src, n);

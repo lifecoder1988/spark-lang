@@ -18,7 +18,7 @@ from tools.abliterate.orthogonalize import (
     norm_preserving_orthogonalize,
     quantize_mxfp8_ue8m0,
 )
-from tools.quantizer.spkw_io import TensorDType, TensorRecord, write_spko
+from tools.common.spkw_io import TensorDType, TensorRecord, write_spko
 
 
 def build_wo_b_overlay_from_tensors(

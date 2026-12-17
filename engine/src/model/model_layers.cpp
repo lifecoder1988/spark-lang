@@ -1,15 +1,11 @@
 #include "spark/model.hpp"
 #include "spark/kernels.cuh"
-#include "spark/log.hpp"
 #include "spark/runtime_config.hpp"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
-#include <cstdlib>
 #include <cstring>
-#include <iostream>
-#include <numeric>
 #include <stdexcept>
 
 namespace spark {
@@ -401,8 +397,21 @@ void DeepSeekV41Model::run_seg_attn_post_and_allreduce(int layer_id,
         SPARK_CUDA_CHECK(cudaStreamSynchronize(stream_));
         cudaGraph_t graph = nullptr;
         SPARK_CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed));
+        bool captured = false;
+        struct CaptureAbortGuard {
+            cudaStream_t s;
+            bool& done;
+            ~CaptureAbortGuard() {
+                if (!done) {
+                    cudaGraph_t tmp = nullptr;
+                    cudaStreamEndCapture(s, &tmp);
+                    if (tmp) cudaGraphDestroy(tmp);
+                }
+            }
+        } cap_guard{stream_, captured};
         post_body();
         SPARK_CUDA_CHECK(cudaStreamEndCapture(stream_, &graph));
+        captured = true;
         SPARK_CUDA_CHECK(cudaGraphInstantiate(&seg_attn_post_graphs_[gidx], graph, 0));
         SPARK_CUDA_CHECK(cudaGraphDestroy(graph));
         SPARK_CUDA_CHECK(cudaGraphLaunch(seg_attn_post_graphs_[gidx], stream_));
@@ -472,7 +481,11 @@ void DeepSeekV41Model::run_attention(int layer_id,
     auto* attn_o = use_seg_post_graph
                        ? seg_attn_o_.as<__nv_bfloat16>()
                        : scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(seqlen) * n_local_heads * cfg_.head_dim);
-    run_attention_kv_slice(layer_id, x_norm, qr_norm, q, kv_norm, pos_dev, attn_o, seqlen, start_pos, n_local_heads);
+    {
+        const size_t kv_slice_mark = scratch_.mark();
+        run_attention_kv_slice(layer_id, x_norm, qr_norm, q, kv_norm, pos_dev, attn_o, seqlen, start_pos, n_local_heads);
+        scratch_.restore(kv_slice_mark);
+    }
     if (profile_enabled_) tp = std::chrono::steady_clock::now();
 
     int group_in_dim = (n_local_heads * cfg_.head_dim) / n_local_groups;
@@ -912,16 +925,19 @@ void DeepSeekV41Model::run_decode_ffn_block(int layer_id,
                 exp_start, exp_count, topk, D, cfg_.moe_intermediate_size,
                 stream_);
         } else {
+            int uniform_bpw = (layer_id < static_cast<int>(layer_uniform_exl3_bpw_.size()))
+                                  ? layer_uniform_exl3_bpw_[layer_id]
+                                  : 0;
             kernels::launch_moe_decode_w13_swiglu(
                 x_norm, desc_buf.as<kernels::ExpertWeightDesc>(),
                 topk_i, topk_w, act_buf,
                 exp_start, exp_count, topk, D, cfg_.moe_intermediate_size,
-                cfg_.swiglu_limit, stream_);
+                cfg_.swiglu_limit, stream_, uniform_bpw);
             kernels::launch_moe_decode_w2_reduce(
                 act_buf, desc_buf.as<kernels::ExpertWeightDesc>(),
                 topk_i, y_acc_f32,
                 exp_start, exp_count, topk, D, cfg_.moe_intermediate_size,
-                stream_);
+                stream_, uniform_bpw);
         }
 
         const auto& sh_w1 = weights_->get(pfx + "shared_experts.w1.weight");
@@ -942,8 +958,21 @@ void DeepSeekV41Model::run_decode_ffn_block(int layer_id,
         SPARK_CUDA_CHECK(cudaStreamSynchronize(stream_));
         cudaGraph_t graph = nullptr;
         SPARK_CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed));
+        bool captured = false;
+        struct CaptureAbortGuard {
+            cudaStream_t s;
+            bool& done;
+            ~CaptureAbortGuard() {
+                if (!done) {
+                    cudaGraph_t tmp = nullptr;
+                    cudaStreamEndCapture(s, &tmp);
+                    if (tmp) cudaGraphDestroy(tmp);
+                }
+            }
+        } cap_guard{stream_, captured};
         launch_body();
         SPARK_CUDA_CHECK(cudaStreamEndCapture(stream_, &graph));
+        captured = true;
         SPARK_CUDA_CHECK(cudaGraphInstantiate(&decode_ffn_graphs_[layer_id], graph, 0));
         SPARK_CUDA_CHECK(cudaGraphDestroy(graph));
     }
@@ -1019,8 +1048,21 @@ bool DeepSeekV41Model::try_run_layer_segmented(int layer_id,
         SPARK_CUDA_CHECK(cudaStreamSynchronize(stream_));
         cudaGraph_t graph = nullptr;
         SPARK_CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed));
+        bool captured = false;
+        struct CaptureAbortGuard {
+            cudaStream_t s;
+            bool& done;
+            ~CaptureAbortGuard() {
+                if (!done) {
+                    cudaGraph_t tmp = nullptr;
+                    cudaStreamEndCapture(s, &tmp);
+                    if (tmp) cudaGraphDestroy(tmp);
+                }
+            }
+        } cap_guard{stream_, captured};
         body();
         SPARK_CUDA_CHECK(cudaStreamEndCapture(stream_, &graph));
+        captured = true;
         SPARK_CUDA_CHECK(cudaGraphInstantiate(&gvec[gidx], graph, 0));
         SPARK_CUDA_CHECK(cudaGraphDestroy(graph));
         SPARK_CUDA_CHECK(cudaGraphLaunch(gvec[gidx], stream_));
@@ -1081,7 +1123,8 @@ bool DeepSeekV41Model::try_run_layer_segmented(int layer_id,
             int len = static_cast<int>(sl.tokens.size());
             if (len == 0) continue;
             int off = (*batch_offsets)[si];
-            swap_in_slot(batch_slots_[sl.slot_idx]);
+            SlotSwapGuard swap_guard(this, batch_slots_[sl.slot_idx]);
+            const size_t kv_slice_mark = scratch_.mark();
             run_attention_kv_slice(
                 layer_id,
                 x_norm + static_cast<size_t>(off) * D,
@@ -1091,7 +1134,7 @@ bool DeepSeekV41Model::try_run_layer_segmented(int layer_id,
                 pos_dev + off,
                 attn_o + static_cast<size_t>(off) * n_local_heads * cfg_.head_dim,
                 len, sl.start_pos, n_local_heads);
-            swap_in_slot(batch_slots_[sl.slot_idx]);
+            scratch_.restore(kv_slice_mark);
         }
     }
 
@@ -1632,6 +1675,19 @@ std::vector<float> DeepSeekV41Model::forward_internal(const std::vector<int32_t>
         SPARK_CUDA_CHECK(cudaMemcpy(image_mask_dev_.data(), chunk_img_mask.data(),
                                     static_cast<size_t>(seqlen), cudaMemcpyHostToDevice));
         active_img_mask_dev = image_mask_dev_.as<uint8_t>();
+    }
+
+    // Ensure reusable activation & topk buffers are large enough for seqlen (guards direct forward_logits calls)
+    const size_t need_h_bytes = static_cast<size_t>(seqlen) * hc * D * sizeof(__nv_bfloat16);
+    const size_t need_pre_bytes = static_cast<size_t>(seqlen) * hc * sizeof(float);
+    const size_t need_topk_bytes = static_cast<size_t>(seqlen) * (cfg_.sliding_window + cfg_.index_topk) * sizeof(int32_t);
+    if (h_buf_.bytes() < need_h_bytes || pre_mix_buf_.bytes() < need_pre_bytes) {
+        invalidate_decode_graphs();
+        if (h_buf_.bytes() < need_h_bytes) h_buf_.allocate(need_h_bytes);
+        if (pre_mix_buf_.bytes() < need_pre_bytes) pre_mix_buf_.allocate(need_pre_bytes);
+    }
+    if (shared_topk_idxs_dev_.bytes() < need_topk_bytes) {
+        shared_topk_idxs_dev_.allocate(need_topk_bytes);
     }
 
     // Single-launch broadcast embedding into hc_mult copies + identity pre_mix [1, 0, 0, 0] on GPU

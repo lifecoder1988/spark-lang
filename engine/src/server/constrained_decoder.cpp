@@ -1,5 +1,5 @@
 #include "spark/constrained_decoder.hpp"
-#include "spark/server.hpp"
+#include "spark/tokenizer.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -103,6 +103,7 @@ std::shared_ptr<VocabByteIndex> VocabByteIndex::build(const Tokenizer& tokenizer
     idx->token_bytes.resize(static_cast<size_t>(v));
     idx->is_special.assign(static_cast<size_t>(v), 0);
     idx->is_plain_utf8_str_safe.assign(static_cast<size_t>(v), 0);
+    idx->utf8_char_len.assign(static_cast<size_t>(v), 0);
 
     for (int32_t id = 0; id < v; ++id) {
         if (tokenizer.is_special_token(id)) {
@@ -115,6 +116,11 @@ std::shared_ptr<VocabByteIndex> VocabByteIndex::build(const Tokenizer& tokenizer
         idx->by_first_byte[first].push_back(id);
         if (check_plain_utf8_json_str_safe(b)) {
             idx->is_plain_utf8_str_safe[id] = 1;
+            uint32_t cp_cnt = 0;
+            for (unsigned char ch : b) {
+                if ((ch & 0xC0u) != 0x80u) ++cp_cnt;
+            }
+            idx->utf8_char_len[id] = static_cast<uint16_t>(std::min<uint32_t>(cp_cnt, 65535u));
         }
         idx->token_bytes[id] = std::move(b);
     }
@@ -148,9 +154,15 @@ const JsonValue* JsonSchemaConstrainedDecoder::resolve_ref(const std::string& re
 int JsonSchemaConstrainedDecoder::compile_node(const JsonValue& node,
                                                const JsonValue& root_doc,
                                                int depth,
+                                               std::unordered_map<const JsonValue*, int>& ref_memo,
                                                std::string* err) {
+    static constexpr size_t kMaxCompiledNodes = 4096;
     if (depth > kMaxSchemaDepth) {
         if (err) *err = "JSON Schema nesting depth exceeded";
+        return -1;
+    }
+    if (nodes_.size() >= kMaxCompiledNodes) {
+        if (err) *err = "JSON Schema node limit exceeded (max 4096)";
         return -1;
     }
     if (!node.is_object()) {
@@ -159,14 +171,25 @@ int JsonSchemaConstrainedDecoder::compile_node(const JsonValue& node,
         return id;
     }
 
-    // Handle $ref
+    // Handle $ref with pointer memoization (prevents exponential DAG DoS AND supports recursive schemas!)
     if (const auto* ref_v = node.find("$ref"); ref_v && ref_v->is_string()) {
         const JsonValue* target = resolve_ref(ref_v->str_val, root_doc);
         if (!target) {
             if (err) *err = "Unresolvable JSON Schema $ref: " + ref_v->str_val;
             return -1;
         }
-        return compile_node(*target, root_doc, depth + 1, err);
+        auto it = ref_memo.find(target);
+        if (it != ref_memo.end()) {
+            return it->second;
+        }
+        // Pre-allocate placeholder node so self-recursive $ref resolves to this node ID!
+        int placeholder_id = static_cast<int>(nodes_.size());
+        nodes_.push_back(SchemaNode{NodeKind::Any});
+        ref_memo[target] = placeholder_id;
+        int compiled_id = compile_node(*target, root_doc, depth, ref_memo, err);
+        if (compiled_id < 0) return -1;
+        nodes_[placeholder_id] = nodes_[compiled_id];
+        return placeholder_id;
     }
 
     // Handle const
@@ -218,7 +241,7 @@ int JsonSchemaConstrainedDecoder::compile_node(const JsonValue& node,
         nodes_.push_back(SchemaNode{NodeKind::Union});
         std::vector<int> kids;
         for (const auto& sub : union_v->arr_val) {
-            int cid = compile_node(sub, root_doc, depth + 1, err);
+            int cid = compile_node(sub, root_doc, depth + 1, ref_memo, err);
             if (cid < 0) return -1;
             kids.push_back(cid);
         }
@@ -236,9 +259,13 @@ int JsonSchemaConstrainedDecoder::compile_node(const JsonValue& node,
             if (!tv.is_string()) continue;
             JsonValue clone = node;
             clone.obj_val["type"] = tv;
-            int cid = compile_node(clone, root_doc, depth + 1, err);
+            int cid = compile_node(clone, root_doc, depth + 1, ref_memo, err);
             if (cid < 0) return -1;
             kids.push_back(cid);
+        }
+        if (kids.empty()) {
+            if (err) *err = "JSON Schema 'type' array contains no valid type strings";
+            return -1;
         }
         nodes_[uid].children = std::move(kids);
         return uid;
@@ -288,6 +315,10 @@ int JsonSchemaConstrainedDecoder::compile_node(const JsonValue& node,
         if (const auto* xl = node.find("maxLength"); xl && xl->is_number()) {
             sn.max_length = std::max(0, static_cast<int>(xl->as_int(-1)));
         }
+        if (sn.max_length >= 0 && sn.min_length > sn.max_length) {
+            if (err) *err = "Unsatisfiable JSON Schema string: minLength > maxLength";
+            return -1;
+        }
         nodes_.push_back(std::move(sn));
         return id;
     }
@@ -296,7 +327,7 @@ int JsonSchemaConstrainedDecoder::compile_node(const JsonValue& node,
         nodes_.push_back(SchemaNode{NodeKind::Array});
         int items_id = -1;
         if (const auto* iv = node.find("items"); iv && iv->is_object()) {
-            items_id = compile_node(*iv, root_doc, depth + 1, err);
+            items_id = compile_node(*iv, root_doc, depth + 1, ref_memo, err);
             if (items_id < 0) return -1;
         } else {
             items_id = static_cast<int>(nodes_.size());
@@ -308,6 +339,10 @@ int JsonSchemaConstrainedDecoder::compile_node(const JsonValue& node,
         }
         if (const auto* xi = node.find("maxItems"); xi && xi->is_number()) {
             nodes_[id].max_items = std::max(0, static_cast<int>(xi->as_int(-1)));
+        }
+        if (nodes_[id].max_items >= 0 && nodes_[id].min_items > nodes_[id].max_items) {
+            if (err) *err = "Unsatisfiable JSON Schema array: minItems > maxItems";
+            return -1;
         }
         return id;
     }
@@ -325,10 +360,10 @@ int JsonSchemaConstrainedDecoder::compile_node(const JsonValue& node,
         std::vector<PropSpec> props;
         if (const auto* pv = node.find("properties"); pv && pv->is_object()) {
             for (const auto& [pname, pschema] : pv->obj_val) {
-                int pnode = compile_node(pschema, root_doc, depth + 1, err);
+                int pnode = compile_node(pschema, root_doc, depth + 1, ref_memo, err);
                 if (pnode < 0) return -1;
                 bool is_req = std::find(req_names.begin(), req_names.end(), pname) != req_names.end();
-                props.push_back(PropSpec{pname, pnode, is_req});
+                props.push_back(PropSpec{pname, json_escape(pname), pnode, is_req});
             }
         }
         // If required lists a property not in properties, add it as Any so schema stays enforceable
@@ -340,8 +375,12 @@ int JsonSchemaConstrainedDecoder::compile_node(const JsonValue& node,
             if (!found) {
                 int any_id = static_cast<int>(nodes_.size());
                 nodes_.push_back(SchemaNode{NodeKind::Any});
-                props.push_back(PropSpec{rn, any_id, true});
+                props.push_back(PropSpec{rn, json_escape(rn), any_id, true});
             }
+        }
+        if (props.size() > 64) {
+            if (err) *err = "JSON Schema object exceeds maximum 64 declared properties";
+            return -1;
         }
 
         bool allow_add = true;
@@ -351,7 +390,7 @@ int JsonSchemaConstrainedDecoder::compile_node(const JsonValue& node,
                 allow_add = av->bool_val;
             } else if (av->is_object()) {
                 allow_add = true;
-                add_node = compile_node(*av, root_doc, depth + 1, err);
+                add_node = compile_node(*av, root_doc, depth + 1, ref_memo, err);
                 if (add_node < 0) return -1;
             }
         }
@@ -391,7 +430,8 @@ bool JsonSchemaConstrainedDecoder::init_json_schema(const JsonValue& schema_root
                                                     int32_t think_end_token_id,
                                                     std::string* err) {
     nodes_.clear();
-    root_node_ = compile_node(schema_root, schema_root, 0, err);
+    std::unordered_map<const JsonValue*, int> ref_memo;
+    root_node_ = compile_node(schema_root, schema_root, 0, ref_memo, err);
     if (root_node_ < 0) {
         active_ = false;
         return false;
@@ -580,7 +620,11 @@ void JsonSchemaConstrainedDecoder::step_byte_state(const PdaState& st,
 
         // String enum mode: match exact JSON-escaped inner bytes character-by-character!
         if (has_enum) {
-            if (b == '"') {
+            // Check whether trailing backslashes are odd (meaning `"` is an escaped quote `\"`, not closing!).
+            size_t bs = 0;
+            for (size_t k = top.key_buf.size(); k > 0 && top.key_buf[k - 1] == '\\'; --k) ++bs;
+            const bool escaped_quote = (b == '"' && (bs & 1u) != 0u);
+            if (b == '"' && !escaped_quote) {
                 for (const auto& cand : sn.string_enum) {
                     if (cand == top.key_buf) {
                         PdaState ns = st;
@@ -841,10 +885,13 @@ void JsonSchemaConstrainedDecoder::step_byte_state(const PdaState& st,
         if (top.sub == kObjInKey) {
             // Strict closed object: match ONLY prefixes of unseen declared properties!
             if (!allow_add && !is_any_obj) {
-                if (b == '"') {
+                size_t bs = 0;
+                for (size_t k = top.key_buf.size(); k > 0 && top.key_buf[k - 1] == '\\'; --k) ++bs;
+                const bool escaped_quote = (b == '"' && (bs & 1u) != 0u);
+                if (b == '"' && !escaped_quote) {
                     for (size_t i = 0; i < sn.props.size() && i < 64; ++i) {
                         if ((top.seen_mask & (1ULL << i)) != 0) continue;
-                        if (json_escape(sn.props[i].name) == top.key_buf) {
+                        if (sn.props[i].escaped_name == top.key_buf) {
                             PdaState ns = st;
                             auto& f = ns.stack.back();
                             f.sub = kObjAfterKey;
@@ -861,7 +908,7 @@ void JsonSchemaConstrainedDecoder::step_byte_state(const PdaState& st,
                 next_pfx.push_back(static_cast<char>(b));
                 for (size_t i = 0; i < sn.props.size() && i < 64; ++i) {
                     if ((top.seen_mask & (1ULL << i)) != 0) continue;
-                    std::string esc = json_escape(sn.props[i].name);
+                    const std::string& esc = sn.props[i].escaped_name;
                     if (esc.size() >= next_pfx.size() && esc.compare(0, next_pfx.size(), next_pfx) == 0) {
                         PdaState ns = st;
                         ns.stack.back().key_buf = std::move(next_pfx);
@@ -1054,17 +1101,36 @@ bool JsonSchemaConstrainedDecoder::is_complete() const {
     return false;
 }
 
-bool JsonSchemaConstrainedDecoder::is_pure_unconstrained_string_state() const {
-    if (states_.size() != 1 || states_[0].stack.empty()) return false;
+int JsonSchemaConstrainedDecoder::fast_plain_string_char_budget() const {
+    if (states_.size() != 1 || states_[0].stack.empty()) return -1;
     const Frame& top = states_[0].stack.back();
-    if (top.kind != FrameKind::String) return false;
-    if (top.sub != kStrNormal || top.utf8_rem != 0) return false;
-    const SchemaNode& sn = nodes_[top.node_id];
-    return sn.string_enum.empty() && sn.max_length < 0;
+    if (top.utf8_rem != 0) return -1;
+    if (top.kind == FrameKind::String && top.sub == kStrNormal) {
+        const SchemaNode& sn = nodes_[top.node_id];
+        if (!sn.string_enum.empty()) return -1;
+        if (sn.max_length < 0) return 0;  // unbounded plain UTF-8 string
+        if (static_cast<int>(top.count) >= sn.max_length) return -1;
+        return sn.max_length - static_cast<int>(top.count);
+    }
+    if (top.kind == FrameKind::Object && top.sub == kObjInKey) {
+        const SchemaNode& sn = nodes_[top.node_id];
+        // Open json_object key (no declared props to disambiguate) -> O(1) plain UTF-8 fast path!
+        if ((sn.kind == NodeKind::Any || sn.allow_additional) && sn.props.empty()) {
+            return 0;
+        }
+    }
+    return -1;
 }
 
 void JsonSchemaConstrainedDecoder::mask_logits(float* logits, int vocab_size) const {
-    if (!active_ || waiting_for_think_end_ || !vocab_ || states_.empty()) return;
+    if (!active_ || !vocab_ || states_.empty()) return;
+    if (waiting_for_think_end_) {
+        // Prevent premature EOS inside <think> before outputting the required JSON response!
+        if (eos_token_id_ >= 0 && eos_token_id_ < vocab_size) {
+            logits[eos_token_id_] = -std::numeric_limits<float>::infinity();
+        }
+        return;
+    }
     const int V = std::min(vocab_size, vocab_->vocab_size);
     const float neg_inf = -std::numeric_limits<float>::infinity();
 
@@ -1087,7 +1153,7 @@ void JsonSchemaConstrainedDecoder::mask_logits(float* logits, int vocab_size) co
         if (!after_first[b].empty()) first_ok[b] = 1;
     }
 
-    const bool fast_str = is_pure_unconstrained_string_state();
+    const int fast_str_budget = fast_plain_string_char_budget();
     std::vector<PdaState> tmp;
 
     for (int b = 0; b < 256; ++b) {
@@ -1101,10 +1167,12 @@ void JsonSchemaConstrainedDecoder::mask_logits(float* logits, int vocab_size) co
                 ++allowed_cnt;
                 continue;
             }
-            if (fast_str && vocab_->is_plain_utf8_str_safe[id]) {
-                allowed[id] = 1;
-                ++allowed_cnt;
-                continue;
+            if (fast_str_budget >= 0 && vocab_->is_plain_utf8_str_safe[id]) {
+                if (fast_str_budget == 0 || static_cast<int>(vocab_->utf8_char_len[id]) <= fast_str_budget) {
+                    allowed[id] = 1;
+                    ++allowed_cnt;
+                    continue;
+                }
             }
             if (step_bytes_all(after_first[b], std::string_view(bytes).substr(1), tmp)) {
                 allowed[id] = 1;

@@ -1,3 +1,4 @@
+#include "comm_internal.hpp"
 #include "spark/comm.hpp"
 #include "spark/memory.hpp"
 #include "spark/runtime_config.hpp"
@@ -5,7 +6,7 @@
 #include <stdexcept>
 
 #ifdef SPARK_HAS_IBVERBS
-#include "spark/kernels.cuh"
+#include "spark/kernels_elem.cuh"
 #include <arpa/inet.h>
 #include <infiniband/verbs.h>
 #include <netinet/in.h>
@@ -37,6 +38,7 @@ inline size_t dual_rail_threshold_bytes() {
     return RuntimeConfig::global().rdma_dual_kb * 1024ULL;
 }
 
+#pragma pack(push, 1)
 struct RdmaHandshake {
     uint32_t qpn;
     uint32_t psn;
@@ -45,7 +47,41 @@ struct RdmaHandshake {
     uint8_t  gid[16];
     uint32_t rkey;
     uint64_t recv_vaddr;
+    uint32_t active_mtu;
 };
+
+struct RailListMsg {
+    uint32_t n_rails;
+    uint8_t  gids[MAX_RDMA_RAILS][16];
+};
+#pragma pack(pop)
+
+void set_ctrl_sock_opts(int fd) {
+    int one = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
+#ifdef TCP_KEEPIDLE
+    int idle = 10, intvl = 3, cnt = 3;
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof(intvl));
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof(cnt));
+#endif
+    struct timeval tv{};
+    tv.tv_sec = 30;
+    tv.tv_usec = 0;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+}
+
+bool is_ipv4_mapped_gid(const uint8_t gid[16]) {
+    for (int i = 0; i < 10; ++i) if (gid[i] != 0) return false;
+    return gid[10] == 0xff && gid[11] == 0xff;
+}
+
+bool is_nonzero_gid(const uint8_t gid[16]) {
+    for (int i = 0; i < 16; ++i) if (gid[i] != 0) return true;
+    return false;
+}
 
 void send_exact(int fd, const void* p, size_t n) {
     const uint8_t* b = static_cast<const uint8_t*>(p);
@@ -105,7 +141,13 @@ void parse_hp(const std::string& addr, std::string& host, int& port) {
     auto pos = addr.rfind(':');
     if (pos == std::string::npos) throw std::runtime_error("Invalid peer addr: " + addr);
     host = addr.substr(0, pos);
-    port = std::stoi(addr.substr(pos + 1));
+    std::string pstr = addr.substr(pos + 1);
+    size_t consumed = 0;
+    int p = std::stoi(pstr, &consumed);
+    if (consumed != pstr.size() || p < 1 || p > 65535) {
+        throw std::runtime_error("Invalid port in peer addr: " + addr);
+    }
+    port = p;
 }
 
 inline float bf16_to_f32(uint16_t b) {
@@ -118,17 +160,22 @@ inline float bf16_to_f32(uint16_t b) {
 inline uint16_t f32_to_bf16(float f) {
     uint32_t u;
     std::memcpy(&u, &f, 4);
+    if ((u & 0x7fffffffu) > 0x7f800000u) {
+        return static_cast<uint16_t>((u >> 16) | 0x0040u);  // preserve quiet NaN without wraparound
+    }
     uint32_t lsb = (u >> 16) & 1;
-    return static_cast<uint16_t>((u + 0x7fff + lsb) >> 16);
+    return static_cast<uint16_t>((u + 0x7fffu + lsb) >> 16);
 }
 
 // Find a valid RoCE v2 IPv4-mapped GID index on an active ConnectX-7 port by checking sysfs gid_attrs/types.
-int select_roce_v2_gid(ibv_context* ctx, const std::string& hca_name, uint8_t port_num, ibv_gid& out_gid) {
+int select_roce_v2_gid(ibv_context* ctx, const std::string& hca_name, uint8_t port_num, int gid_tbl_len, ibv_gid& out_gid) {
     int fallback_v2 = -1;
     ibv_gid fallback_gid{};
-    for (int idx = 0; idx < 32; ++idx) {
+    int max_idx = std::max(32, gid_tbl_len);
+    for (int idx = 0; idx < max_idx; ++idx) {
         ibv_gid g{};
         if (ibv_query_gid(ctx, port_num, idx, &g) != 0) continue;
+        if (!is_nonzero_gid(g.raw)) continue;
         std::string type_path = "/sys/class/infiniband/" + hca_name + "/ports/" +
                                 std::to_string(port_num) + "/gid_attrs/types/" + std::to_string(idx);
         std::ifstream tf(type_path);
@@ -136,10 +183,7 @@ int select_roce_v2_gid(ibv_context* ctx, const std::string& hca_name, uint8_t po
         if (tf) std::getline(tf, gtype);
         bool is_roce_v2 = (gtype.find("RoCE v2") != std::string::npos);
 
-        bool is_v4_mapped = true;
-        for (int i = 0; i < 10; ++i) if (g.raw[i] != 0) is_v4_mapped = false;
-        is_v4_mapped = is_v4_mapped && (g.raw[10] == 0xff && g.raw[11] == 0xff);
-
+        bool is_v4_mapped = is_ipv4_mapped_gid(g.raw);
         if (is_roce_v2 && is_v4_mapped) {
             out_gid = g;
             return idx;
@@ -177,6 +221,7 @@ struct PeerRailQp {
     void* recv_dev = nullptr;     // Mapped GPU device pointer to recv_buf (cudaHostGetDevicePointer)
     uint32_t recv_slot = 0;
     bool cuda_pinned = false;
+    uint32_t max_inline_data = 0;
     uint32_t remote_rkey = 0;
     uint64_t remote_vaddr = 0;
     cudaEvent_t recv_slot_ev[2] = {nullptr, nullptr};
@@ -197,118 +242,133 @@ struct PeerConn {
 class RdmaCommunicator final : public Communicator {
 public:
     explicit RdmaCommunicator(const TopologyConfig& topo)
-        : rank_(topo.rank), world_size_(topo.world_size), peers_(topo.world_size) {
+        : rank_(topo.rank), world_size_(topo.world_size), peers_(topo.world_size > 0 ? topo.world_size : 0) {
+        if (world_size_ <= 0 || rank_ < 0 || rank_ >= world_size_) {
+            throw std::runtime_error("Invalid RDMA rank/world_size");
+        }
         if (static_cast<int>(topo.peer_addrs.size()) != world_size_) {
             throw std::runtime_error("RDMA peer_addrs count must match world_size");
         }
 
-        int num_devs = 0;
-        ibv_device** dev_list = ibv_get_device_list(&num_devs);
-        if (!dev_list || num_devs == 0) {
-            throw std::runtime_error("No libibverbs RDMA devices found");
-        }
+        try {
+            int num_devs = 0;
+            ibv_device** dev_list = ibv_get_device_list(&num_devs);
+            if (!dev_list || num_devs == 0) {
+                throw std::runtime_error("No libibverbs RDMA devices found");
+            }
 
-        // Collect requested HCAs (or all PORT_ACTIVE ConnectX-7 RoCE v2 HCAs up to MAX_RDMA_RAILS)
-        auto try_add_dev = [&](ibv_device* dev) {
-            if (static_cast<int>(rails_.size()) >= MAX_RDMA_RAILS) return;
-            std::string dname = ibv_get_device_name(dev);
-            for (const auto& existing : rails_) {
-                if (existing.hca_name == dname) return;
-            }
-            ibv_context* ctx = ibv_open_device(dev);
-            if (!ctx) return;
-            ibv_port_attr pattr{};
-            if (ibv_query_port(ctx, 1, &pattr) != 0 || pattr.state != IBV_PORT_ACTIVE) {
-                ibv_close_device(ctx);
-                return;
-            }
-            ibv_gid gid{};
-            int gidx = select_roce_v2_gid(ctx, dname, 1, gid);
-            if (gidx < 0) {
-                ibv_close_device(ctx);
-                return;
-            }
-            ibv_pd* pd = ibv_alloc_pd(ctx);
-            if (!pd) {
-                ibv_close_device(ctx);
-                return;
-            }
-            RdmaRail rail;
-            rail.hca_name = dname;
-            rail.ctx = ctx;
-            rail.pd = pd;
-            rail.gid_idx = gidx;
-            rail.local_lid = pattr.lid;
-            rail.active_mtu = pattr.active_mtu;
-            rail.local_gid = gid;
-            rails_.push_back(rail);
-        };
+            // Collect requested HCAs (or all PORT_ACTIVE ConnectX-7 RoCE v2 HCAs up to MAX_RDMA_RAILS)
+            auto try_add_dev = [&](ibv_device* dev) {
+                if (static_cast<int>(rails_.size()) >= MAX_RDMA_RAILS) return;
+                std::string dname = ibv_get_device_name(dev);
+                for (const auto& existing : rails_) {
+                    if (existing.hca_name == dname) return;
+                }
+                ibv_context* ctx = ibv_open_device(dev);
+                if (!ctx) return;
+                ibv_port_attr pattr{};
+                if (ibv_query_port(ctx, 1, &pattr) != 0 || pattr.state != IBV_PORT_ACTIVE) {
+                    ibv_close_device(ctx);
+                    return;
+                }
+                ibv_gid gid{};
+                int gidx = select_roce_v2_gid(ctx, dname, 1, pattr.gid_tbl_len, gid);
+                if (gidx < 0) {
+                    ibv_close_device(ctx);
+                    return;
+                }
+                ibv_pd* pd = ibv_alloc_pd(ctx);
+                if (!pd) {
+                    ibv_close_device(ctx);
+                    return;
+                }
+                RdmaRail rail;
+                rail.hca_name = dname;
+                rail.ctx = ctx;
+                rail.pd = pd;
+                rail.gid_idx = gidx;
+                rail.local_lid = pattr.lid;
+                rail.active_mtu = pattr.active_mtu;
+                rail.local_gid = gid;
+                rails_.push_back(rail);
+            };
 
-        if (!topo.rdma_devs.empty()) {
-            for (const auto& req : topo.rdma_devs) {
-                for (int i = 0; i < num_devs; ++i) {
-                    if (req == ibv_get_device_name(dev_list[i])) {
-                        try_add_dev(dev_list[i]);
+            if (!topo.rdma_devs.empty()) {
+                for (const auto& req : topo.rdma_devs) {
+                    for (int i = 0; i < num_devs; ++i) {
+                        if (req == ibv_get_device_name(dev_list[i])) {
+                            try_add_dev(dev_list[i]);
+                        }
                     }
                 }
             }
-        }
-        if (rails_.empty()) {
-            for (int i = 0; i < num_devs; ++i) {
-                try_add_dev(dev_list[i]);
+            if (rails_.empty()) {
+                for (int i = 0; i < num_devs; ++i) {
+                    try_add_dev(dev_list[i]);
+                }
             }
-        }
-        ibv_free_device_list(dev_list);
+            ibv_free_device_list(dev_list);
 
-        if (rails_.empty()) {
-            throw std::runtime_error("No PORT_ACTIVE ConnectX-7 RoCE v2 HCA found");
-        }
+            if (rails_.empty()) {
+                throw std::runtime_error("No PORT_ACTIVE ConnectX-7 RoCE v2 HCA found");
+            }
 
-        // Bootstrap TCP mesh to exchange multi-rail RC-QP handshake metadata
-        bootstrap_tcp_mesh(topo);
+            // Bootstrap TCP mesh to exchange multi-rail RC-QP handshake metadata
+            bootstrap_tcp_mesh(topo);
 
-        // Setup 1 or 2 rails per peer (min of local and remote active rails)
-        for (int p = 0; p < world_size_; ++p) {
-            if (p == rank_) continue;
-            setup_peer_rails(p);
-        }
+            // Setup 1 or 2 subnet-matched rails per peer (handles both 2x dual-rail & 3x switchless triangle)
+            for (int p = 0; p < world_size_; ++p) {
+                if (p == rank_) continue;
+                setup_peer_rails(p);
+            }
 
-        std::string names;
-        for (size_t i = 0; i < rails_.size(); ++i) {
-            if (i > 0) names += "+";
-            names += rails_[i].hca_name;
+            std::string names;
+            for (size_t i = 0; i < rails_.size(); ++i) {
+                if (i > 0) names += "+";
+                names += rails_[i].hca_name;
+            }
+            backend_label_ = "roce-v2-rdma:" + names;
+            std::cout << "[spark-comm] RoCE v2 RDMA ready on " << names
+                      << " (rails=" << rails_.size() << ", rank=" << rank_ << "/" << world_size_ << ")\n";
+        } catch (...) {
+            cleanup();
+            throw;
         }
-        backend_label_ = "roce-v2-rdma:" + names;
-        std::cout << "[spark-comm] RoCE v2 RDMA ready on " << names
-                  << " (rails=" << rails_.size() << ", rank=" << rank_ << "/" << world_size_ << ")\n";
     }
 
     ~RdmaCommunicator() override {
+        cleanup();
+    }
+
+    void cleanup() noexcept {
         for (auto& pc : peers_) {
-            for (int r = 0; r < pc.n_rails; ++r) {
+            for (int r = 0; r < MAX_RDMA_RAILS; ++r) {
                 auto& pq = pc.rails[r];
-                if (pq.recv_slot_ev[0]) cudaEventDestroy(pq.recv_slot_ev[0]);
-                if (pq.recv_slot_ev[1]) cudaEventDestroy(pq.recv_slot_ev[1]);
-                if (pq.send_h2d_ev) cudaEventDestroy(pq.send_h2d_ev);
-                if (pq.qp) ibv_destroy_qp(pq.qp);
-                if (pq.send_cq) ibv_destroy_cq(pq.send_cq);
-                if (pq.recv_cq) ibv_destroy_cq(pq.recv_cq);
-                if (pq.send_mr) ibv_dereg_mr(pq.send_mr);
-                if (pq.recv_mr) ibv_dereg_mr(pq.recv_mr);
+                if (pq.recv_slot_ev[0]) { cudaEventDestroy(pq.recv_slot_ev[0]); pq.recv_slot_ev[0] = nullptr; }
+                if (pq.recv_slot_ev[1]) { cudaEventDestroy(pq.recv_slot_ev[1]); pq.recv_slot_ev[1] = nullptr; }
+                if (pq.send_h2d_ev) { cudaEventDestroy(pq.send_h2d_ev); pq.send_h2d_ev = nullptr; }
+                if (pq.qp) { ibv_destroy_qp(pq.qp); pq.qp = nullptr; }
+                if (pq.send_cq) { ibv_destroy_cq(pq.send_cq); pq.send_cq = nullptr; }
+                if (pq.recv_cq) { ibv_destroy_cq(pq.recv_cq); pq.recv_cq = nullptr; }
+                if (pq.send_mr) { ibv_dereg_mr(pq.send_mr); pq.send_mr = nullptr; }
+                if (pq.recv_mr) { ibv_dereg_mr(pq.recv_mr); pq.recv_mr = nullptr; }
                 if (pq.cuda_pinned) {
                     if (pq.send_buf) cudaHostUnregister(pq.send_buf);
                     if (pq.recv_buf) cudaHostUnregister(pq.recv_buf);
                     cudaGetLastError();
+                    pq.cuda_pinned = false;
                 }
-                if (pq.send_buf) std::free(pq.send_buf);
-                if (pq.recv_buf) std::free(pq.recv_buf);
+                if (pq.send_buf) { std::free(pq.send_buf); pq.send_buf = nullptr; }
+                if (pq.recv_buf) { std::free(pq.recv_buf); pq.recv_buf = nullptr; }
             }
-            if (pc.ctrl_fd >= 0) ::close(pc.ctrl_fd);
+            pc.n_rails = 0;
+            if (pc.ctrl_fd >= 0) { ::close(pc.ctrl_fd); pc.ctrl_fd = -1; }
         }
         for (auto& rl : rails_) {
-            if (rl.pd) ibv_dealloc_pd(rl.pd);
-            if (rl.ctx) ibv_close_device(rl.ctx);
+            if (rl.pd) { ibv_dealloc_pd(rl.pd); rl.pd = nullptr; }
+            if (rl.ctx) { ibv_close_device(rl.ctx); rl.ctx = nullptr; }
         }
+        rails_.clear();
     }
 
     int rank() const override { return rank_; }
@@ -452,7 +512,7 @@ public:
         swr.sg_list = &sge;
         swr.num_sge = 1;
         swr.opcode = IBV_WR_RDMA_WRITE_WITH_IMM;
-        swr.send_flags = IBV_SEND_SIGNALED | (bytes <= 256 ? IBV_SEND_INLINE : 0);
+        swr.send_flags = IBV_SEND_SIGNALED | (bytes <= pq.max_inline_data ? IBV_SEND_INLINE : 0);
         swr.imm_data = htonl(static_cast<uint32_t>(bytes));
         const size_t slot_off = static_cast<size_t>(pq.recv_slot) * RDMA_STAGE_BYTES;
         swr.wr.rdma.remote_addr = pq.remote_vaddr + slot_off;
@@ -483,6 +543,12 @@ public:
                     if (wc.status != IBV_WC_SUCCESS) {
                         throw std::runtime_error("RDMA recv WC error: " + std::string(ibv_wc_status_str(wc.status)));
                     }
+                    uint32_t peer_bytes = ntohl(wc.imm_data);
+                    if (peer_bytes != static_cast<uint32_t>(bytes)) {
+                        throw std::runtime_error("RDMA collective size mismatch with peer " + std::to_string(peer) +
+                                                 ": expected " + std::to_string(bytes) +
+                                                 "B, got " + std::to_string(peer_bytes) + "B");
+                    }
                     got_recv = true;
                 }
             }
@@ -496,6 +562,13 @@ public:
 
     void all_reduce_sum_f32_host(float* buf, size_t count) override {
         if (count == 0) return;
+        const size_t max_elems = RDMA_STAGE_BYTES / sizeof(float);
+        if (count > max_elems) {
+            for (size_t off = 0; off < count; off += max_elems) {
+                all_reduce_sum_f32_host(buf + off, std::min(max_elems, count - off));
+            }
+            return;
+        }
         if (stage_local_.size() < count) stage_local_.resize(count);
         if (stage_peer_.size() < count) stage_peer_.resize(count);
         std::memcpy(stage_local_.data(), buf, count * sizeof(float));
@@ -526,7 +599,7 @@ public:
         swr.sg_list = &sge;
         swr.num_sge = 1;
         swr.opcode = IBV_WR_RDMA_WRITE_WITH_IMM;
-        swr.send_flags = IBV_SEND_SIGNALED | (bytes <= 256 ? IBV_SEND_INLINE : 0);
+        swr.send_flags = IBV_SEND_SIGNALED | (bytes <= pq.max_inline_data ? IBV_SEND_INLINE : 0);
         swr.imm_data = htonl(static_cast<uint32_t>(bytes));
         swr.wr.rdma.remote_addr = pq.remote_vaddr + slot_off;
         swr.wr.rdma.rkey = pq.remote_rkey;
@@ -554,6 +627,12 @@ public:
                 if (nr == 1) {
                     if (wc.status != IBV_WC_SUCCESS) {
                         throw std::runtime_error("RDMA recv WC error: " + std::string(ibv_wc_status_str(wc.status)));
+                    }
+                    uint32_t peer_bytes = ntohl(wc.imm_data);
+                    if (peer_bytes != static_cast<uint32_t>(bytes)) {
+                        throw std::runtime_error("RDMA collective size mismatch with peer " + std::to_string(peer) +
+                                                 ": expected " + std::to_string(bytes) +
+                                                 "B, got " + std::to_string(peer_bytes) + "B");
                     }
                     got_recv = true;
                 }
@@ -688,12 +767,21 @@ public:
         SPARK_CUDA_CHECK(cudaMemcpyAsync(stage_local_.data(), buf, bytes, cudaMemcpyDeviceToHost, stream));
         SPARK_CUDA_CHECK(cudaStreamSynchronize(stream));
 
+        // Accumulate in deterministic rank order (0..world_size-1) into a separate buffer so
+        // stage_local_ stays immutable across peers (fixes 3-node double-counting bug!).
+        std::vector<float> peer_vals(static_cast<size_t>(world_size_) * count);
+        std::memcpy(peer_vals.data() + static_cast<size_t>(rank_) * count, stage_local_.data(), bytes);
         for (int p = 0; p < world_size_; ++p) {
             if (p == rank_) continue;
-            rdma_exchange(p, stage_local_.data(), stage_peer_.data(), bytes);
-            for (size_t i = 0; i < count; ++i) stage_local_[i] += stage_peer_[i];
+            rdma_exchange(p, stage_local_.data(), peer_vals.data() + static_cast<size_t>(p) * count, bytes);
         }
-        SPARK_CUDA_CHECK(cudaMemcpyAsync(buf, stage_local_.data(), bytes, cudaMemcpyHostToDevice, stream));
+        std::vector<float> acc(count, 0.0f);
+        for (int p = 0; p < world_size_; ++p) {
+            const float* src = peer_vals.data() + static_cast<size_t>(p) * count;
+            for (size_t i = 0; i < count; ++i) acc[i] += src[i];
+        }
+        SPARK_CUDA_CHECK(cudaMemcpyAsync(buf, acc.data(), bytes, cudaMemcpyHostToDevice, stream));
+        SPARK_CUDA_CHECK(cudaStreamSynchronize(stream));
     }
 
     void all_reduce_sum_bf16(uint16_t* buf, size_t count, cudaStream_t stream) override {
@@ -817,21 +905,26 @@ public:
         SPARK_CUDA_CHECK(cudaMemcpyAsync(local.data(), buf, bytes, cudaMemcpyDeviceToHost, stream));
         SPARK_CUDA_CHECK(cudaStreamSynchronize(stream));
 
-        std::vector<float> acc(count);
-        for (size_t i = 0; i < count; ++i) acc[i] = bf16_to_f32(local[i]);
-        std::vector<uint16_t> peer_in(count);
-
+        // Gather in deterministic rank order (0..world_size-1) so 3-node BF16 sum is bit-identical across ranks.
+        std::vector<uint16_t> all_bf16(static_cast<size_t>(world_size_) * count);
+        std::memcpy(all_bf16.data() + static_cast<size_t>(rank_) * count, local.data(), bytes);
         for (int p = 0; p < world_size_; ++p) {
             if (p == rank_) continue;
-            rdma_exchange(p, local.data(), peer_in.data(), bytes);
-            for (size_t i = 0; i < count; ++i) acc[i] += bf16_to_f32(peer_in[i]);
+            rdma_exchange(p, local.data(), all_bf16.data() + static_cast<size_t>(p) * count, bytes);
+        }
+        std::vector<float> acc(count, 0.0f);
+        for (int p = 0; p < world_size_; ++p) {
+            const uint16_t* src = all_bf16.data() + static_cast<size_t>(p) * count;
+            for (size_t i = 0; i < count; ++i) acc[i] += bf16_to_f32(src[i]);
         }
         for (size_t i = 0; i < count; ++i) local[i] = f32_to_bf16(acc[i]);
         SPARK_CUDA_CHECK(cudaMemcpyAsync(buf, local.data(), bytes, cudaMemcpyHostToDevice, stream));
+        SPARK_CUDA_CHECK(cudaStreamSynchronize(stream));
     }
 
     void all_gather_f32(const float* sendbuf, float* recvbuf, size_t local_count, cudaStream_t stream) override {
         if (local_count == 0) return;
+        const size_t max_elems = RDMA_STAGE_BYTES / sizeof(float);
         std::vector<float> local(local_count);
         SPARK_CUDA_CHECK(cudaMemcpyAsync(local.data(), sendbuf, local_count * sizeof(float), cudaMemcpyDeviceToHost, stream));
         SPARK_CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -840,9 +933,13 @@ public:
         std::memcpy(out.data() + rank_ * local_count, local.data(), local_count * sizeof(float));
         for (int p = 0; p < world_size_; ++p) {
             if (p == rank_) continue;
-            rdma_exchange(p, local.data(), out.data() + p * local_count, local_count * sizeof(float));
+            for (size_t off = 0; off < local_count; off += max_elems) {
+                size_t chunk = std::min(max_elems, local_count - off);
+                rdma_exchange(p, local.data() + off, out.data() + p * local_count + off, chunk * sizeof(float));
+            }
         }
         SPARK_CUDA_CHECK(cudaMemcpyAsync(recvbuf, out.data(), out.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
+        SPARK_CUDA_CHECK(cudaStreamSynchronize(stream));
     }
 
     void all_gather_bytes_host(const void* sendbuf, void* recvbuf, size_t local_bytes) override {
@@ -852,25 +949,39 @@ public:
         std::memcpy(dst_base + static_cast<size_t>(rank_) * local_bytes, src, local_bytes);
         for (int p = 0; p < world_size_; ++p) {
             if (p == rank_) continue;
-            rdma_exchange(p, src, dst_base + static_cast<size_t>(p) * local_bytes, local_bytes);
+            for (size_t off = 0; off < local_bytes; off += RDMA_STAGE_BYTES) {
+                size_t chunk = std::min(RDMA_STAGE_BYTES, local_bytes - off);
+                rdma_exchange(p, src + off, dst_base + static_cast<size_t>(p) * local_bytes + off, chunk);
+            }
         }
     }
 
     void broadcast_i32(int32_t* buf, size_t count, int root, cudaStream_t stream) override {
         if (count == 0) return;
+        if (root < 0 || root >= world_size_) {
+            throw std::runtime_error("Invalid RDMA broadcast_i32 root rank");
+        }
+        const size_t max_elems = RDMA_STAGE_BYTES / sizeof(int32_t);
         std::vector<int32_t> host(count);
         if (rank_ == root) {
             SPARK_CUDA_CHECK(cudaMemcpyAsync(host.data(), buf, count * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
             SPARK_CUDA_CHECK(cudaStreamSynchronize(stream));
-            std::vector<int32_t> dummy(count);
+            std::vector<int32_t> dummy(std::min(count, max_elems));
             for (int p = 0; p < world_size_; ++p) {
                 if (p == root) continue;
-                rdma_exchange(p, host.data(), dummy.data(), count * sizeof(int32_t));
+                for (size_t off = 0; off < count; off += max_elems) {
+                    size_t chunk = std::min(max_elems, count - off);
+                    rdma_exchange(p, host.data() + off, dummy.data(), chunk * sizeof(int32_t));
+                }
             }
         } else {
-            std::vector<int32_t> dummy(count, 0);
-            rdma_exchange(root, dummy.data(), host.data(), count * sizeof(int32_t));
+            std::vector<int32_t> dummy(std::min(count, max_elems), 0);
+            for (size_t off = 0; off < count; off += max_elems) {
+                size_t chunk = std::min(max_elems, count - off);
+                rdma_exchange(root, dummy.data(), host.data() + off, chunk * sizeof(int32_t));
+            }
             SPARK_CUDA_CHECK(cudaMemcpyAsync(buf, host.data(), count * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+            SPARK_CUDA_CHECK(cudaStreamSynchronize(stream));
         }
     }
 
@@ -917,20 +1028,36 @@ private:
             }
         }
         std::thread ath;
-        struct ThreadJoinGuard {
+        std::exception_ptr accept_err = nullptr;
+        struct AcceptCleanupGuard {
             std::thread& t;
-            ~ThreadJoinGuard() { if (t.joinable()) t.join(); }
-        } ath_guard{ath};
+            int& listen_fd;
+            ~AcceptCleanupGuard() {
+                if (listen_fd >= 0) {
+                    ::shutdown(listen_fd, SHUT_RDWR);
+                    ::close(listen_fd);
+                    listen_fd = -1;
+                }
+                if (t.joinable()) t.join();
+            }
+        } ath_guard{ath, lfd};
         if (rank_ > 0) {
             ath = std::thread([&]() {
-                for (int i = 0; i < rank_; ++i) {
-                    int c = ::accept(lfd, nullptr, nullptr);
-                    int one = 1;
-                    setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-                    setsockopt(c, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
-                    int32_t pr = -1;
-                    recv_exact(c, &pr, sizeof(pr));
-                    peers_[pr].ctrl_fd = c;
+                try {
+                    for (int i = 0; i < rank_; ++i) {
+                        int c = ::accept(lfd, nullptr, nullptr);
+                        if (c < 0) throw std::runtime_error("RDMA bootstrap TCP accept failed");
+                        set_ctrl_sock_opts(c);
+                        int32_t pr = -1;
+                        recv_exact(c, &pr, sizeof(pr));
+                        if (pr < 0 || pr >= rank_ || peers_[pr].ctrl_fd >= 0) {
+                            ::close(c);
+                            throw std::runtime_error("RDMA bootstrap invalid/duplicate peer rank");
+                        }
+                        peers_[pr].ctrl_fd = c;
+                    }
+                } catch (...) {
+                    accept_err = std::current_exception();
                 }
             });
         }
@@ -938,46 +1065,93 @@ private:
             std::string ph;
             int pp = 0;
             parse_hp(topo.peer_addrs[p], ph, pp);
+            sockaddr_in a{};
+            a.sin_family = AF_INET;
+            a.sin_port = htons(static_cast<uint16_t>(pp));
+            if (inet_pton(AF_INET, ph.c_str(), &a.sin_addr) != 1) {
+                throw std::runtime_error("RDMA bootstrap invalid IPv4 peer address: " + ph);
+            }
             int fd = -1;
             for (int t = 0; t < 1200; ++t) {
                 fd = ::socket(AF_INET, SOCK_STREAM, 0);
-                sockaddr_in a{};
-                a.sin_family = AF_INET;
-                a.sin_port = htons(static_cast<uint16_t>(pp));
-                inet_pton(AF_INET, ph.c_str(), &a.sin_addr);
+                if (fd < 0) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                    continue;
+                }
                 if (::connect(fd, reinterpret_cast<sockaddr*>(&a), sizeof(a)) == 0) break;
                 ::close(fd);
                 fd = -1;
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
             }
-            if (fd < 0) throw std::runtime_error("RDMA bootstrap TCP connect failed");
-            int one = 1;
-            setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-            setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
+            if (fd < 0) throw std::runtime_error("RDMA bootstrap TCP connect failed to " + topo.peer_addrs[p]);
+            set_ctrl_sock_opts(fd);
             int32_t mr = rank_;
             send_exact(fd, &mr, sizeof(mr));
             peers_[p].ctrl_fd = fd;
         }
         if (ath.joinable()) ath.join();
-        if (lfd >= 0) ::close(lfd);
+        if (lfd >= 0) { ::close(lfd); lfd = -1; }
+        if (accept_err) std::rethrow_exception(accept_err);
     }
 
     void setup_peer_rails(int p) {
         PeerConn& pc = peers_[p];
-        uint32_t my_rails = static_cast<uint32_t>(rails_.size());
-        uint32_t peer_rails = 0;
-        if (rank_ < p) {
-            send_exact(pc.ctrl_fd, &my_rails, sizeof(my_rails));
-            recv_exact(pc.ctrl_fd, &peer_rails, sizeof(peer_rails));
-        } else {
-            recv_exact(pc.ctrl_fd, &peer_rails, sizeof(peer_rails));
-            send_exact(pc.ctrl_fd, &my_rails, sizeof(my_rails));
+        RailListMsg my_msg{}, peer_msg{};
+        my_msg.n_rails = static_cast<uint32_t>(std::min<size_t>(rails_.size(), MAX_RDMA_RAILS));
+        for (uint32_t i = 0; i < my_msg.n_rails; ++i) {
+            std::memcpy(my_msg.gids[i], rails_[i].local_gid.raw, 16);
         }
-        pc.n_rails = static_cast<int>(std::min(my_rails, peer_rails));
+        if (rank_ < p) {
+            send_exact(pc.ctrl_fd, &my_msg, sizeof(my_msg));
+            recv_exact(pc.ctrl_fd, &peer_msg, sizeof(peer_msg));
+        } else {
+            recv_exact(pc.ctrl_fd, &peer_msg, sizeof(peer_msg));
+            send_exact(pc.ctrl_fd, &my_msg, sizeof(my_msg));
+        }
+        const uint32_t peer_n = std::min<uint32_t>(peer_msg.n_rails, MAX_RDMA_RAILS);
+
+        // Subnet-aware RoCE v2 rail pairing:
+        // - 2x DGX Spark dual-rail: pairs .200.x<->.200.y and .201.x<->.201.y regardless of HCA enumeration order.
+        // - 3x DGX Spark switchless triangle: pairs ONLY the single physical CX7 cable connecting this peer!
+        struct RailPair { uint32_t subnet_key; int local_idx; };
+        std::vector<RailPair> matched;
+        for (uint32_t lr = 0; lr < my_msg.n_rails; ++lr) {
+            if (!is_ipv4_mapped_gid(my_msg.gids[lr])) continue;
+            for (uint32_t rr = 0; rr < peer_n; ++rr) {
+                if (!is_ipv4_mapped_gid(peer_msg.gids[rr])) continue;
+                if (my_msg.gids[lr][12] == peer_msg.gids[rr][12] &&
+                    my_msg.gids[lr][13] == peer_msg.gids[rr][13] &&
+                    my_msg.gids[lr][14] == peer_msg.gids[rr][14] &&
+                    my_msg.gids[lr][15] != peer_msg.gids[rr][15]) {
+                    uint32_t skey = (static_cast<uint32_t>(my_msg.gids[lr][12]) << 16) |
+                                    (static_cast<uint32_t>(my_msg.gids[lr][13]) << 8) |
+                                    static_cast<uint32_t>(my_msg.gids[lr][14]);
+                    matched.push_back(RailPair{skey, static_cast<int>(lr)});
+                    break;
+                }
+            }
+        }
+        std::sort(matched.begin(), matched.end(), [](const RailPair& a, const RailPair& b) {
+            return a.subnet_key < b.subnet_key;
+        });
+
+        std::vector<int> local_rail_indices;
+        if (!matched.empty()) {
+            for (const auto& mp : matched) {
+                if (static_cast<int>(local_rail_indices.size()) < MAX_RDMA_RAILS) {
+                    local_rail_indices.push_back(mp.local_idx);
+                }
+            }
+        } else {
+            int fallback_n = static_cast<int>(std::min(my_msg.n_rails, peer_n));
+            for (int r = 0; r < fallback_n; ++r) local_rail_indices.push_back(r);
+        }
+
+        pc.n_rails = static_cast<int>(local_rail_indices.size());
         if (pc.n_rails <= 0) throw std::runtime_error("Zero common RDMA rails with peer " + std::to_string(p));
 
-        for (int r = 0; r < pc.n_rails; ++r) {
-            setup_one_rail_qp(p, r);
+        for (int slot = 0; slot < pc.n_rails; ++slot) {
+            setup_one_rail_qp(p, slot, local_rail_indices[slot]);
         }
 
         uint8_t ready = 1, peer_ready = 0;
@@ -990,15 +1164,18 @@ private:
         }
     }
 
-    void setup_one_rail_qp(int p, int r_idx) {
-        RdmaRail& rl = rails_[r_idx];
+    void setup_one_rail_qp(int p, int qp_slot, int local_rail_idx) {
+        RdmaRail& rl = rails_[local_rail_idx];
         PeerConn& pc = peers_[p];
-        PeerRailQp& pq = pc.rails[r_idx];
+        PeerRailQp& pq = pc.rails[qp_slot];
 
         void *sb = nullptr, *rb = nullptr;
-        if (posix_memalign(&sb, 4096, RDMA_STAGE_BYTES) != 0 ||
-            posix_memalign(&rb, 4096, 2 * RDMA_STAGE_BYTES) != 0) {
-            throw std::runtime_error("posix_memalign failed for RDMA stage buffer");
+        if (posix_memalign(&sb, 4096, RDMA_STAGE_BYTES) != 0) {
+            throw std::runtime_error("posix_memalign failed for RDMA send stage buffer");
+        }
+        if (posix_memalign(&rb, 4096, 2 * RDMA_STAGE_BYTES) != 0) {
+            std::free(sb);
+            throw std::runtime_error("posix_memalign failed for RDMA recv stage buffer");
         }
         pq.send_buf = static_cast<uint8_t*>(sb);
         pq.recv_buf = static_cast<uint8_t*>(rb);
@@ -1042,7 +1219,12 @@ private:
         qia.cap.max_recv_sge = 1;
         qia.cap.max_inline_data = 256;
         pq.qp = ibv_create_qp(rl.pd, &qia);
+        if (!pq.qp) {
+            qia.cap.max_inline_data = 0;
+            pq.qp = ibv_create_qp(rl.pd, &qia);
+        }
         if (!pq.qp) throw std::runtime_error("ibv_create_qp failed");
+        pq.max_inline_data = std::min<uint32_t>(qia.cap.max_inline_data, 256u);
 
         ibv_qp_attr attr{};
         attr.qp_state = IBV_QPS_INIT;
@@ -1055,12 +1237,13 @@ private:
 
         RdmaHandshake local_hs{}, remote_hs{};
         local_hs.qpn = pq.qp->qp_num;
-        local_hs.psn = static_cast<uint32_t>(1000 + rank_ * 31 + p * 7 + r_idx);
+        local_hs.psn = static_cast<uint32_t>(1000 + rank_ * 31 + p * 7 + qp_slot);
         local_hs.lid = rl.local_lid;
         local_hs.gid_index = static_cast<uint16_t>(rl.gid_idx);
         std::memcpy(local_hs.gid, rl.local_gid.raw, 16);
         local_hs.rkey = pq.recv_mr->rkey;
         local_hs.recv_vaddr = reinterpret_cast<uint64_t>(pq.recv_buf);
+        local_hs.active_mtu = static_cast<uint32_t>(rl.active_mtu);
 
         if (rank_ < p) {
             send_exact(pc.ctrl_fd, &local_hs, sizeof(local_hs));
@@ -1075,7 +1258,9 @@ private:
 
         std::memset(&attr, 0, sizeof(attr));
         attr.qp_state = IBV_QPS_RTR;
-        attr.path_mtu = rl.active_mtu;
+        attr.path_mtu = static_cast<ibv_mtu>(std::min<uint32_t>(
+            static_cast<uint32_t>(rl.active_mtu),
+            std::max<uint32_t>(static_cast<uint32_t>(IBV_MTU_256), remote_hs.active_mtu)));
         attr.dest_qp_num = remote_hs.qpn;
         attr.rq_psn = remote_hs.psn;
         attr.max_dest_rd_atomic = 1;
@@ -1109,7 +1294,7 @@ private:
         for (int k = 0; k < 16; ++k) {
             ibv_recv_wr rwr{};
             ibv_recv_wr* bad_rwr = nullptr;
-            rwr.wr_id = static_cast<uint64_t>(p) * 8 + r_idx * 2 + 1;
+            rwr.wr_id = static_cast<uint64_t>(p) * 8 + qp_slot * 2 + 1;
             if (ibv_post_recv(pq.qp, &rwr, &bad_rwr) != 0) {
                 throw std::runtime_error("Pre-post ibv_post_recv failed");
             }

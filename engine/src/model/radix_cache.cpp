@@ -23,7 +23,9 @@ void RadixPrefixCache::clear() {
     num_entries_ = 0;
 }
 
-std::pair<int, const RadixKVSnapshot*> RadixPrefixCache::match_prefix(const std::vector<int32_t>& tokens) {
+std::pair<int, std::shared_ptr<const RadixKVSnapshot>> RadixPrefixCache::match_prefix(
+    const std::vector<int32_t>& tokens,
+    bool require_mtp) {
     std::lock_guard<std::mutex> lk(mu_);
     if (tokens.size() <= static_cast<size_t>(block_tokens_) || max_bytes_ == 0) {
         ++misses_;
@@ -55,7 +57,9 @@ std::pair<int, const RadixKVSnapshot*> RadixPrefixCache::match_prefix(const std:
         pos += edge.size();
         cur = child;
         cur->last_access = clock_;
-        if (cur->snapshot && cur->snapshot->prefix_len == static_cast<int>(pos)) {
+        if (cur->snapshot &&
+            cur->snapshot->prefix_len == static_cast<int>(pos) &&
+            (!require_mtp || cur->snapshot->has_mtp_kv)) {
             best_node = cur;
             best_len = static_cast<int>(pos);
         }
@@ -65,7 +69,7 @@ std::pair<int, const RadixKVSnapshot*> RadixPrefixCache::match_prefix(const std:
         best_node->last_access = clock_;
         ++hits_;
         cached_tokens_served_ += static_cast<uint64_t>(best_len);
-        return {best_len, best_node->snapshot.get()};
+        return {best_len, best_node->snapshot};
     }
     ++misses_;
     return {0, nullptr};
@@ -141,7 +145,7 @@ void RadixPrefixCache::insert_prefix(const std::vector<int32_t>& tokens, RadixKV
     } else {
         ++num_entries_;
     }
-    cur->snapshot = std::make_unique<RadixKVSnapshot>(std::move(snap));
+    cur->snapshot = std::make_shared<RadixKVSnapshot>(std::move(snap));
     cur->snap_bytes = snap_sz;
     cur->last_access = clock_;
     current_bytes_ += snap_sz;
@@ -160,12 +164,26 @@ void RadixPrefixCache::collect_lru_candidates(Node* node, Node* protected_node, 
 }
 
 void RadixPrefixCache::prune_empty_ancestors(Node* node) {
-    while (node && node != root_.get() && !node->snapshot && node->children.empty()) {
+    while (node && node != root_.get() && !node->snapshot) {
         Node* p = node->parent;
         if (!p || node->edge_tokens.empty()) break;
         int32_t key = node->edge_tokens[0];
-        p->children.erase(key);
-        node = p;
+        if (node->children.empty()) {
+            p->children.erase(key);
+            node = p;
+        } else if (node->children.size() == 1) {
+            // Coalesce empty internal node with its sole child to prevent single-child chain bloat.
+            auto only_it = node->children.begin();
+            std::unique_ptr<Node> child = std::move(only_it->second);
+            child->edge_tokens.insert(child->edge_tokens.begin(),
+                                      node->edge_tokens.begin(),
+                                      node->edge_tokens.end());
+            child->parent = p;
+            p->children[key] = std::move(child);
+            node = p;
+        } else {
+            break;
+        }
     }
 }
 

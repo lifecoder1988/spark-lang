@@ -1,23 +1,11 @@
+#include "spark/exl3_quant_capi.h"
+
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <iostream>
 #include <random>
 #include <vector>
-
-extern "C" int spark_exl3_quantize_f32(
-    const float* w_host_f32,
-    const float* h_diag_host_f32,
-    int N,
-    int K,
-    int bpw_x100,
-    uint64_t seed,
-    uint8_t* out_tiles_packed,
-    uint16_t* out_tile_scales_f16,
-    int8_t* out_su,
-    int8_t* out_sv,
-    float* out_mse,
-    float* out_cos);
 
 int main() {
     // 1. Accuracy check on 256x256 across 2.50, 2.75, 3.00 bpw

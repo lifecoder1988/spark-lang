@@ -1,15 +1,11 @@
 #include "spark/model.hpp"
 #include "spark/kernels.cuh"
-#include "spark/log.hpp"
 #include "spark/runtime_config.hpp"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
-#include <cstdlib>
 #include <cstring>
-#include <iostream>
-#include <numeric>
 #include <stdexcept>
 
 namespace spark {
@@ -325,7 +321,8 @@ std::vector<float> DeepSeekV41Model::forward_batch_tokens(const std::vector<Batc
             int len = static_cast<int>(sl.tokens.size());
             if (len == 0) continue;
             int off = offsets[si];
-            swap_in_slot(batch_slots_[sl.slot_idx]);
+            SlotSwapGuard swap_guard(this, batch_slots_[sl.slot_idx]);
+            const size_t kv_slice_mark = scratch_.mark();
             run_attention_kv_slice(
                 l,
                 x_norm + static_cast<size_t>(off) * D,
@@ -335,7 +332,7 @@ std::vector<float> DeepSeekV41Model::forward_batch_tokens(const std::vector<Batc
                 pos_dev + off,
                 attn_o + static_cast<size_t>(off) * n_local_heads * cfg_.head_dim,
                 len, sl.start_pos, n_local_heads);
-            swap_in_slot(batch_slots_[sl.slot_idx]);
+            scratch_.restore(kv_slice_mark);
         }
 
         kernels::launch_apply_rope_tail(attn_o, cos_tbl, sin_tbl, pos_dev, M, n_local_heads, cfg_.head_dim, cfg_.qk_rope_head_dim, true, stream_);
@@ -426,6 +423,24 @@ std::vector<BatchResult> DeepSeekV41Model::generate_batch(const std::vector<Batc
     const int n_req = static_cast<int>(requests.size());
     std::vector<BatchResult> results(n_req);
     if (n_req == 0) return results;
+    // Validate ALL requests upfront before admitting slot 0 (avoids mid-batch throws/cluster aborts).
+    for (int i = 0; i < n_req; ++i) {
+        const auto& req = requests[i];
+        if (req.prompt_tokens.empty()) {
+            throw std::invalid_argument("DeepSeekV41Model::generate_batch: prompt_tokens must not be empty");
+        }
+        if (!std::isfinite(req.params.temperature) || req.params.temperature < 0.0f) {
+            throw std::invalid_argument("DeepSeekV41Model::generate_batch: temperature must be finite and >= 0");
+        }
+        if (static_cast<int>(req.prompt_tokens.size()) > cfg_.runtime_max_seq_len) {
+            throw std::invalid_argument("DeepSeekV41Model::generate_batch: prompt_len exceeds runtime_max_seq_len");
+        }
+    }
+    // Synchronize expert_topp with batch request settings (never leave stale lossy topp from prior generate()).
+    float req_topp = requests[0].params.expert_topp;
+    if (req_topp > 0.0f && req_topp <= 1.0f && std::fabs(req_topp - expert_topp_) > 1e-6f) {
+        set_expert_topp(req_topp);
+    }
     max_batch = std::clamp(max_batch, 1, std::min(16, n_req));
 
     struct ActiveSlot {
@@ -524,26 +539,38 @@ std::vector<BatchResult> DeepSeekV41Model::generate_batch(const std::vector<Batc
             const bool is_greedy = (a.params.temperature <= 0.0f);
             std::vector<float> logits;
             std::vector<int32_t> greedy_ids;
-            swap_in_slot(batch_slots_[sidx]);
-            reset_kv_cache();
-            int ppos = 0;
-            while (ppos < a.prompt_len) {
-                int step_end = std::min(a.prompt_len, ppos + max_prefill_chunk);
-                std::vector<int32_t> chunk(req.prompt_tokens.begin() + ppos, req.prompt_tokens.begin() + step_end);
-                bool is_last = (step_end == a.prompt_len);
-                logits = forward_internal(chunk, ppos, false, a.use_spec, (is_greedy && is_last) ? &greedy_ids : nullptr);
-                if (a.use_spec && mh_stride > 0) {
-                    run_dspark_prefill_seed_dev(main_hidden_dev_.as<__nv_bfloat16>(), ppos, static_cast<int>(chunk.size()));
+            {
+                SlotSwapGuard swap_guard(this, batch_slots_[sidx]);
+                reset_kv_cache();
+                int ppos = 0;
+                while (ppos < a.prompt_len) {
+                    int step_end = std::min(a.prompt_len, ppos + max_prefill_chunk);
+                    std::vector<int32_t> chunk(req.prompt_tokens.begin() + ppos, req.prompt_tokens.begin() + step_end);
+                    bool is_last = (step_end == a.prompt_len);
+                    logits = forward_internal(chunk, ppos, false, a.use_spec, (is_greedy && is_last) ? &greedy_ids : nullptr);
+                    if (a.use_spec && mh_stride > 0) {
+                        run_dspark_prefill_seed_dev(main_hidden_dev_.as<__nv_bfloat16>(), ppos, static_cast<int>(chunk.size()));
+                    }
+                    ppos = step_end;
                 }
-                ppos = step_end;
             }
-            swap_in_slot(batch_slots_[sidx]);
             a.t_prefill_done = std::chrono::steady_clock::now();
             a.prefill_ms = std::chrono::duration<double, std::milli>(a.t_prefill_done - tp0).count();
 
-            a.next_tok = (is_greedy && !greedy_ids.empty())
-                             ? greedy_ids[0]
-                             : sample_logits(logits.data(), cfg_.vocab_size, a.params, a.rng);
+            if (is_greedy && !greedy_ids.empty()) {
+                a.next_tok = greedy_ids[0];
+            } else {
+                int32_t tok = cfg_.eos_token_id;
+                if (comm_->rank() == 0) {
+                    tok = sample_logits(logits.data(), cfg_.vocab_size, a.params, a.rng);
+                }
+                if (comm_->world_size() > 1) {
+                    std::vector<int32_t> all_toks(static_cast<size_t>(comm_->world_size()), cfg_.eos_token_id);
+                    comm_->all_gather_bytes_host(&tok, all_toks.data(), sizeof(int32_t));
+                    tok = all_toks[0];
+                }
+                a.next_tok = tok;
+            }
             a.output.push_back(a.next_tok);
             a.cur_pos = a.prompt_len;
             if (static_cast<int>(a.output.size()) >= a.params.max_new_tokens ||
@@ -598,9 +625,8 @@ std::vector<BatchResult> DeepSeekV41Model::generate_batch(const std::vector<Batc
                 a.drafts = std::move(b_drafts[di]);
                 step_confs = std::move(b_confs[di]);
             } else {
-                swap_in_slot(batch_slots_[a.slot_idx]);
+                SlotSwapGuard swap_guard(this, batch_slots_[a.slot_idx]);
                 a.drafts = run_dspark_draft_dev(a.next_tok, nullptr, a.cur_pos - 1, a.eff_conf_thresh, &step_confs, true);
-                swap_in_slot(batch_slots_[a.slot_idx]);
             }
             if (static_cast<int>(a.drafts.size()) > allow_k) a.drafts.resize(allow_k);
             for (float c : step_confs) { a.conf_sum += c; ++a.conf_cnt; }
@@ -621,9 +647,8 @@ std::vector<BatchResult> DeepSeekV41Model::generate_batch(const std::vector<Batc
         int off = 0;
         for (auto& a : active) {
             if (!a.drafts.empty()) {
-                swap_in_slot(batch_slots_[a.slot_idx]);
+                SlotSwapGuard swap_guard(this, batch_slots_[a.slot_idx]);
                 a.comp_ckpts = save_compressor_checkpoints();
-                swap_in_slot(batch_slots_[a.slot_idx]);
             }
             BatchSlice sl;
             sl.slot_idx = a.slot_idx;
@@ -642,9 +667,8 @@ std::vector<BatchResult> DeepSeekV41Model::generate_batch(const std::vector<Batc
         std::vector<float> all_l;
         if (active.size() == 1) {
             // Fast path: reuse segmented CUDA Graphs when only 1 slot remains in the tail!
-            swap_in_slot(batch_slots_[active[0].slot_idx]);
+            SlotSwapGuard swap_guard(this, batch_slots_[active[0].slot_idx]);
             all_l = forward_internal(slices[0].tokens, slices[0].start_pos, true, any_spec, all_greedy ? &greedy_ids : nullptr);
-            swap_in_slot(batch_slots_[active[0].slot_idx]);
         } else {
             all_l = forward_batch_tokens(slices, true, any_spec, all_greedy ? &greedy_ids : nullptr);
         }
@@ -652,19 +676,39 @@ std::vector<BatchResult> DeepSeekV41Model::generate_batch(const std::vector<Batc
         ++decode_steps;
         total_slot_steps += static_cast<int>(active.size());
 
+        // Pre-sample non-greedy tokens on rank 0 and broadcast across ranks in one RDMA gather
+        // so all ranks stay in exact lockstep on accepted/bonus/EOS transitions.
+        std::vector<int32_t> batch_picked;
+        if (!all_greedy) {
+            batch_picked.assign(static_cast<size_t>(off), cfg_.eos_token_id);
+            if (comm_->rank() == 0) {
+                for (auto& a : active) {
+                    int n_toks = 1 + static_cast<int>(a.drafts.size());
+                    for (int rel = 0; rel < n_toks; ++rel) {
+                        int idx = a.slice_off + rel;
+                        batch_picked[static_cast<size_t>(idx)] = sample_logits(
+                            all_l.data() + static_cast<size_t>(idx) * cfg_.vocab_size,
+                            cfg_.vocab_size, a.params, a.rng);
+                    }
+                }
+            }
+            if (comm_->world_size() > 1 && off > 0) {
+                std::vector<int32_t> all_bp(static_cast<size_t>(comm_->world_size()) * off, cfg_.eos_token_id);
+                comm_->all_gather_bytes_host(batch_picked.data(), all_bp.data(), static_cast<size_t>(off) * sizeof(int32_t));
+                std::memcpy(batch_picked.data(), all_bp.data(), static_cast<size_t>(off) * sizeof(int32_t));
+            }
+        }
+
         // 4. Verify drafts, roll back rejected compressed KV, seed MTP KV, and retire finished slots
         std::vector<ActiveSlot> next_active;
         next_active.reserve(active.size());
         std::vector<SeedSlotReq> seed_reqs;
         seed_reqs.reserve(active.size());
         for (auto& a : active) {
-            const bool is_greedy = (a.params.temperature <= 0.0f);
             auto pick_tok = [&](int rel) -> int32_t {
                 int idx = a.slice_off + rel;
-                if (all_greedy) return greedy_ids[idx];
-                return sample_logits(all_l.data() + static_cast<size_t>(idx) * cfg_.vocab_size, cfg_.vocab_size, a.params, a.rng);
+                return all_greedy ? greedy_ids[idx] : batch_picked[static_cast<size_t>(idx)];
             };
-            (void)is_greedy;
             int accepted = 0;
             int32_t bonus_tok = cfg_.eos_token_id;
             if (!a.drafts.empty()) {
@@ -684,9 +728,8 @@ std::vector<BatchResult> DeepSeekV41Model::generate_batch(const std::vector<Batc
                 }
                 a.total_accepted += accepted;
                 if (accepted < static_cast<int>(a.drafts.size())) {
-                    swap_in_slot(batch_slots_[a.slot_idx]);
+                    SlotSwapGuard swap_guard(this, batch_slots_[a.slot_idx]);
                     rollback_compressor_after_verify(a.comp_ckpts, a.cur_pos, 1 + accepted);
-                    swap_in_slot(batch_slots_[a.slot_idx]);
                 }
                 if (a.params.dspark_adaptive && a.eff_conf_thresh >= 0.0f) {
                     float step_acc = static_cast<float>(accepted) / static_cast<float>(a.drafts.size());

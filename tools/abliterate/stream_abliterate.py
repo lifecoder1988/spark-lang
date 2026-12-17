@@ -23,6 +23,7 @@ time (~15 GiB peak VRAM, compatible with single 128 GB DGX Spark alongside other
 from __future__ import annotations
 
 import gc
+import importlib.util
 import json
 import os
 import struct
@@ -466,6 +467,28 @@ class StreamingAbliterationConfig:
     )
 
 
+def _load_hf_inference_modules(inf_dir: str):
+    """Load HF checkpoint's `inference/model.py` and `inference/engram.py` without polluting global sys.path."""
+    def _load_file(mod_name: str, file_path: str):
+        spec = importlib.util.spec_from_file_location(mod_name, file_path)
+        if spec is None or spec.loader is None:
+            raise ImportError(f"Cannot load HF inference module from {file_path}")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    added_path = inf_dir not in sys.path
+    if added_path:
+        sys.path.insert(0, inf_dir)
+    try:
+        engram_mod = _load_file("_spark_hf_inference_engram", os.path.join(inf_dir, "engram.py"))
+        model_mod = _load_file("_spark_hf_inference_model", os.path.join(inf_dir, "model.py"))
+        return model_mod, engram_mod
+    finally:
+        if added_path and inf_dir in sys.path:
+            sys.path.remove(inf_dir)
+
+
 def run_streaming_abliteration(cfg: StreamingAbliterationConfig) -> dict[str, Any]:
     """Execute full streaming layer-by-layer abliteration + KL guard + `.spko` v1 build."""
     import torch
@@ -474,10 +497,9 @@ def run_streaming_abliteration(cfg: StreamingAbliterationConfig) -> dict[str, An
 
     t_start = time.time()
     inf_dir = os.path.join(cfg.hf_dir, "inference")
-    if inf_dir not in sys.path:
-        sys.path.insert(0, inf_dir)
-    import model as m_mod
-    from engram import EngramLayout, NgramHashState
+    m_mod, engram_mod = _load_hf_inference_modules(inf_dir)
+    EngramLayout = engram_mod.EngramLayout
+    NgramHashState = engram_mod.NgramHashState
 
     # Patch sparse_attn so GB10 sm_121a never hits 141 KiB SMEM limit
     m_mod.sparse_attn = _pytorch_sparse_attn

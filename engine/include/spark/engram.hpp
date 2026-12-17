@@ -29,6 +29,7 @@ public:
     bool is_open() const { return fd_ >= 0; }
     uint64_t num_embeddings() const { return num_embeddings_; }
     uint32_t head_dim() const { return head_dim_; }
+    uint64_t io_error_count() const { return io_errors_.load(std::memory_order_relaxed); }
 
     // Fetch `n_rows` dequantized FP32 rows (each length head_dim_) for `indices[0..n_rows-1]`.
     void lookup_f32(const int64_t* indices, size_t n_rows, float* out_f32);
@@ -52,6 +53,7 @@ private:
     uint32_t row_stride_ = 264;
     uint64_t data_offset_ = 4096;
     std::atomic<uint64_t> buffered_bytes_since_fadvise_{0};
+    std::atomic<uint64_t> io_errors_{0};
 
     // Flat contiguous Clock (Second-Chance LRU) cache slab (fixed RAM ceiling).
     size_t max_cache_rows_ = 262144;

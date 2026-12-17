@@ -1,3 +1,4 @@
+#include "spark/exl3_quant_capi.h"
 #include "spark/exl3_codebook.cuh"
 
 #include <cuda_fp16.h>

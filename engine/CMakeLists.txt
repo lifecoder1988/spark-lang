@@ -46,14 +46,73 @@ set(SPARK_COMMON_CUDA_FLAGS
     -Xcompiler=-fno-strict-aliasing
 )
 
-add_library(spark_core STATIC
+# Shared compile/link options (pure CPU, no CUDA headers or optional deps)
+add_library(spark_build_opts INTERFACE)
+target_include_directories(spark_build_opts INTERFACE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+target_compile_options(spark_build_opts INTERFACE
+    $<$<COMPILE_LANGUAGE:CXX>:${SPARK_COMMON_CXX_FLAGS}>
+    $<$<COMPILE_LANGUAGE:CUDA>:${SPARK_COMMON_CUDA_FLAGS}>
+)
+target_link_libraries(spark_build_opts INTERFACE Threads::Threads)
+if(SPARK_ENABLE_ASAN)
+    target_link_options(spark_build_opts INTERFACE -fsanitize=address,undefined)
+elseif(SPARK_ENABLE_TSAN)
+    target_link_options(spark_build_opts INTERFACE -fsanitize=thread)
+endif()
+
+# ============================================================================
+# Layered Static Libraries (strictly acyclic DAG, linker-enforced)
+#   Layer 1: spark_base (pure CPU, zero CUDA)
+#   Layer 2: spark_storage, spark_kernels_elem, spark_comm, spark_kernels
+#   Layer 3: spark_model
+#   Layer 4: spark_server
+# ============================================================================
+
+# Layer 1: Pure CPU base (config, runtime_config, NVMe Engram, Radix Cache, Tokenizer, Tool/Schema)
+add_library(spark_base STATIC
     src/config.cpp
     src/runtime_config.cpp
+    src/engram/engram.cpp
+    src/model/radix_cache.cpp
+    src/server/tokenizer.cpp
+    src/server/tool_parser.cpp
+    src/server/constrained_decoder.cpp
+)
+target_link_libraries(spark_base PUBLIC spark_build_opts)
+
+# Layer 2a: Zero-copy .spkw / .spko weight store (CUDA unified memory mapping)
+add_library(spark_storage STATIC
     src/spkw_format.cpp
+)
+target_include_directories(spark_storage PUBLIC ${CUDAToolkit_INCLUDE_DIRS})
+target_link_libraries(spark_storage PUBLIC spark_base CUDA::cudart)
+
+# Layer 2b: Lightweight elementwise CUDA kernels (shared by comm & full kernels; zero spkw/runtime_config deps)
+add_library(spark_kernels_elem STATIC
+    src/kernels/elem_kernels.cu
+)
+target_include_directories(spark_kernels_elem PUBLIC ${CUDAToolkit_INCLUDE_DIRS})
+target_link_libraries(spark_kernels_elem PUBLIC spark_build_opts CUDA::cudart)
+
+# Layer 2c: Multi-rank collectives (RoCE v2 RDMA / TCP fallback)
+add_library(spark_comm STATIC
     src/comm/comm_factory.cpp
     src/comm/tcp_comm.cpp
     src/comm/rdma_comm.cpp
-    src/engram/engram.cpp
+)
+target_include_directories(spark_comm PUBLIC ${CUDAToolkit_INCLUDE_DIRS})
+target_link_libraries(spark_comm PUBLIC spark_base CUDA::cudart)
+target_link_libraries(spark_comm PRIVATE spark_kernels_elem)
+if(SPARK_HAS_IBVERBS)
+    target_compile_definitions(spark_comm PRIVATE SPARK_HAS_IBVERBS=1)
+    target_include_directories(spark_comm PRIVATE ${IBVERBS_INCLUDE_DIR})
+    target_link_libraries(spark_comm PRIVATE ${IBVERBS_LIBRARY})
+endif()
+
+# Layer 2d: Full sm_121a CUDA kernel suite (Norm/RoPE, mHC, GEMV/TC-GEMM, MoE, CSA2, Vision)
+add_library(spark_kernels STATIC
     src/kernels/norm_rope.cu
     src/kernels/mhc_kernels.cu
     src/kernels/quant_gemv.cu
@@ -65,59 +124,57 @@ add_library(spark_core STATIC
     src/kernels/moe_mxfp4.cu
     src/kernels/csa2_attn.cu
     src/kernels/vision_kernels.cu
-    src/model/radix_cache.cpp
+)
+target_include_directories(spark_kernels PUBLIC ${CUDAToolkit_INCLUDE_DIRS})
+target_link_libraries(spark_kernels PUBLIC
+    spark_base
+    spark_storage
+    spark_kernels_elem
+    CUDA::cudart
+)
+
+# Layer 3: DeepSeek-V4.1-Flash-1214 model & Vision encoder runtime
+add_library(spark_model STATIC
     src/model/vision_encoder.cpp
     src/model/model_init.cpp
     src/model/model_layers.cpp
     src/model/model_dspark.cpp
     src/model/model_generate.cpp
     src/model/model_batch.cpp
-    src/server/tokenizer.cpp
-    src/server/tool_parser.cpp
-    src/server/constrained_decoder.cpp
+)
+target_link_libraries(spark_model PUBLIC
+    spark_base
+    spark_storage
+    spark_comm
+    spark_kernels
+)
+if(ZLIB_FOUND)
+    target_compile_definitions(spark_model PRIVATE SPARK_HAS_ZLIB=1)
+    target_link_libraries(spark_model PRIVATE ZLIB::ZLIB)
+endif()
+
+# Layer 4: Multi-rank cluster control plane + HTTP/1.1 SSE OpenAI server
+add_library(spark_server STATIC
     src/server/http_codec.cpp
+    src/server/cluster_control.cpp
     src/server/http_server.cpp
 )
-
-target_include_directories(spark_core PUBLIC
-    ${CMAKE_CURRENT_SOURCE_DIR}/include
-    ${CUDAToolkit_INCLUDE_DIRS}
+target_link_libraries(spark_server PUBLIC
+    spark_model
+    spark_comm
+    spark_base
 )
 
-target_compile_options(spark_core PRIVATE
-    $<$<COMPILE_LANGUAGE:CXX>:${SPARK_COMMON_CXX_FLAGS}>
-    $<$<COMPILE_LANGUAGE:CUDA>:${SPARK_COMMON_CUDA_FLAGS}>
-)
-
-target_link_libraries(spark_core PUBLIC
-    CUDA::cudart
-    Threads::Threads
-)
-
-if(SPARK_HAS_IBVERBS)
-    target_compile_definitions(spark_core PUBLIC SPARK_HAS_IBVERBS=1)
-    target_include_directories(spark_core PUBLIC ${IBVERBS_INCLUDE_DIR})
-    target_link_libraries(spark_core PUBLIC ${IBVERBS_LIBRARY})
-endif()
-
-if(ZLIB_FOUND)
-    target_compile_definitions(spark_core PUBLIC SPARK_HAS_ZLIB=1)
-    target_link_libraries(spark_core PUBLIC ZLIB::ZLIB)
-endif()
-
-if(SPARK_ENABLE_ASAN)
-    target_link_options(spark_core PUBLIC -fsanitize=address,undefined)
-elseif(SPARK_ENABLE_TSAN)
-    target_link_options(spark_core PUBLIC -fsanitize=thread)
-endif()
+# ============================================================================
+# Executables & Shared Libraries (each links ONLY its minimal required layer)
+# ============================================================================
 
 add_executable(spark-infer src/main.cpp src/bench_runner.cpp)
-target_link_libraries(spark-infer PRIVATE spark_core)
+target_link_libraries(spark-infer PRIVATE spark_server)
 
-# Standalone EP=2 -> TP=2 zero-requantization .spkw repacker (unified CMake build target)
+# Standalone EP=2 -> TP=2 zero-requantization .spkw repacker (pure CPU, shares spark/spkw_abi.hpp)
 add_executable(spark-repack ${CMAKE_CURRENT_SOURCE_DIR}/../tools/quantizer/repack_ep_to_tp.cpp)
-target_compile_options(spark-repack PRIVATE ${SPARK_COMMON_CXX_FLAGS})
-target_link_libraries(spark-repack PRIVATE Threads::Threads)
+target_link_libraries(spark-repack PRIVATE spark_build_opts)
 
 # Standalone CUDA 13 (sm_121a) EXL3/QTIP Viterbi Quantizer shared library (ctypes bridge for Python)
 add_library(spark_quant SHARED src/quantizer/exl3_cuda_quant.cu)
@@ -132,24 +189,28 @@ target_link_libraries(spark_quant PUBLIC CUDA::cudart)
 
 # Dual-Spark / Tri-Spark ConnectX-7 RoCE v2 RDMA microsecond latency & bandwidth benchmark
 add_executable(spark-rdma-bench src/bench_rdma.cpp)
-target_link_libraries(spark-rdma-bench PRIVATE spark_core)
+target_link_libraries(spark-rdma-bench PRIVATE spark_comm)
 
 # Real-size DeepSeek-V4.1-Flash-1214 single-layer GB10 Decode + CUDA Graph microbenchmark
 add_executable(spark-layer-bench src/bench_layer.cpp)
-target_link_libraries(spark-layer-bench PRIVATE spark_core)
+target_link_libraries(spark-layer-bench PRIVATE spark_kernels)
+
+# ============================================================================
+# Unit & Parity Test Suite
+# ============================================================================
 
 enable_testing()
 
 add_executable(test_kernels tests/test_kernels.cu)
-target_link_libraries(test_kernels PRIVATE spark_core)
+target_link_libraries(test_kernels PRIVATE spark_kernels)
 add_test(NAME test_kernels COMMAND test_kernels)
 
 add_executable(test_spkw_engram tests/test_spkw_engram.cpp)
-target_link_libraries(test_spkw_engram PRIVATE spark_core)
+target_link_libraries(test_spkw_engram PRIVATE spark_storage)
 add_test(NAME test_spkw_engram COMMAND test_spkw_engram)
 
 add_executable(test_e2e_parity tests/test_e2e_parity.cpp)
-target_link_libraries(test_e2e_parity PRIVATE spark_core)
+target_link_libraries(test_e2e_parity PRIVATE spark_model)
 add_test(NAME test_e2e_parity COMMAND test_e2e_parity)
 
 add_executable(test_cuda_viterbi tests/test_cuda_viterbi.cpp)
@@ -157,9 +218,13 @@ target_link_libraries(test_cuda_viterbi PRIVATE spark_quant)
 add_test(NAME test_cuda_viterbi COMMAND test_cuda_viterbi)
 
 add_executable(test_server_tokenizer tests/test_server_tokenizer.cpp)
-target_link_libraries(test_server_tokenizer PRIVATE spark_core)
+target_link_libraries(test_server_tokenizer PRIVATE spark_server)
 add_test(NAME test_server_tokenizer COMMAND test_server_tokenizer)
 
 add_executable(test_tools_schema_vision tests/test_tools_schema_vision.cpp)
-target_link_libraries(test_tools_schema_vision PRIVATE spark_core)
+target_link_libraries(test_tools_schema_vision PRIVATE spark_server)
+if(ZLIB_FOUND)
+    target_compile_definitions(test_tools_schema_vision PRIVATE SPARK_HAS_ZLIB=1)
+    target_link_libraries(test_tools_schema_vision PRIVATE ZLIB::ZLIB)
+endif()
 add_test(NAME test_tools_schema_vision COMMAND test_tools_schema_vision)

@@ -16,6 +16,8 @@ dependencies = [
 torch = [
     "torch>=2.4",
     "safetensors>=0.4",
+    "transformers>=4.45",
+    "tokenizers>=0.20",
 ]
 dev = [
     "pytest>=8.0",

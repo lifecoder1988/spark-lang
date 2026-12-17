@@ -70,8 +70,11 @@ public:
 
     // Find the longest block-aligned cached prefix strictly shorter than tokens.size()
     // (leaving at least 1 token to run forward and produce next-token logits).
-    // Returns {matched_len, snapshot_ptr} (or {0, nullptr} on miss).
-    std::pair<int, const RadixKVSnapshot*> match_prefix(const std::vector<int32_t>& tokens);
+    // Returns {matched_len, shared_snapshot_ptr} (or {0, nullptr} on miss).
+    // Returning shared_ptr keeps the snapshot alive safely even under concurrent eviction.
+    std::pair<int, std::shared_ptr<const RadixKVSnapshot>> match_prefix(
+        const std::vector<int32_t>& tokens,
+        bool require_mtp = false);
 
     // Insert (or refresh) a snapshot at `snap.prefix_len` tokens (must be a multiple of block_tokens_).
     void insert_prefix(const std::vector<int32_t>& tokens, RadixKVSnapshot snap);
@@ -83,7 +86,7 @@ private:
         std::vector<int32_t> edge_tokens;  // non-empty except for root
         Node* parent = nullptr;
         std::unordered_map<int32_t, std::unique_ptr<Node>> children;
-        std::unique_ptr<RadixKVSnapshot> snapshot;
+        std::shared_ptr<RadixKVSnapshot> snapshot;
         uint64_t last_access = 0;
         size_t snap_bytes = 0;
     };

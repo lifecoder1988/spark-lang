@@ -5,6 +5,7 @@
 #include <cuda_runtime.h>
 #include <cstdint>
 
+#include "spark/kernels_elem.cuh"
 #include "spark/spkw_format.hpp"
 
 namespace spark {
@@ -441,19 +442,6 @@ void launch_hc_mean_capture(
 void launch_bf16_to_f32_add(
     float* dst,
     const __nv_bfloat16* src,
-    size_t n,
-    cudaStream_t stream);
-
-// Vectorized GPU in-place elementwise add for zero-copy mapped RDMA receive buffers.
-void launch_add_bf16_inplace(
-    __nv_bfloat16* dst,
-    const __nv_bfloat16* src,
-    size_t n,
-    cudaStream_t stream);
-
-void launch_add_f32_inplace(
-    float* dst,
-    const float* src,
     size_t n,
     cudaStream_t stream);
 

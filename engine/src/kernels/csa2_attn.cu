@@ -32,29 +32,33 @@ __device__ __forceinline__ uint8_t f32_to_e2m1_nibble(float v) {
     uint8_t sign = (v < 0.0f) ? 8u : 0u;
     float a = fabsf(v);
     uint8_t mag = 0;
-    if      (a < 0.25f) mag = 0;  // 0.0
-    else if (a < 0.75f) mag = 1;  // 0.5
-    else if (a < 1.25f) mag = 2;  // 1.0
-    else if (a < 1.75f) mag = 3;  // 1.5
-    else if (a < 2.50f) mag = 4;  // 2.0
-    else if (a < 3.50f) mag = 5;  // 3.0
-    else if (a < 5.00f) mag = 6;  // 4.0
-    else                mag = 7;  // 6.0
+    // Exact round-to-nearest-even: ties to even magnitudes (0=0.0, 2=1.0, 4=2.0, 6=4.0) use <=;
+    // ties to odd magnitudes (1=0.5, 3=1.5, 5=3.0, 7=6.0) use <.
+    if      (a <= 0.25f) mag = 0;  // 0.0 (even)
+    else if (a <  0.75f) mag = 1;  // 0.5 (odd)
+    else if (a <= 1.25f) mag = 2;  // 1.0 (even)
+    else if (a <  1.75f) mag = 3;  // 1.5 (odd)
+    else if (a <= 2.50f) mag = 4;  // 2.0 (even)
+    else if (a <  3.50f) mag = 5;  // 3.0 (odd)
+    else if (a <= 5.00f) mag = 6;  // 4.0 (even)
+    else                 mag = 7;  // 6.0 (odd)
     return sign | mag;
 }
 
 __device__ __forceinline__ float fast_pow2_ceil(float x) {
     uint32_t bits = __float_as_uint(x);
-    int exp = static_cast<int>((bits >> 23) & 0xFFu) - 127;
+    int exp = static_cast<int>((bits >> 23) & 0xFFu);
     if (bits & ((1u << 23) - 1u)) exp += 1;
-    uint32_t out_bits = static_cast<uint32_t>(exp + 127) << 23;
+    exp = min(max(exp, 0), 254);
+    uint32_t out_bits = static_cast<uint32_t>(exp) << 23;
     return __uint_as_float(out_bits);
 }
 
 // Vectorized 1-warp-per-block (32 elems) in-place FP8 E4M3 + UE8M0 block=32 quant-dequant:
 // Coalesced BF16 reads/writes across the warp, zero per-thread 32-element stride or double-load!
-__global__ void act_quant_fp8_inplace_kernel(__nv_bfloat16* __restrict__ x, int total_blks) {
-    int warp_global = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+// Uses 64-bit indexing to support long contexts (seqlen >= 65536 with 64 heads).
+__global__ void act_quant_fp8_inplace_kernel(__nv_bfloat16* __restrict__ x, int64_t total_blks) {
+    int64_t warp_global = (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
     if (warp_global >= total_blks) return;
     int lane = threadIdx.x & 31;
     __nv_bfloat16* p = x + static_cast<size_t>(warp_global) * 32 + lane;
@@ -510,6 +514,7 @@ struct SplitKScratch {
             out_ml = slot->base_ml;
             return true;
         }
+        std::lock_guard<std::mutex> lk(mu);
         if (need_slots <= slot->large_cap && slot->large_o && slot->large_ml) {
             out_o = slot->large_o;
             out_ml = slot->large_ml;
@@ -518,7 +523,6 @@ struct SplitKScratch {
         cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
         cudaStreamIsCapturing(stream, &cs);
         if (cs != cudaStreamCaptureStatusNone) return false;
-        std::lock_guard<std::mutex> lk(mu);
         if (need_slots > slot->large_cap || !slot->large_o || !slot->large_ml) {
             if (slot->large_o || slot->large_ml) {
                 SPARK_CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -914,16 +918,19 @@ __global__ void engram_gate_inject_kernel(
 }  // namespace
 
 void launch_act_quant_fp8_inplace(__nv_bfloat16* x, int rows, int dim, cudaStream_t stream) {
-    int total_blks = rows * (dim / 32);
+    if (rows <= 0 || dim < 32) return;
+    int64_t total_blks = static_cast<int64_t>(rows) * (dim / 32);
     if (total_blks <= 0) return;
     constexpr int kWarpsPerBlk = 8;  // 256 threads = 8 blocks of 32 elems (512B coalesced!)
-    int blocks = (total_blks + kWarpsPerBlk - 1) / kWarpsPerBlk;
-    act_quant_fp8_inplace_kernel<<<blocks, kWarpsPerBlk * 32, 0, stream>>>(x, total_blks);
+    int64_t blocks = (total_blks + kWarpsPerBlk - 1) / kWarpsPerBlk;
+    act_quant_fp8_inplace_kernel<<<static_cast<unsigned int>(blocks), kWarpsPerBlk * 32, 0, stream>>>(x, total_blks);
 }
 
 void launch_act_quant_fp4_inplace(
     __nv_bfloat16* x, int rows, int dim, int block_size, bool use_e4m3_scale, cudaStream_t stream) {
+    if (rows <= 0 || block_size <= 0 || dim < block_size) return;
     int total = rows * (dim / block_size);
+    if (total <= 0) return;
     int threads = 256;
     act_quant_fp4_inplace_kernel<<<(total + threads - 1) / threads, threads, 0, stream>>>(
         x, rows, dim, block_size, use_e4m3_scale);
@@ -936,7 +943,9 @@ void launch_pack_fp4_kv(
     int n_tokens,
     int head_dim,
     cudaStream_t stream) {
+    if (n_tokens <= 0 || head_dim < 16) return;
     int total = n_tokens * (head_dim / 16);
+    if (total <= 0) return;
     int threads = 256;
     pack_fp4_kv_kernel<<<(total + threads - 1) / threads, threads, 0, stream>>>(
         kv_in, kv_fp4_out, kv_scale_out, n_tokens, head_dim);
@@ -1361,6 +1370,10 @@ void launch_csa2_sparse_attn(
         }
         return;
     }
+    if (seqlen <= 0 || n_heads <= 0) return;
+    if (head_dim <= 0 || head_dim > 512) {
+        throw std::invalid_argument("launch_csa2_sparse_attn: unsupported head_dim=" + std::to_string(head_dim) + " (must be in [1, 512])");
+    }
     dim3 grid(n_heads, seqlen);
     csa2_sparse_attn_generic_kernel<<<grid, 256, 0, stream>>>(
         q, sw_kv, comp_kv_fp4, comp_kv_scale, attn_sink, topk_idxs, out,
@@ -1459,6 +1472,57 @@ __global__ void compressor_pool_r2_kernel(
     }
 }
 
+__global__ void compressor_pool_r2_prefill_kernel(
+    const float* __restrict__ raw_kv,
+    const float* __restrict__ raw_sc,
+    const float* __restrict__ ring_kv,
+    const float* __restrict__ ring_sc,
+    __nv_bfloat16* __restrict__ pooled_out,
+    int seqlen,
+    int start_pos,
+    int head_dim,
+    int new_groups) {
+    int d = blockIdx.x * blockDim.x + threadIdx.x;
+    int g = blockIdx.y;
+    if (d >= head_dim || g >= new_groups) return;
+    int s1 = ((start_pos & 1) == 1) ? (2 * g) : (2 * g + 1);
+    float kv1 = raw_kv[static_cast<size_t>(s1) * head_dim + d];
+    float sc1 = raw_sc[static_cast<size_t>(s1) * head_dim + d];
+    float kv0, sc0;
+    if (s1 > 0) {
+        kv0 = raw_kv[static_cast<size_t>(s1 - 1) * head_dim + d];
+        sc0 = raw_sc[static_cast<size_t>(s1 - 1) * head_dim + d];
+    } else {
+        int prev_slot = (start_pos - 1) & 7;
+        kv0 = ring_kv[prev_slot * head_dim + d];
+        sc0 = ring_sc[prev_slot * head_dim + d];
+    }
+    float mx = fmaxf(sc0, sc1);
+    float e0 = expf(sc0 - mx);
+    float e1 = expf(sc1 - mx);
+    float denom = fmaxf(e0 + e1, 1e-30f);
+    pooled_out[static_cast<size_t>(g) * head_dim + d] =
+        __float2bfloat16((e0 * kv0 + e1 * kv1) / denom);
+}
+
+__global__ void compressor_pool_r2_ring_tail_kernel(
+    const float* __restrict__ raw_kv,
+    const float* __restrict__ raw_sc,
+    float* __restrict__ ring_kv,
+    float* __restrict__ ring_sc,
+    int seqlen,
+    int start_pos,
+    int head_dim) {
+    int d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= head_dim) return;
+    int s_start = (seqlen > 8) ? (seqlen - 8) : 0;
+    for (int s = s_start; s < seqlen; ++s) {
+        int slot = (start_pos + s) & 7;
+        ring_kv[slot * head_dim + d] = raw_kv[static_cast<size_t>(s) * head_dim + d];
+        ring_sc[slot * head_dim + d] = raw_sc[static_cast<size_t>(s) * head_dim + d];
+    }
+}
+
 void launch_compressor_pool_r2(
     const float* raw_kv,
     const float* raw_sc,
@@ -1471,8 +1535,17 @@ void launch_compressor_pool_r2(
     cudaStream_t stream) {
     if (seqlen <= 0 || head_dim <= 0) return;
     int threads = 256;
-    int blocks = (head_dim + threads - 1) / threads;
-    compressor_pool_r2_kernel<<<blocks, threads, 0, stream>>>(
+    int blocks_x = (head_dim + threads - 1) / threads;
+    int new_groups = ((start_pos + seqlen) / 2) - (start_pos / 2);
+    if (seqlen > 8 && new_groups > 0 && new_groups <= 65535) {
+        dim3 grid(blocks_x, new_groups);
+        compressor_pool_r2_prefill_kernel<<<grid, threads, 0, stream>>>(
+            raw_kv, raw_sc, ring_kv, ring_sc, pooled_out, seqlen, start_pos, head_dim, new_groups);
+        compressor_pool_r2_ring_tail_kernel<<<blocks_x, threads, 0, stream>>>(
+            raw_kv, raw_sc, ring_kv, ring_sc, seqlen, start_pos, head_dim);
+        return;
+    }
+    compressor_pool_r2_kernel<<<blocks_x, threads, 0, stream>>>(
         raw_kv, raw_sc, ring_kv, ring_sc, pooled_out, seqlen, start_pos, head_dim);
 }
 
@@ -1487,6 +1560,7 @@ void launch_engram_gate_inject(
     float eps,
     cudaStream_t stream,
     const uint8_t* image_mask) {
+    if (seqlen <= 0 || hc_mult <= 0 || dim <= 0) return;
     dim3 grid(hc_mult, seqlen);
     engram_gate_inject_kernel<<<grid, 256, 0, stream>>>(x, kv, q_w, k_w, image_mask, seqlen, hc_mult, dim, eps);
 }

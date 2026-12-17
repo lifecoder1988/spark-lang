@@ -1363,7 +1363,88 @@ int test_sprint_a_regressions() {
         }
     }
 
-    std::cout << "[PASS] test_sprint_a_regressions (FP64 RoPE 131K, RMSNorm w_f32 prec, attn_sink=+200, CSA2 L1 mask + padded ring, MXFP8 tail-warp, w2_reduce fallback epilogue)\n";
+    // 7. Review-fix regressions: FP16 linear (MTP confidence head), FP4 round-to-nearest-even ties,
+    //    and parallel prefill launch_compressor_pool_r2 bit-exact parity vs serial!
+    {
+        // 7a. TensorDType::FP16 linear_f32_out
+        const int M = 2, N = 4, K = 64;
+        std::vector<uint16_t> hx(M * K, f32_to_bf16(0.5f));
+        std::vector<__half> hw(N * K);
+        for (int n = 0; n < N; ++n) {
+            for (int k = 0; k < K; ++k) hw[n * K + k] = __float2half(static_cast<float>(n + 1));
+        }
+        GpuBuffer dx(hx.size() * 2), dw(hw.size() * sizeof(__half)), dy(M * N * sizeof(float));
+        SPARK_CUDA_CHECK(cudaMemcpy(dx.data(), hx.data(), hx.size() * 2, cudaMemcpyHostToDevice));
+        SPARK_CUDA_CHECK(cudaMemcpy(dw.data(), hw.data(), hw.size() * sizeof(__half), cudaMemcpyHostToDevice));
+        MappedTensor wt;
+        wt.name = "mtp.2.confidence_head.proj.weight";
+        wt.dtype = TensorDType::FP16;
+        wt.ndims = 2; wt.shape[0] = N; wt.shape[1] = K;
+        wt.data = dw.data(); wt.data_bytes = dw.bytes();
+        kernels::launch_linear_f32_out(dx.as<__nv_bfloat16>(), wt, dy.as<float>(), M, N, K, false, nullptr);
+        SPARK_CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<float> hy(M * N);
+        SPARK_CUDA_CHECK(cudaMemcpy(hy.data(), dy.data(), hy.size() * 4, cudaMemcpyDeviceToHost));
+        for (int m = 0; m < M; ++m) {
+            for (int n = 0; n < N; ++n) {
+                float expected = 0.5f * static_cast<float>(n + 1) * static_cast<float>(K);
+                ASSERT_TRUE(std::fabs(hy[m * N + n] - expected) < 1e-3f, "FP16 launch_linear_f32_out mismatch");
+            }
+        }
+
+        // 7b. FP4 round-to-nearest-even midpoint tie-breaking via launch_pack_fp4_kv (amax=6.0 -> sc=1.0)
+        std::vector<uint16_t> hkv(16, f32_to_bf16(0.0f));
+        hkv[0] = f32_to_bf16(6.0f);   // sets scale = 1.0 exactly (6.0 / 6.0 = 1.0)
+        hkv[1] = f32_to_bf16(0.25f);  // tie 0.0 (even) vs 0.5 (odd) -> 0 (even)
+        hkv[2] = f32_to_bf16(1.25f);  // tie 1.0 (even) vs 1.5 (odd) -> 2 (even)
+        hkv[3] = f32_to_bf16(2.50f);  // tie 2.0 (even) vs 3.0 (odd) -> 4 (even)
+        hkv[4] = f32_to_bf16(5.00f);  // tie 4.0 (even) vs 6.0 (odd) -> 6 (even)
+        hkv[5] = f32_to_bf16(0.75f);  // tie 0.5 (odd) vs 1.0 (even) -> 2 (even)
+        GpuBuffer dkv(32), dfp4(8), dsc(1);
+        SPARK_CUDA_CHECK(cudaMemcpy(dkv.data(), hkv.data(), 32, cudaMemcpyHostToDevice));
+        kernels::launch_pack_fp4_kv(dkv.as<__nv_bfloat16>(), dfp4.as<uint8_t>(), dsc.as<uint8_t>(), 1, 16, nullptr);
+        SPARK_CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<uint8_t> gfp4(8);
+        SPARK_CUDA_CHECK(cudaMemcpy(gfp4.data(), dfp4.data(), 8, cudaMemcpyDeviceToHost));
+        ASSERT_TRUE((gfp4[0] & 0xF) == 7 && (gfp4[0] >> 4) == 0, "FP4 tie 0.25 must round to even 0.0");
+        ASSERT_TRUE((gfp4[1] & 0xF) == 2 && (gfp4[1] >> 4) == 4, "FP4 ties 1.25/2.50 must round to even 1.0/2.0");
+        ASSERT_TRUE((gfp4[2] & 0xF) == 6 && (gfp4[2] >> 4) == 2, "FP4 ties 5.00/0.75 must round to even 4.0/1.0");
+
+        // 7c. Parallel prefill launch_compressor_pool_r2 (seqlen=37, odd start_pos=3) vs step-by-step serial
+        const int HD = 512, SL = 37, SP = 3;
+        std::vector<float> rkv(SL * HD), rsc(SL * HD), init_rkv(8 * HD, 0.25f), init_rsc(8 * HD, 0.1f);
+        for (size_t i = 0; i < rkv.size(); ++i) {
+            rkv[i] = std::sin(static_cast<float>(i) * 0.013f);
+            rsc[i] = std::cos(static_cast<float>(i) * 0.007f);
+        }
+        GpuBuffer d_rkv(rkv.size() * 4), d_rsc(rsc.size() * 4);
+        GpuBuffer d_ring_kv_p(init_rkv.size() * 4), d_ring_sc_p(init_rsc.size() * 4);
+        GpuBuffer d_ring_kv_s(init_rkv.size() * 4), d_ring_sc_s(init_rsc.size() * 4);
+        const int ngrp = ((SP + SL) / 2) - (SP / 2);
+        GpuBuffer d_out_p(ngrp * HD * 2), d_out_s(ngrp * HD * 2);
+        SPARK_CUDA_CHECK(cudaMemcpy(d_rkv.data(), rkv.data(), rkv.size() * 4, cudaMemcpyHostToDevice));
+        SPARK_CUDA_CHECK(cudaMemcpy(d_rsc.data(), rsc.data(), rsc.size() * 4, cudaMemcpyHostToDevice));
+        SPARK_CUDA_CHECK(cudaMemcpy(d_ring_kv_p.data(), init_rkv.data(), init_rkv.size() * 4, cudaMemcpyHostToDevice));
+        SPARK_CUDA_CHECK(cudaMemcpy(d_ring_sc_p.data(), init_rsc.data(), init_rsc.size() * 4, cudaMemcpyHostToDevice));
+        SPARK_CUDA_CHECK(cudaMemcpy(d_ring_kv_s.data(), init_rkv.data(), init_rkv.size() * 4, cudaMemcpyHostToDevice));
+        SPARK_CUDA_CHECK(cudaMemcpy(d_ring_sc_s.data(), init_rsc.data(), init_rsc.size() * 4, cudaMemcpyHostToDevice));
+        kernels::launch_compressor_pool_r2(d_rkv.as<float>(), d_rsc.as<float>(),
+            d_ring_kv_p.as<float>(), d_ring_sc_p.as<float>(), d_out_p.as<__nv_bfloat16>(), SL, SP, HD, nullptr);
+        int g_off = 0;
+        for (int s = 0; s < SL; ++s) {
+            kernels::launch_compressor_pool_r2(d_rkv.as<float>() + s * HD, d_rsc.as<float>() + s * HD,
+                d_ring_kv_s.as<float>(), d_ring_sc_s.as<float>(),
+                d_out_s.as<__nv_bfloat16>() + g_off * HD, 1, SP + s, HD, nullptr);
+            if (((SP + s) & 1) == 1) ++g_off;
+        }
+        SPARK_CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<uint16_t> hp(ngrp * HD), hs(ngrp * HD);
+        SPARK_CUDA_CHECK(cudaMemcpy(hp.data(), d_out_p.data(), hp.size() * 2, cudaMemcpyDeviceToHost));
+        SPARK_CUDA_CHECK(cudaMemcpy(hs.data(), d_out_s.data(), hs.size() * 2, cudaMemcpyDeviceToHost));
+        ASSERT_TRUE(hp == hs, "Parallel compressor_pool_r2 prefill diverged from serial");
+    }
+
+    std::cout << "[PASS] test_sprint_a_regressions (FP64 RoPE 131K, RMSNorm w_f32 prec, attn_sink=+200, CSA2 L1 mask + padded ring, MXFP8 tail-warp, w2_reduce fallback, FP16 linear, FP4 RNE ties, parallel pool_r2)\n";
     return 0;
 }
 

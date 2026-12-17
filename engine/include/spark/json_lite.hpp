@@ -1,9 +1,11 @@
 #pragma once
 
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <iomanip>
+#include <locale>
 #include <map>
 #include <sstream>
 #include <stdexcept>
@@ -82,7 +84,10 @@ struct JsonValue {
 
     int64_t as_int(int64_t def = 0) const {
         if (type == Type::Int) return int_val;
-        if (type == Type::Double && std::isfinite(double_val)) return static_cast<int64_t>(double_val);
+        if (type == Type::Double && std::isfinite(double_val) &&
+            double_val >= -9223372036854775808.0 && double_val < 9223372036854775808.0) {
+            return static_cast<int64_t>(double_val);
+        }
         return def;
     }
     double as_double(double def = 0.0) const {
@@ -114,7 +119,8 @@ inline std::string json_stringify(const JsonValue& v) {
         case JsonValue::Type::Double: {
             if (!std::isfinite(v.double_val)) return "null";
             std::ostringstream oss;
-            oss << std::setprecision(15) << v.double_val;
+            oss.imbue(std::locale::classic());
+            oss << std::setprecision(17) << v.double_val;
             return oss.str();
         }
         case JsonValue::Type::String:
@@ -149,6 +155,7 @@ inline std::string json_stringify(const JsonValue& v) {
 class JsonParser {
 public:
     static constexpr int kMaxDepth = 64;
+    static constexpr size_t kMaxNodes = 262144;
 
     static bool parse(std::string_view src, JsonValue& out, std::string* err = nullptr) {
         JsonParser p(src);
@@ -236,15 +243,17 @@ private:
                     case 'u': {
                         uint32_t cp = 0;
                         if (!parse_hex4(cp)) return false;
-                        // Decode UTF-16 surrogate pair into 4-byte UTF-8 codepoint
+                        // Decode UTF-16 surrogate pair into 4-byte UTF-8 codepoint without consuming non-low surrogates
                         if (cp >= 0xD800u && cp <= 0xDBFFu) {
                             if (pos_ + 2 <= src_.size() && src_[pos_] == '\\' && src_[pos_ + 1] == 'u') {
+                                size_t saved_pos = pos_;
                                 pos_ += 2;
                                 uint32_t low = 0;
                                 if (!parse_hex4(low)) return false;
                                 if (low >= 0xDC00u && low <= 0xDFFFu) {
                                     cp = 0x10000u + (((cp - 0xD800u) << 10) | (low - 0xDC00u));
                                 } else {
+                                    pos_ = saved_pos;
                                     cp = 0xFFFDu;
                                 }
                             } else {
@@ -313,6 +322,7 @@ private:
 
     bool parse_value(JsonValue& out, int depth) {
         if (depth > kMaxDepth) return fail("JSON nesting depth exceeded");
+        if (++node_count_ > kMaxNodes) return fail("JSON value count limit exceeded");
         skip_ws();
         if (pos_ >= src_.size()) return fail("unexpected end of JSON input");
         char c = src_[pos_];
@@ -410,6 +420,7 @@ private:
 
     std::string_view src_;
     size_t pos_ = 0;
+    size_t node_count_ = 0;
     std::string error_;
 };
 

@@ -1,21 +1,17 @@
 #pragma once
 
 #include "spark/memory.hpp"
+#include "spark/runtime_config.hpp"
 #include <cuda_runtime.h>
-#include <cstdlib>
 
 namespace spark {
 namespace kernels {
 
 // Blackwell sm_121a / Hopper sm_90+ Programmatic Dependent Launch (PDL) helper
 // (adopted from vLLM & SGLang MoE decode pipelines).
-// Set SPARK_DISABLE_PDL=1 to force standard serialized stream launch for A/B benchmarking.
+// Controlled centrally via RuntimeConfig::disable_pdl (SPARK_DISABLE_PDL).
 inline bool pdl_enabled() {
-    static const bool enabled = []() {
-        const char* env = std::getenv("SPARK_DISABLE_PDL");
-        return !(env && env[0] == '1');
-    }();
-    return enabled;
+    return RuntimeConfig::pdl_enabled_fast();
 }
 
 template <typename KernelFn, typename... Args>

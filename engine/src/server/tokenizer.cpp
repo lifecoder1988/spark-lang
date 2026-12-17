@@ -1,8 +1,9 @@
-#include "spark/server.hpp"
+#include "spark/tokenizer.hpp"
 #include "spark/json_lite.hpp"
 
 #include <algorithm>
 #include <cctype>
+#include <cstring>
 #include <fstream>
 #include <limits>
 #include <sstream>
@@ -589,7 +590,7 @@ void Tokenizer::encode_bpe_chunk(const std::string& chunk, std::vector<int32_t>&
         size_t max_len = std::min<size_t>(64, bpe.size() - i);
         for (size_t len = max_len; len >= 1; --len) {
             auto it = token_to_id_.find(bpe.substr(i, len));
-            if (it != token_to_id_.end()) {
+            if (it != token_to_id_.end() && !is_special_token(it->second)) {
                 best_id = it->second;
                 best_len = len;
                 break;
@@ -990,12 +991,25 @@ std::vector<int32_t> Tokenizer::format_chat_ids(const std::vector<ChatMessage>& 
         auto v = encode(s, false);
         out.insert(out.end(), v.begin(), v.end());
     };
-    // System/tool schema templates may contain official DSML token ｜DSML｜; encode with allow_special=true
-    // ONLY for trusted template scaffolding (never raw untrusted user content).
-    auto append_template_text = [&](const std::string& s) {
+    // Encode DSML template sections safely: ONLY emit exact DSML delimiter token ｜DSML｜ via append_sp,
+    // while encoding all untrusted tool schemas / arguments with allow_special=false so clients CANNOT
+    // inject <｜System｜>, <｜User｜>, <｜end▁of▁sentence｜>, or </think> control tokens!
+    const std::string dsml_tok = "\xEF\xBD\x9C" "DSML" "\xEF\xBD\x9C";
+    auto append_dsml_safe = [&](const std::string& s) {
         if (s.empty()) return;
-        auto v = encode(s, true);
-        out.insert(out.end(), v.begin(), v.end());
+        size_t pos = 0;
+        while (pos < s.size()) {
+            size_t found = s.find(dsml_tok, pos);
+            if (found == std::string::npos) {
+                append_text(s.substr(pos));
+                break;
+            }
+            if (found > pos) {
+                append_text(s.substr(pos, found - pos));
+            }
+            append_sp(dsml_tok.c_str());
+            pos = found + dsml_tok.size();
+        }
     };
 
     bool has_leading_sys = !norm.empty() && (norm[0].role == "system" || norm[0].role == "developer");
@@ -1016,7 +1030,7 @@ std::vector<int32_t> Tokenizer::format_chat_ids(const std::vector<ChatMessage>& 
         }
         append_text(leading_sys);
         if (!opts.tools.empty() && opts.tool_choice != "none") {
-            append_template_text(render_dsml_tools_section(opts.tools, opts.tool_choice));
+            append_dsml_safe(render_dsml_tools_section(opts.tools, opts.tool_choice));
         }
         if (!opts.response_format_schema_json.empty()) {
             append_text("\n\n## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n" +
@@ -1063,7 +1077,7 @@ std::vector<int32_t> Tokenizer::format_chat_ids(const std::vector<ChatMessage>& 
             }
             append_text(m.content);
             if (!m.tool_calls.empty()) {
-                append_template_text(render_dsml_tool_calls(m.tool_calls));
+                append_dsml_safe(render_dsml_tool_calls(m.tool_calls));
             }
             append_sp(kEosTok);
         }

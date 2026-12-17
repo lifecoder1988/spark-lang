@@ -10,6 +10,8 @@
 // Both outputs are written strictly sequentially (zero lseek), using periodic POSIX_FADV_DONTNEED
 // so Linux page cache never duplicates 200 GiB of checkpoints in GB10 unified RAM!
 
+#include "spark/spkw_abi.hpp"
+
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netinet/in.h>
@@ -37,44 +39,10 @@ namespace {
 constexpr uint64_t ALIGN = 4096;
 constexpr uint64_t align4k(uint64_t x) { return (x + ALIGN - 1) & ~(ALIGN - 1); }
 
-enum TensorDType : uint32_t {
-    FP32 = 0, BF16 = 1, FP16 = 2, MXFP8_UE8M0 = 3, MXFP4_UE8M0 = 4, EXL3_TRELLIS = 5,
-    UINT8 = 6, INT32 = 7
-};
-
-#pragma pack(push, 1)
-struct SpkwHeader {
-    char     magic[8];
-    uint32_t version;
-    uint32_t world_size;
-    uint32_t rank;
-    uint32_t parallel_mode;
-    uint32_t n_tensors;
-    uint32_t reserved;
-    uint64_t config_json_offset;
-    uint64_t config_json_len;
-    uint64_t table_offset;
-    uint64_t data_offset;
-};
-
-struct SpkwTensorEntry {
-    char     name[80];
-    uint32_t dtype;
-    uint32_t ndims;
-    int64_t  shape[4];
-    uint32_t bpw_x100;
-    uint32_t flags;
-    uint64_t data_offset;
-    uint64_t data_bytes;
-    uint64_t scale_offset;
-    uint64_t scale_bytes;
-    uint64_t aux_offset;
-    uint64_t aux_bytes;
-};
-#pragma pack(pop)
-
-static_assert(sizeof(SpkwHeader) == 64);
-static_assert(sizeof(SpkwTensorEntry) == 176);
+using spark::SpkwHeader;
+using spark::SpkwTensorEntry;
+constexpr uint32_t EXL3_TRELLIS = static_cast<uint32_t>(spark::TensorDType::EXL3_TRELLIS);
+constexpr uint32_t MXFP4_UE8M0 = static_cast<uint32_t>(spark::TensorDType::MXFP4_UE8M0);
 
 struct SeqWriter {
     int fd = -1;

@@ -498,6 +498,8 @@ __global__ void exl3_grouped_fp8_tc_gemm_kernel(
     constexpr int U4_PER_W = (2 * TILE_BYTES) >> 4;  // 10 (2.50), 11 (2.75), 12 (3.00)
 
     const int tile_idx = blockIdx.y;
+    // Wait for upstream tile/quantizer producer BEFORE reading *d_num_tiles or tile metadata!
+    pdl_wait_producer();
     if (tile_idx >= *d_num_tiles) return;
 
     const int tid = threadIdx.x;
@@ -571,7 +573,6 @@ __global__ void exl3_grouped_fp8_tc_gemm_kernel(
         }
     };
 
-    pdl_wait_producer();
     uint4 pf_w = make_uint4(0u, 0u, 0u, 0u);
     __half pf_s = __float2half(0.0f);
     if (valid_n && num_k > 0) {

@@ -83,47 +83,59 @@ __global__ void hc_mixes_proj_kernel(
 
     float acc = 0.0f;
     float sq = 0.0f;
-    const int n8 = hc_dim >> 3;
-    const int chunk = (n8 + kHcSplitK - 1) / kHcSplitK;
-    const int i_beg = ksplit * chunk;
-    const int i_end = min(n8, i_beg + chunk);
-    const uint4* x8 = reinterpret_cast<const uint4*>(xt);
-    const float4* f4 = reinterpret_cast<const float4*>(fn_row);
+    const bool vec_ok = (((reinterpret_cast<uintptr_t>(xt) | reinterpret_cast<uintptr_t>(fn_row)) & 15u) == 0u);
+    if (vec_ok) {
+        const int n8 = hc_dim >> 3;
+        const int chunk = (n8 + kHcSplitK - 1) / kHcSplitK;
+        const int i_beg = ksplit * chunk;
+        const int i_end = min(n8, i_beg + chunk);
+        const uint4* x8 = reinterpret_cast<const uint4*>(xt);
+        const float4* f4 = reinterpret_cast<const float4*>(fn_row);
 
-    for (int i = i_beg + threadIdx.x; i < i_end; i += blockDim.x) {
-        uint4 xv = __ldg(x8 + i);
-        float4 fv0 = hc_ld_cs_f4(f4 + i * 2);
-        float4 fv1 = hc_ld_cs_f4(f4 + i * 2 + 1);
-        const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
-        float2 a0 = __bfloat1622float2(x2[0]);
-        float2 a1 = __bfloat1622float2(x2[1]);
-        float2 a2 = __bfloat1622float2(x2[2]);
-        float2 a3 = __bfloat1622float2(x2[3]);
+        for (int i = i_beg + threadIdx.x; i < i_end; i += blockDim.x) {
+            uint4 xv = __ldg(x8 + i);
+            float4 fv0 = hc_ld_cs_f4(f4 + i * 2);
+            float4 fv1 = hc_ld_cs_f4(f4 + i * 2 + 1);
+            const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
+            float2 a0 = __bfloat1622float2(x2[0]);
+            float2 a1 = __bfloat1622float2(x2[1]);
+            float2 a2 = __bfloat1622float2(x2[2]);
+            float2 a3 = __bfloat1622float2(x2[3]);
 
-        acc = fmaf(a0.x, fv0.x, acc);
-        acc = fmaf(a0.y, fv0.y, acc);
-        acc = fmaf(a1.x, fv0.z, acc);
-        acc = fmaf(a1.y, fv0.w, acc);
-        acc = fmaf(a2.x, fv1.x, acc);
-        acc = fmaf(a2.y, fv1.y, acc);
-        acc = fmaf(a3.x, fv1.z, acc);
-        acc = fmaf(a3.y, fv1.w, acc);
+            acc = fmaf(a0.x, fv0.x, acc);
+            acc = fmaf(a0.y, fv0.y, acc);
+            acc = fmaf(a1.x, fv0.z, acc);
+            acc = fmaf(a1.y, fv0.w, acc);
+            acc = fmaf(a2.x, fv1.x, acc);
+            acc = fmaf(a2.y, fv1.y, acc);
+            acc = fmaf(a3.x, fv1.z, acc);
+            acc = fmaf(a3.y, fv1.w, acc);
 
-        if (m == 0) {
-            sq = fmaf(a0.x, a0.x, sq);
-            sq = fmaf(a0.y, a0.y, sq);
-            sq = fmaf(a1.x, a1.x, sq);
-            sq = fmaf(a1.y, a1.y, sq);
-            sq = fmaf(a2.x, a2.x, sq);
-            sq = fmaf(a2.y, a2.y, sq);
-            sq = fmaf(a3.x, a3.x, sq);
-            sq = fmaf(a3.y, a3.y, sq);
+            if (m == 0) {
+                sq = fmaf(a0.x, a0.x, sq);
+                sq = fmaf(a0.y, a0.y, sq);
+                sq = fmaf(a1.x, a1.x, sq);
+                sq = fmaf(a1.y, a1.y, sq);
+                sq = fmaf(a2.x, a2.x, sq);
+                sq = fmaf(a2.y, a2.y, sq);
+                sq = fmaf(a3.x, a3.x, sq);
+                sq = fmaf(a3.y, a3.y, sq);
+            }
         }
-    }
-    if (ksplit == kHcSplitK - 1) {
-        for (int i = (n8 << 3) + threadIdx.x; i < hc_dim; i += blockDim.x) {
+        if (ksplit == kHcSplitK - 1) {
+            for (int i = (n8 << 3) + threadIdx.x; i < hc_dim; i += blockDim.x) {
+                float v = __bfloat162float(xt[i]);
+                acc = fmaf(v, fn_row[i], acc);
+                if (m == 0) sq = fmaf(v, v, sq);
+            }
+        }
+    } else {
+        const int chunk = (hc_dim + kHcSplitK - 1) / kHcSplitK;
+        const int i_beg = ksplit * chunk;
+        const int i_end = min(hc_dim, i_beg + chunk);
+        for (int i = i_beg + threadIdx.x; i < i_end; i += blockDim.x) {
             float v = __bfloat162float(xt[i]);
-            acc = fmaf(v, fn_row[i], acc);
+            acc = fmaf(v, __ldg(fn_row + i), acc);
             if (m == 0) sq = fmaf(v, v, sq);
         }
     }
@@ -163,45 +175,51 @@ __global__ void hc_mixes_proj_batched_kernel(
     #pragma unroll
     for (int t = 0; t < MAX_T; ++t) { acc[t] = 0.0f; sq[t] = 0.0f; }
 
-    const int n8 = hc_dim >> 3;
-    const int chunk = (n8 + kHcSplitK - 1) / kHcSplitK;
-    const int i_beg = ksplit * chunk;
-    const int i_end = min(n8, i_beg + chunk);
-    const float4* f4 = reinterpret_cast<const float4*>(fn_row);
+    const bool vec_ok = (((hc_dim & 7) == 0) &&
+                         (((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(fn_row)) & 15u) == 0u));
+    if (vec_ok) {
+        const int n8 = hc_dim >> 3;
+        const int chunk = (n8 + kHcSplitK - 1) / kHcSplitK;
+        const int i_beg = ksplit * chunk;
+        const int i_end = min(n8, i_beg + chunk);
+        const float4* f4 = reinterpret_cast<const float4*>(fn_row);
 
-    for (int i = i_beg + threadIdx.x; i < i_end; i += blockDim.x) {
-        float4 fv0 = hc_ld_cs_f4(f4 + i * 2);
-        float4 fv1 = hc_ld_cs_f4(f4 + i * 2 + 1);
-        #pragma unroll
-        for (int lt = 0; lt < MAX_T; ++lt) {
-            const int t = t_base + lt;
-            if (t < n_tokens) {
-                const uint4* x8 = reinterpret_cast<const uint4*>(x + static_cast<size_t>(t) * hc_dim);
-                uint4 xv = __ldg(x8 + i);
-                const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
-                float2 a0 = __bfloat1622float2(x2[0]);
-                float2 a1 = __bfloat1622float2(x2[1]);
-                float2 a2 = __bfloat1622float2(x2[2]);
-                float2 a3 = __bfloat1622float2(x2[3]);
-                float at = acc[lt];
-                at = fmaf(a0.x, fv0.x, at); at = fmaf(a0.y, fv0.y, at);
-                at = fmaf(a1.x, fv0.z, at); at = fmaf(a1.y, fv0.w, at);
-                at = fmaf(a2.x, fv1.x, at); at = fmaf(a2.y, fv1.y, at);
-                at = fmaf(a3.x, fv1.z, at); at = fmaf(a3.y, fv1.w, at);
-                acc[lt] = at;
-                if (m == 0) {
-                    float st = sq[lt];
-                    st = fmaf(a0.x, a0.x, st); st = fmaf(a0.y, a0.y, st);
-                    st = fmaf(a1.x, a1.x, st); st = fmaf(a1.y, a1.y, st);
-                    st = fmaf(a2.x, a2.x, st); st = fmaf(a2.y, a2.y, st);
-                    st = fmaf(a3.x, a3.x, st); st = fmaf(a3.y, a3.y, st);
-                    sq[lt] = st;
+        for (int i = i_beg + threadIdx.x; i < i_end; i += blockDim.x) {
+            float4 fv0 = hc_ld_cs_f4(f4 + i * 2);
+            float4 fv1 = hc_ld_cs_f4(f4 + i * 2 + 1);
+            #pragma unroll
+            for (int lt = 0; lt < MAX_T; ++lt) {
+                const int t = t_base + lt;
+                if (t < n_tokens) {
+                    const uint4* x8 = reinterpret_cast<const uint4*>(x + static_cast<size_t>(t) * hc_dim);
+                    uint4 xv = __ldg(x8 + i);
+                    const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
+                    float2 a0 = __bfloat1622float2(x2[0]);
+                    float2 a1 = __bfloat1622float2(x2[1]);
+                    float2 a2 = __bfloat1622float2(x2[2]);
+                    float2 a3 = __bfloat1622float2(x2[3]);
+                    float at = acc[lt];
+                    at = fmaf(a0.x, fv0.x, at); at = fmaf(a0.y, fv0.y, at);
+                    at = fmaf(a1.x, fv0.z, at); at = fmaf(a1.y, fv0.w, at);
+                    at = fmaf(a2.x, fv1.x, at); at = fmaf(a2.y, fv1.y, at);
+                    at = fmaf(a3.x, fv1.z, at); at = fmaf(a3.y, fv1.w, at);
+                    acc[lt] = at;
+                    if (m == 0) {
+                        float st = sq[lt];
+                        st = fmaf(a0.x, a0.x, st); st = fmaf(a0.y, a0.y, st);
+                        st = fmaf(a1.x, a1.x, st); st = fmaf(a1.y, a1.y, st);
+                        st = fmaf(a2.x, a2.x, st); st = fmaf(a2.y, a2.y, st);
+                        st = fmaf(a3.x, a3.x, st); st = fmaf(a3.y, a3.y, st);
+                        sq[lt] = st;
+                    }
                 }
             }
         }
-    }
-    if (ksplit == kHcSplitK - 1) {
-        for (int i = (n8 << 3) + threadIdx.x; i < hc_dim; i += blockDim.x) {
+    } else {
+        const int chunk = (hc_dim + kHcSplitK - 1) / kHcSplitK;
+        const int i_beg = ksplit * chunk;
+        const int i_end = min(hc_dim, i_beg + chunk);
+        for (int i = i_beg + threadIdx.x; i < i_end; i += blockDim.x) {
             float fv = __ldg(fn_row + i);
             #pragma unroll
             for (int lt = 0; lt < MAX_T; ++lt) {
@@ -545,15 +563,17 @@ struct HcScratch {
                     }
                 }
             }
-            if (!slot) slot = &slots[0];
+            if (!slot) {
+                throw std::runtime_error("HcScratch: exceeded maximum concurrent CUDA streams (" + std::to_string(kMaxSlots) + ")");
+            }
         }
         if (n_tokens <= kSmallTokens) {
             return slot->small_buf;
         }
+        std::lock_guard<std::mutex> lk(mu);
         if (n_tokens <= slot->large_cap && slot->large_buf) {
             return slot->large_buf;
         }
-        std::lock_guard<std::mutex> lk(mu);
         if (n_tokens > slot->large_cap || !slot->large_buf) {
             cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
             cudaStreamIsCapturing(stream, &cs);
@@ -561,7 +581,7 @@ struct HcScratch {
                 throw std::runtime_error("HcScratch: cannot grow large_buf during CUDA Graph capture");
             }
             if (slot->large_buf) {
-                SPARK_CUDA_CHECK(cudaStreamSynchronize(stream));
+                SPARK_CUDA_CHECK(cudaStreamSynchronize(slot->stream));
                 cudaFree(slot->large_buf);
                 slot->large_buf = nullptr;
                 slot->large_cap = 0;
@@ -725,6 +745,9 @@ void launch_hc_mixes_sinkhorn(
     cudaStream_t stream) {
     if (n_tokens <= 0 || dim <= 0 || hc_mult <= 0) return;
     int mix_hc = (2 + hc_mult) * hc_mult;
+    if (mix_hc > 64) {
+        throw std::invalid_argument("launch_hc_mixes_sinkhorn: hc_mult=" + std::to_string(hc_mult) + " exceeds max supported mix_hc=64");
+    }
     float* raw_mix = g_hc_scratch.ensure(n_tokens, stream);
     if (n_tokens > 32 && hc_mult == 4 && (dim & 15) == 0 &&
         ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(hc_fn)) & 15u) == 0u) {

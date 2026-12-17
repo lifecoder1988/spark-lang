@@ -48,8 +48,8 @@ inline uint16_t read_le16(const uint8_t* p) {
     return static_cast<uint16_t>(p[0] | (static_cast<uint16_t>(p[1]) << 8));
 }
 
-constexpr int kMaxDecodedImageDim = 16384;
-constexpr uint64_t kMaxDecodedPixels = 64ULL * 1024 * 1024;
+constexpr int kMaxDecodedImageDim = 8192;
+constexpr uint64_t kMaxDecodedPixels = 16ULL * 1024 * 1024;  // 16 MP max (~64 MiB RGB / prevents 1.2 GiB PNG heap bombs)
 
 // ---- PPM (P6 binary / P3 ASCII) decoder ----
 bool decode_ppm(const uint8_t* data, size_t len, RgbImage& out, std::string* err) {
@@ -92,7 +92,13 @@ bool decode_ppm(const uint8_t* data, size_t len, RgbImage& out, std::string* err
         if (err) *err = "Truncated PPM";
         return false;
     }
-    ++pos;  // single whitespace separator after maxv
+    if (is_bin) {
+        // P6: consume single whitespace separator (handle \r\n cleanly)
+        if (data[pos] == '\r' && pos + 1 < len && data[pos + 1] == '\n') pos += 2;
+        else ++pos;
+    } else {
+        skip_ws_comments();
+    }
     size_t npix = static_cast<size_t>(w) * static_cast<size_t>(h) * 3;
     out.width = w;
     out.height = h;
@@ -135,17 +141,19 @@ bool decode_bmp(const uint8_t* data, size_t len, RgbImage& out, std::string* err
     int32_t h_raw = static_cast<int32_t>(read_le32(data + 22));
     uint16_t bpp = read_le16(data + 28);
     uint32_t comp = read_le32(data + 30);
-    if (w <= 0 || h_raw == 0 || (bpp != 24 && bpp != 32) || (comp != 0 && comp != 3)) {
-        if (err) *err = "Only uncompressed 24/32-bit BMP is supported";
+    if (w <= 0 || h_raw == 0 || (bpp != 24 && bpp != 32) || comp != 0) {
+        if (err) *err = "Only uncompressed 24/32-bit BI_RGB BMP is supported";
         return false;
     }
-    bool top_down = (h_raw < 0);
-    int h = top_down ? -h_raw : h_raw;
-    if (w > kMaxDecodedImageDim || h > kMaxDecodedImageDim ||
-        static_cast<uint64_t>(w) * static_cast<uint64_t>(h) > kMaxDecodedPixels) {
+    int64_t h64 = static_cast<int64_t>(h_raw);
+    bool top_down = (h64 < 0);
+    int64_t h_abs = top_down ? -h64 : h64;
+    if (w > kMaxDecodedImageDim || h_abs > kMaxDecodedImageDim ||
+        static_cast<uint64_t>(w) * static_cast<uint64_t>(h_abs) > kMaxDecodedPixels) {
         if (err) *err = "BMP dimensions exceed limit";
         return false;
     }
+    int h = static_cast<int>(h_abs);
     int bytes_pp = bpp / 8;
     size_t row_stride = ((static_cast<size_t>(w) * bytes_pp + 3u) & ~3u);
     if (pix_off + row_stride * static_cast<size_t>(h) > len) {
@@ -228,6 +236,10 @@ bool decode_png(const uint8_t* data, size_t len, RgbImage& out, std::string* err
         if (err) *err = "Only 8-bit and 16-bit PNG are supported";
         return false;
     }
+    if (color_type == 3 && bit_depth != 8) {
+        if (err) *err = "PNG indexed palette requires 8-bit depth";
+        return false;
+    }
     if (w > kMaxDecodedImageDim || h > kMaxDecodedImageDim ||
         static_cast<uint64_t>(w) * static_cast<uint64_t>(h) > kMaxDecodedPixels) {
         if (err) *err = "PNG dimensions exceed limit";
@@ -261,8 +273,8 @@ bool decode_png(const uint8_t* data, size_t len, RgbImage& out, std::string* err
     zs.avail_out = static_cast<uInt>(raw.size());
     int zret = inflate(&zs, Z_FINISH);
     inflateEnd(&zs);
-    if (zret != Z_STREAM_END && zs.total_out < raw_size) {
-        if (err) *err = "PNG zlib decompression failed";
+    if (zret != Z_STREAM_END || zs.total_out < raw_size) {
+        if (err) *err = "PNG zlib decompression failed or truncated";
         return false;
     }
 
@@ -270,6 +282,10 @@ bool decode_png(const uint8_t* data, size_t len, RgbImage& out, std::string* err
     std::vector<uint8_t> recon(static_cast<size_t>(h) * row_bytes, 0);
     for (uint32_t y = 0; y < h; ++y) {
         uint8_t filt = raw[static_cast<size_t>(y) * (1 + row_bytes)];
+        if (filt > 4) {
+            if (err) *err = "Unsupported PNG scanline filter type";
+            return false;
+        }
         const uint8_t* src = raw.data() + static_cast<size_t>(y) * (1 + row_bytes) + 1;
         uint8_t* dst = recon.data() + static_cast<size_t>(y) * row_bytes;
         const uint8_t* prev = (y > 0) ? (recon.data() + static_cast<size_t>(y - 1) * row_bytes) : nullptr;
@@ -285,10 +301,12 @@ bool decode_png(const uint8_t* data, size_t len, RgbImage& out, std::string* err
             dst[i] = v;
         }
     }
+    // Release raw inflated buffer before allocating out.rgb to minimize peak heap footprint.
+    { std::vector<uint8_t>().swap(raw); }
 
     out.width = static_cast<int>(w);
     out.height = static_cast<int>(h);
-    out.rgb.resize(static_cast<size_t>(w) * static_cast<size_t>(h) * 3);
+    out.rgb.assign(static_cast<size_t>(w) * static_cast<size_t>(h) * 3, 0);
     int sample_stride = bit_depth / 8;
     for (uint32_t y = 0; y < h; ++y) {
         const uint8_t* src = recon.data() + static_cast<size_t>(y) * row_bytes;
@@ -536,20 +554,35 @@ bool decode_jpeg(const uint8_t* data, size_t len, RgbImage& out, std::string* er
         }
     }
 
-    // Bit reader with JPEG 0xFF 0x00 byte-unstuffing
+    // Bit reader with JPEG 0xFF 0x00 byte-unstuffing and hard EOF abort (prevents truncated-JPEG CPU DoS!)
     size_t bpos = sos_data_pos;
     uint32_t bitbuf = 0;
     int bitcnt = 0;
+    bool eof_err = false;
     auto next_bit = [&]() -> int {
+        if (eof_err) return -1;
         if (bitcnt == 0) {
-            if (bpos >= len) return 0;
+            if (bpos >= len) {
+                eof_err = true;
+                return -1;
+            }
             uint8_t byte = data[bpos++];
             if (byte == 0xFF) {
-                if (bpos < len && data[bpos] == 0x00) {
+                while (bpos < len && data[bpos] == 0xFF) ++bpos;  // skip 0xFF fill bytes
+                if (bpos >= len) {
+                    eof_err = true;
+                    return -1;
+                }
+                if (data[bpos] == 0x00) {
                     ++bpos;  // stuffed 0xFF
-                } else if (bpos < len && data[bpos] >= 0xD0 && data[bpos] <= 0xD7) {
+                } else if (data[bpos] >= 0xD0 && data[bpos] <= 0xD7) {
                     ++bpos;  // restart marker
-                    if (bpos < len) byte = data[bpos++];
+                    if (bpos >= len) { eof_err = true; return -1; }
+                    byte = data[bpos++];
+                } else {
+                    // EOI (0xD9) or unexpected marker before scan finished
+                    eof_err = true;
+                    return -1;
                 }
             }
             bitbuf = byte;
@@ -560,7 +593,11 @@ bool decode_jpeg(const uint8_t* data, size_t len, RgbImage& out, std::string* er
     };
     auto read_bits = [&](int n) -> int {
         int v = 0;
-        for (int i = 0; i < n; ++i) v = (v << 1) | next_bit();
+        for (int i = 0; i < n; ++i) {
+            int b = next_bit();
+            if (b < 0) return 0;
+            v = (v << 1) | b;
+        }
         return v;
     };
     auto extend_sign = [](int v, int n) -> int {
@@ -571,7 +608,9 @@ bool decode_jpeg(const uint8_t* data, size_t len, RgbImage& out, std::string* er
     auto decode_huff = [&](const JpegHuffTable& ht) -> int {
         int code = 0;
         for (int l = 1; l <= 16; ++l) {
-            code = (code << 1) | next_bit();
+            int b = next_bit();
+            if (b < 0) return -1;
+            code = (code << 1) | b;
             if (ht.max_code[l] >= 0 && code <= ht.max_code[l]) {
                 int idx = ht.val_ptr[l] + (code - ht.min_code[l]);
                 if (idx >= 0 && static_cast<size_t>(idx) < ht.symbols.size()) {
@@ -593,7 +632,7 @@ bool decode_jpeg(const uint8_t* data, size_t len, RgbImage& out, std::string* er
     out.rgb.assign(static_cast<size_t>(w) * static_cast<size_t>(h) * 3, 0);
 
     int mcu_count = 0;
-    uint8_t comp_buf[3][16][16];  // up to 2x2 8x8 blocks per MCU
+    uint8_t comp_buf[3][16][16] = {};  // up to 2x2 8x8 blocks per MCU
 
     for (int my = 0; my < n_mcu_y; ++my) {
         for (int mx = 0; mx < n_mcu_x; ++mx) {
@@ -613,17 +652,24 @@ bool decode_jpeg(const uint8_t* data, size_t len, RgbImage& out, std::string* er
                     for (int bh = 0; bh < comps[c].h_samp; ++bh) {
                         int coeff[64] = {};
                         int s = decode_huff(dc_t);
-                        if (s < 0 || s > 15) {
-                            if (err) *err = "Corrupt JPEG DC Huffman symbol";
+                        if (eof_err || s < 0 || s > 15) {
+                            if (err) *err = eof_err ? "Truncated JPEG entropy stream" : "Corrupt JPEG DC Huffman symbol";
                             return false;
                         }
                         int diff = extend_sign(read_bits(s), s);
-                        comps[c].dc_pred += diff;
-                        coeff[0] = comps[c].dc_pred * qt[0];
+                        if (eof_err) {
+                            if (err) *err = "Truncated JPEG DC bits";
+                            return false;
+                        }
+                        int64_t next_dc = static_cast<int64_t>(comps[c].dc_pred) + diff;
+                        next_dc = std::clamp<int64_t>(next_dc, -32768, 32767);
+                        comps[c].dc_pred = static_cast<int>(next_dc);
+                        int64_t dc_prod = static_cast<int64_t>(comps[c].dc_pred) * static_cast<int64_t>(qt[0]);
+                        coeff[0] = static_cast<int>(std::clamp<int64_t>(dc_prod, -1000000, 1000000));
                         for (int k = 1; k < 64; ) {
                             int rs = decode_huff(ac_t);
-                            if (rs < 0) {
-                                if (err) *err = "Corrupt JPEG AC Huffman symbol";
+                            if (eof_err || rs < 0) {
+                                if (err) *err = eof_err ? "Truncated JPEG AC stream" : "Corrupt JPEG AC Huffman symbol";
                                 return false;
                             }
                             int r = (rs >> 4) & 0xF;
@@ -635,7 +681,12 @@ bool decode_jpeg(const uint8_t* data, size_t len, RgbImage& out, std::string* er
                             k += r;
                             if (k >= 64) break;
                             int val = extend_sign(read_bits(sz), sz);
-                            coeff[kJpegZigZag[k]] = val * qt[k];
+                            if (eof_err) {
+                                if (err) *err = "Truncated JPEG AC bits";
+                                return false;
+                            }
+                            int64_t ac_prod = static_cast<int64_t>(val) * static_cast<int64_t>(qt[k]);
+                            coeff[kJpegZigZag[k]] = static_cast<int>(std::clamp<int64_t>(ac_prod, -1000000, 1000000));
                             ++k;
                         }
                         uint8_t blk[64];
@@ -952,7 +1003,14 @@ bool deserialize_images(const uint8_t* data, size_t len, std::vector<ImageInput>
             !pop_pod(img.n_llm_h) || !pop_pod(img.n_llm_w) || !pop_pod(tlen) || !pop_pod(plen)) {
             return false;
         }
-        if (pos + tlen + static_cast<size_t>(plen) * sizeof(uint16_t) > len) return false;
+        if (img.start < 0 || img.n_vit_h <= 0 || img.n_vit_w <= 0 ||
+            img.n_llm_h <= 0 || img.n_llm_w <= 0 ||
+            img.n_vit_h > 512 || img.n_vit_w > 512 ||
+            tlen != static_cast<uint32_t>(img.n_llm_h * (img.n_llm_w + 1) + 2)) {
+            return false;
+        }
+        const size_t patch_bytes = static_cast<size_t>(plen) * sizeof(uint16_t);
+        if (tlen > len - pos || patch_bytes > (len - pos - tlen)) return false;
         img.types.resize(tlen);
         if (tlen > 0) {
             std::memcpy(img.types.data(), data + pos, tlen);
@@ -1004,8 +1062,10 @@ void VisionEncoder::encode(const ImageInput& img,
     const int llm_dim = cfg_.hidden_size;
     constexpr float kVisionNormEps = 1e-6f;
 
-    if (N <= 0 || img.patches_bf16.size() != static_cast<size_t>(N) * patch_dim) {
-        throw std::invalid_argument("VisionEncoder::encode: malformed patch buffer dimensions");
+    if (n_h <= 0 || n_w <= 0 || r <= 0 || n_heads <= 0 || (Vdim % n_heads) != 0 ||
+        img.n_llm_h != (n_h + r - 1) / r || img.n_llm_w != (n_w + r - 1) / r ||
+        N <= 0 || img.patches_bf16.size() != static_cast<size_t>(N) * patch_dim) {
+        throw std::invalid_argument("VisionEncoder::encode: malformed patch/aligner dimensions");
     }
 
     auto apply_norm = [&](const __nv_bfloat16* in, const std::string& wname, __nv_bfloat16* dst, int rows, int d) {

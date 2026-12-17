@@ -1,0 +1,114 @@
+#include "spark/kernels_elem.cuh"
+
+#include <cstdint>
+
+namespace spark {
+namespace kernels {
+
+namespace {
+
+__global__ void add_bf16_inplace_vec_kernel(
+    __nv_bfloat16* __restrict__ dst,
+    const __nv_bfloat16* __restrict__ src,
+    size_t n) {
+    size_t n8 = n >> 3;
+    size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n8) {
+        uint4* d8 = reinterpret_cast<uint4*>(dst);
+        const uint4* s8 = reinterpret_cast<const uint4*>(src);
+        uint4 dv = d8[i];
+        uint4 sv = s8[i];
+        __nv_bfloat162* d2 = reinterpret_cast<__nv_bfloat162*>(&dv);
+        const __nv_bfloat162* s2 = reinterpret_cast<const __nv_bfloat162*>(&sv);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 df = __bfloat1622float2(d2[j]);
+            float2 sf = __bfloat1622float2(s2[j]);
+            d2[j] = __float22bfloat162_rn(make_float2(df.x + sf.x, df.y + sf.y));
+        }
+        d8[i] = dv;
+    } else if (i == n8) {
+        for (size_t k = n8 << 3; k < n; ++k) {
+            dst[k] = __float2bfloat16_rn(__bfloat162float(dst[k]) + __bfloat162float(src[k]));
+        }
+    }
+}
+
+__global__ void add_bf16_inplace_scalar_kernel(
+    __nv_bfloat16* __restrict__ dst,
+    const __nv_bfloat16* __restrict__ src,
+    size_t n) {
+    size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) {
+        dst[i] = __float2bfloat16_rn(__bfloat162float(dst[i]) + __bfloat162float(src[i]));
+    }
+}
+
+__global__ void add_f32_inplace_vec_kernel(
+    float* __restrict__ dst,
+    const float* __restrict__ src,
+    size_t n) {
+    size_t n4 = n >> 2;
+    size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n4) {
+        float4* d4 = reinterpret_cast<float4*>(dst);
+        const float4* s4 = reinterpret_cast<const float4*>(src);
+        float4 dv = d4[i];
+        float4 sv = s4[i];
+        dv.x += sv.x; dv.y += sv.y; dv.z += sv.z; dv.w += sv.w;
+        d4[i] = dv;
+    } else if (i == n4) {
+        for (size_t k = n4 << 2; k < n; ++k) {
+            dst[k] += src[k];
+        }
+    }
+}
+
+__global__ void add_f32_inplace_scalar_kernel(
+    float* __restrict__ dst,
+    const float* __restrict__ src,
+    size_t n) {
+    size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] += src[i];
+}
+
+}  // namespace
+
+void launch_add_bf16_inplace(
+    __nv_bfloat16* dst,
+    const __nv_bfloat16* src,
+    size_t n,
+    cudaStream_t stream) {
+    if (n == 0) return;
+    constexpr int threads = 256;
+    if (((reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(src)) & 15u) == 0u) {
+        size_t n8 = n >> 3;
+        size_t work = n8 + ((n & 7u) ? 1u : 0u);
+        int blocks = static_cast<int>((work + threads - 1) / threads);
+        add_bf16_inplace_vec_kernel<<<blocks, threads, 0, stream>>>(dst, src, n);
+    } else {
+        int blocks = static_cast<int>((n + threads - 1) / threads);
+        add_bf16_inplace_scalar_kernel<<<blocks, threads, 0, stream>>>(dst, src, n);
+    }
+}
+
+void launch_add_f32_inplace(
+    float* dst,
+    const float* src,
+    size_t n,
+    cudaStream_t stream) {
+    if (n == 0) return;
+    constexpr int threads = 256;
+    if (((reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(src)) & 15u) == 0u) {
+        size_t n4 = n >> 2;
+        size_t work = n4 + ((n & 3u) ? 1u : 0u);
+        int blocks = static_cast<int>((work + threads - 1) / threads);
+        add_f32_inplace_vec_kernel<<<blocks, threads, 0, stream>>>(dst, src, n);
+    } else {
+        int blocks = static_cast<int>((n + threads - 1) / threads);
+        add_f32_inplace_scalar_kernel<<<blocks, threads, 0, stream>>>(dst, src, n);
+    }
+}
+
+}  // namespace kernels
+}  // namespace spark

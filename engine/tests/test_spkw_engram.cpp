@@ -282,8 +282,65 @@ int test_spkw_bounds_and_mxfp8_overlay() {
                 return 1;
             }
         }
+
+        // 3. Reject .spko overlay violating KL guard (kl_divergence > 0.02)
+        {
+            const std::string bad_kl_path = "/tmp/spark_test_bad_kl.spko";
+            const std::string bad_meta = "{\"kl_divergence\":0.05}";
+            SpkoHeader bh = oh;
+            bh.meta_json_offset = sizeof(SpkoHeader);
+            bh.meta_json_len = bad_meta.size();
+            bh.table_offset = align4k(bh.meta_json_offset + bh.meta_json_len);
+            bh.data_offset = align4k(bh.table_offset + sizeof(SpkwTensorEntry));
+            SpkwTensorEntry be = oent;
+            be.data_offset = bh.data_offset;
+            be.scale_offset = align4k(be.data_offset + be.data_bytes);
+            std::vector<uint8_t> buf(be.scale_offset + be.scale_bytes, 0);
+            std::memcpy(buf.data(), &bh, sizeof(bh));
+            std::memcpy(buf.data() + bh.meta_json_offset, bad_meta.data(), bad_meta.size());
+            std::memcpy(buf.data() + bh.table_offset, &be, sizeof(be));
+            std::ofstream(bad_kl_path, std::ios::binary).write(reinterpret_cast<const char*>(buf.data()), buf.size());
+            bool rejected = false;
+            try {
+                WeightStore ws2;
+                ws2.load_spkw(spkw_path, false);
+                ws2.apply_overlay(bad_kl_path, false);
+            } catch (const std::exception&) {
+                rejected = true;
+            }
+            if (!rejected) {
+                std::cerr << "FAIL: .spko with kl_divergence=0.05 (>0.02) was not rejected\n";
+                return 1;
+            }
+        }
+
+        // 4. Reject .spko overlay targeting forbidden mtp.* tensor
+        {
+            const std::string bad_t_path = "/tmp/spark_test_bad_tensor.spko";
+            SpkoHeader bh = oh;
+            SpkwTensorEntry be = oent;
+            std::memset(be.name, 0, sizeof(be.name));
+            std::strncpy(be.name, "mtp.0.attn.wo_b.weight", sizeof(be.name) - 1);
+            std::vector<uint8_t> buf(be.scale_offset + be.scale_bytes, 0);
+            std::memcpy(buf.data(), &bh, sizeof(bh));
+            std::memcpy(buf.data() + bh.meta_json_offset, "{}", 2);
+            std::memcpy(buf.data() + bh.table_offset, &be, sizeof(be));
+            std::ofstream(bad_t_path, std::ios::binary).write(reinterpret_cast<const char*>(buf.data()), buf.size());
+            bool rejected = false;
+            try {
+                WeightStore ws2;
+                ws2.load_spkw(spkw_path, false);
+                ws2.apply_overlay(bad_t_path, false);
+            } catch (const std::exception&) {
+                rejected = true;
+            }
+            if (!rejected) {
+                std::cerr << "FAIL: .spko targeting forbidden mtp.* tensor was not rejected\n";
+                return 1;
+            }
+        }
     }
-    std::cout << "[PASS] test_spkw_bounds_and_mxfp8_overlay\n";
+    std::cout << "[PASS] test_spkw_bounds_and_mxfp8_overlay (incl. KL<=0.02 & allowlist guards)\n";
     return 0;
 }
 
