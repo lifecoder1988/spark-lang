@@ -8,6 +8,255 @@ namespace kernels {
 
 namespace {
 
+__device__ __forceinline__ void vis_mma_m16n8k16_bf16(
+    float& d0, float& d1, float& d2, float& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#else
+    (void)d0; (void)d1; (void)d2; (void)d3;
+    (void)a0; (void)a1; (void)a2; (void)a3; (void)b0; (void)b1;
+#endif
+}
+
+__device__ __forceinline__ void vis_ldmatrix_x4(
+    uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, const void* smem_ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr));
+#else
+    (void)r0; (void)r1; (void)r2; (void)r3; (void)smem_ptr;
+#endif
+}
+
+__device__ __forceinline__ void vis_ldmatrix_x2(
+    uint32_t& r0, uint32_t& r1, const void* smem_ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n"
+                 : "=r"(r0), "=r"(r1) : "r"(addr));
+#else
+    (void)r0; (void)r1; (void)smem_ptr;
+#endif
+}
+
+__device__ __forceinline__ void vis_ldmatrix_x2_trans(
+    uint32_t& r0, uint32_t& r1, const void* smem_ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];\n"
+                 : "=r"(r0), "=r"(r1) : "r"(addr));
+#else
+    (void)r0; (void)r1; (void)smem_ptr;
+#endif
+}
+
+__device__ __forceinline__ uint32_t pack_f32x2_to_bf162(float a, float b) {
+    __nv_bfloat162 v = __floats2bfloat162_rn(a, b);
+    uint32_t out;
+    memcpy(&out, &v, 4);
+    return out;
+}
+
+// FlashAttention-2 BF16 Tensor Core bidirectional SDPA for Vision Encoder (HEAD_DIM=64, BQ=64, BKV=64).
+// 4 warps (128 threads), 18 KiB SMEM/block (Q stays in registers; S & P stay 100% in registers!).
+// Zero SMEM round-trips for S/P, zero bank conflicts (+8 BF16 padding), 64x less K/V DRAM traffic.
+// Grid: ((n_tokens + 63) / 64, n_heads), Block: 128 threads.
+__global__ void vision_sdpa_fa2_tc64_kernel(
+    const __nv_bfloat16* __restrict__ q,
+    const __nv_bfloat16* __restrict__ k,
+    const __nv_bfloat16* __restrict__ v,
+    __nv_bfloat16* __restrict__ out,
+    int n_tokens,
+    int n_heads,
+    float scale) {
+    constexpr int D = 64;
+    constexpr int D_STR = 72;  // +8 BF16 (16B) padding -> bank-conflict-free ldmatrix!
+    constexpr int BQ = 64;
+    constexpr int BKV = 64;
+
+    const int q_block_base = blockIdx.x * BQ;
+    const int h = blockIdx.y;
+    if (q_block_base >= n_tokens || h >= n_heads) return;
+
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int grp = lane >> 2;
+    const int t4 = lane & 3;
+    const size_t stride_t = static_cast<size_t>(n_heads) * D;
+    const size_t h_off = static_cast<size_t>(h) * D;
+
+    __shared__ __align__(16) __nv_bfloat16 s_k[BKV * D_STR];
+    __shared__ __align__(16) __nv_bfloat16 s_v[BKV * D_STR];
+
+    // 1. Load Q[q_block_base..+63, h, 0..63] via s_k (reused!) into per-warp register fragments q_reg[4][4]
+    for (int i = tid; i < BQ * (D / 8); i += 128) {
+        const int lr = i >> 3;
+        const int d8 = (i & 7) * 8;
+        const int gr = q_block_base + lr;
+        uint4 qv = (gr < n_tokens)
+            ? __ldg(reinterpret_cast<const uint4*>(q + static_cast<size_t>(gr) * stride_t + h_off + d8))
+            : make_uint4(0, 0, 0, 0);
+        *reinterpret_cast<uint4*>(s_k + lr * D_STR + d8) = qv;
+    }
+    __syncthreads();
+
+    uint32_t q_reg[4][4];
+    const int q_warp_lr = wid * 16;
+    #pragma unroll
+    for (int ks = 0; ks < 4; ++ks) {
+        const __nv_bfloat16* qp = s_k + (q_warp_lr + (lane & 15)) * D_STR + ks * 16 + ((lane >> 4) * 8);
+        vis_ldmatrix_x4(q_reg[ks][0], q_reg[ks][1], q_reg[ks][2], q_reg[ks][3], qp);
+    }
+    __syncthreads();
+
+    float o_acc[8][4];
+    #pragma unroll
+    for (int dn = 0; dn < 8; ++dn) {
+        o_acc[dn][0] = 0.0f; o_acc[dn][1] = 0.0f;
+        o_acc[dn][2] = 0.0f; o_acc[dn][3] = 0.0f;
+    }
+    float m0 = -1e30f, m1 = -1e30f;
+    float l0 = 0.0f, l1 = 0.0f;
+
+    // 2. Stream K/V in 64-token tiles across all n_tokens (full bidirectional attention)
+    for (int k_base = 0; k_base < n_tokens; k_base += BKV) {
+        for (int i = tid; i < BKV * (D / 8); i += 128) {
+            const int lr = i >> 3;
+            const int d8 = (i & 7) * 8;
+            const int gr = k_base + lr;
+            uint4 kv = (gr < n_tokens)
+                ? __ldg(reinterpret_cast<const uint4*>(k + static_cast<size_t>(gr) * stride_t + h_off + d8))
+                : make_uint4(0, 0, 0, 0);
+            uint4 vv = (gr < n_tokens)
+                ? __ldg(reinterpret_cast<const uint4*>(v + static_cast<size_t>(gr) * stride_t + h_off + d8))
+                : make_uint4(0, 0, 0, 0);
+            *reinterpret_cast<uint4*>(s_k + lr * D_STR + d8) = kv;
+            *reinterpret_cast<uint4*>(s_v + lr * D_STR + d8) = vv;
+        }
+        __syncthreads();
+
+        // 2a. Q @ K^T -> s_reg[8][4] directly in registers
+        float s_reg[8][4];
+        #pragma unroll
+        for (int ni = 0; ni < 8; ++ni) {
+            float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+            const int k_row_off = ni * 8 + (lane & 7);
+            const int k_sub_d = ((lane >> 3) & 1) * 8;
+            #pragma unroll
+            for (int ks = 0; ks < 4; ++ks) {
+                uint32_t b0, b1;
+                vis_ldmatrix_x2(b0, b1, s_k + k_row_off * D_STR + ks * 16 + k_sub_d);
+                vis_mma_m16n8k16_bf16(d0, d1, d2, d3,
+                                      q_reg[ks][0], q_reg[ks][1], q_reg[ks][2], q_reg[ks][3],
+                                      b0, b1);
+            }
+            const int c0 = k_base + ni * 8 + t4 * 2;
+            const int c1 = c0 + 1;
+            s_reg[ni][0] = (c0 < n_tokens) ? (d0 * scale) : -1e30f;
+            s_reg[ni][1] = (c1 < n_tokens) ? (d1 * scale) : -1e30f;
+            s_reg[ni][2] = (c0 < n_tokens) ? (d2 * scale) : -1e30f;
+            s_reg[ni][3] = (c1 < n_tokens) ? (d3 * scale) : -1e30f;
+        }
+
+        // 2b. Exact register-only online softmax across 64 K columns (4-lane xor-shuffle!)
+        float tm0 = -1e30f, tm1 = -1e30f;
+        #pragma unroll
+        for (int ni = 0; ni < 8; ++ni) {
+            tm0 = fmaxf(tm0, fmaxf(s_reg[ni][0], s_reg[ni][1]));
+            tm1 = fmaxf(tm1, fmaxf(s_reg[ni][2], s_reg[ni][3]));
+        }
+        tm0 = fmaxf(tm0, __shfl_xor_sync(0xffffffff, tm0, 1));
+        tm0 = fmaxf(tm0, __shfl_xor_sync(0xffffffff, tm0, 2));
+        tm1 = fmaxf(tm1, __shfl_xor_sync(0xffffffff, tm1, 1));
+        tm1 = fmaxf(tm1, __shfl_xor_sync(0xffffffff, tm1, 2));
+
+        const float new_m0 = fmaxf(m0, tm0);
+        const float new_m1 = fmaxf(m1, tm1);
+        const float alpha0 = (m0 > -1e29f) ? __expf(m0 - new_m0) : 0.0f;
+        const float alpha1 = (m1 > -1e29f) ? __expf(m1 - new_m1) : 0.0f;
+
+        #pragma unroll
+        for (int dn = 0; dn < 8; ++dn) {
+            o_acc[dn][0] *= alpha0; o_acc[dn][1] *= alpha0;
+            o_acc[dn][2] *= alpha1; o_acc[dn][3] *= alpha1;
+        }
+
+        float tl0 = 0.0f, tl1 = 0.0f;
+        #pragma unroll
+        for (int ni = 0; ni < 8; ++ni) {
+            const int c0 = k_base + ni * 8 + t4 * 2;
+            const int c1 = c0 + 1;
+            const float p0 = (c0 < n_tokens) ? __expf(s_reg[ni][0] - new_m0) : 0.0f;
+            const float p1 = (c1 < n_tokens) ? __expf(s_reg[ni][1] - new_m0) : 0.0f;
+            const float p2 = (c0 < n_tokens) ? __expf(s_reg[ni][2] - new_m1) : 0.0f;
+            const float p3 = (c1 < n_tokens) ? __expf(s_reg[ni][3] - new_m1) : 0.0f;
+            s_reg[ni][0] = p0; s_reg[ni][1] = p1;
+            s_reg[ni][2] = p2; s_reg[ni][3] = p3;
+            tl0 += p0 + p1;
+            tl1 += p2 + p3;
+        }
+        tl0 += __shfl_xor_sync(0xffffffff, tl0, 1);
+        tl0 += __shfl_xor_sync(0xffffffff, tl0, 2);
+        tl1 += __shfl_xor_sync(0xffffffff, tl1, 1);
+        tl1 += __shfl_xor_sync(0xffffffff, tl1, 2);
+        l0 = l0 * alpha0 + tl0;
+        l1 = l1 * alpha1 + tl1;
+        m0 = new_m0;
+        m1 = new_m1;
+
+        // 2c. P @ V -> o_acc[8][4] directly from P registers via mma.m16n8k16 + ldmatrix.x2.trans!
+        #pragma unroll
+        for (int kv_s = 0; kv_s < 4; ++kv_s) {
+            const uint32_t pa0 = pack_f32x2_to_bf162(s_reg[kv_s * 2][0],     s_reg[kv_s * 2][1]);
+            const uint32_t pa1 = pack_f32x2_to_bf162(s_reg[kv_s * 2][2],     s_reg[kv_s * 2][3]);
+            const uint32_t pa2 = pack_f32x2_to_bf162(s_reg[kv_s * 2 + 1][0], s_reg[kv_s * 2 + 1][1]);
+            const uint32_t pa3 = pack_f32x2_to_bf162(s_reg[kv_s * 2 + 1][2], s_reg[kv_s * 2 + 1][3]);
+            const __nv_bfloat16* v_base = s_v + (kv_s * 16 + (lane & 15)) * D_STR;
+            #pragma unroll
+            for (int dn = 0; dn < 8; ++dn) {
+                uint32_t v0, v1;
+                vis_ldmatrix_x2_trans(v0, v1, v_base + dn * 8);
+                vis_mma_m16n8k16_bf16(o_acc[dn][0], o_acc[dn][1], o_acc[dn][2], o_acc[dn][3],
+                                      pa0, pa1, pa2, pa3, v0, v1);
+            }
+        }
+        __syncthreads();
+    }
+
+    // 3. Final normalization & BF16 store
+    const float inv_l0 = (l0 > 0.0f) ? (1.0f / l0) : 0.0f;
+    const float inv_l1 = (l1 > 0.0f) ? (1.0f / l1) : 0.0f;
+    const int row0 = q_block_base + q_warp_lr + grp;
+    const int row1 = row0 + 8;
+
+    if (row0 < n_tokens) {
+        __nv_bfloat16* dst0 = out + static_cast<size_t>(row0) * stride_t + h_off;
+        #pragma unroll
+        for (int dn = 0; dn < 8; ++dn) {
+            int col = dn * 8 + t4 * 2;
+            dst0[col]     = __float2bfloat16(o_acc[dn][0] * inv_l0);
+            dst0[col + 1] = __float2bfloat16(o_acc[dn][1] * inv_l0);
+        }
+    }
+    if (row1 < n_tokens) {
+        __nv_bfloat16* dst1 = out + static_cast<size_t>(row1) * stride_t + h_off;
+        #pragma unroll
+        for (int dn = 0; dn < 8; ++dn) {
+            int col = dn * 8 + t4 * 2;
+            dst1[col]     = __float2bfloat16(o_acc[dn][2] * inv_l1);
+            dst1[col + 1] = __float2bfloat16(o_acc[dn][3] * inv_l1);
+        }
+    }
+}
+
 __global__ void add_bias_bf16_kernel(
     __nv_bfloat16* __restrict__ x,
     const __nv_bfloat16* __restrict__ bias_bf16,
@@ -331,6 +580,12 @@ void launch_vision_sdpa(
     float scale,
     cudaStream_t stream) {
     if (n_tokens <= 0 || n_heads <= 0 || head_dim <= 0) return;
+    if (head_dim == 64 &&
+        (((reinterpret_cast<uintptr_t>(q) | reinterpret_cast<uintptr_t>(k) | reinterpret_cast<uintptr_t>(v)) & 15u) == 0)) {
+        dim3 grid((n_tokens + 63) / 64, n_heads);
+        vision_sdpa_fa2_tc64_kernel<<<grid, 128, 0, stream>>>(q, k, v, out, n_tokens, n_heads, scale);
+        return;
+    }
     if (head_dim > 256) {
         throw std::invalid_argument("launch_vision_sdpa: head_dim > 256 not supported");
     }

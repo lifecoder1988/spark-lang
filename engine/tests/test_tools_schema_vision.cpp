@@ -952,6 +952,55 @@ int test_vision_encoder_and_parity() {
         return 1;
     }
 
+    // 2b. Verify FlashAttention-2 BF16 Tensor Core SDPA (head_dim=64, non-multiple-of-64 grid 11x13 = 143 patches)
+    {
+        std::string fa2_path = build_vision_spkw("/tmp/spark_test_vision_fa2_d64.spkw",
+                                                 /*n_layers=*/1, /*vdim=*/128, /*n_heads=*/2,
+                                                 /*inter=*/256, /*patch=*/4, /*r=*/3, /*llm_dim=*/64,
+                                                 /*min_pixels=*/0);
+        WeightStore wsh, wsg;
+        wsh.load_spkw(fa2_path, false);
+        wsg.load_spkw(fa2_path, true);
+        RgbImage im64;
+        im64.width = 52;   // 13 patches
+        im64.height = 44;  // 11 patches -> 143 patches (tests partial 64-tile tail!)
+        im64.rgb.resize(static_cast<size_t>(im64.width) * im64.height * 3);
+        for (size_t i = 0; i < im64.rgb.size(); ++i) im64.rgb[i] = static_cast<uint8_t>((i * 29 + 7) & 255);
+        ImageInput in64;
+        if (!preprocess_image(im64, wsg.config(), in64, &err) || in64.num_vit_patches() != 143) {
+            std::cerr << "FAIL: FA2 d64 preprocess mismatch\n";
+            return 1;
+        }
+        VisionEncoder enc64(wsg, wsg.config());
+        cudaStream_t st64 = nullptr;
+        SPARK_CUDA_CHECK(cudaStreamCreate(&st64));
+        ScratchArena sc64;
+        sc64.reserve(32ULL * 1024 * 1024);
+        GpuBuffer out64(static_cast<size_t>(in64.num_aligner_tokens()) * wsg.config().hidden_size * sizeof(__nv_bfloat16));
+        enc64.encode(in64, out64.as<__nv_bfloat16>(), sc64, st64);
+        SPARK_CUDA_CHECK(cudaStreamSynchronize(st64));
+        std::vector<uint16_t> g64(static_cast<size_t>(in64.num_aligner_tokens()) * wsg.config().hidden_size);
+        SPARK_CUDA_CHECK(cudaMemcpy(g64.data(), out64.data(), g64.size() * 2, cudaMemcpyDeviceToHost));
+        SPARK_CUDA_CHECK(cudaStreamDestroy(st64));
+        auto c64 = cpu_vision_reference(wsh, wsh.config(), in64);
+        double d64 = 0.0, a64 = 0.0, b64 = 0.0;
+        float m64 = 0.0f;
+        for (size_t i = 0; i < c64.size(); ++i) {
+            float gv = bf16_to_f32(g64[i]), cv = c64[i];
+            d64 += static_cast<double>(gv) * cv;
+            a64 += static_cast<double>(gv) * gv;
+            b64 += static_cast<double>(cv) * cv;
+            m64 = std::max(m64, std::fabs(gv - cv));
+        }
+        double cos64 = d64 / (std::sqrt(a64 * b64) + 1e-12);
+        if (cos64 < 0.9995 || m64 > 5e-2f) {
+            std::cerr << "FAIL: Vision FA2-TC64 parity mismatch: cos=" << cos64 << " max_diff=" << m64 << "\n";
+            return 1;
+        }
+        std::cout << "[PASS] test_vision_fa2_tc64_parity (143 patches, head_dim=64, cos=" << cos64
+                  << ", max_diff=" << m64 << ")\n";
+    }
+
     // 3. Engram image_mask test: image tokens MUST break n-gram context and produce different hashes than unmasked!
     ModelConfig ecfg;
     ecfg.vocab_size = 320;
