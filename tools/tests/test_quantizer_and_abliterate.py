@@ -276,3 +276,33 @@ def test_streaming_spkw_writer_and_ldlq_plan() -> None:
     err_plan = float(np.mean((x @ w_m.T - x @ w_rec.T) ** 2))
     err_plain = float(np.mean((x @ w_m.T - x @ dequantize_matrix_exl3(q_plain).T) ** 2))
     assert err_plan < 0.75 * err_plain, f"LDLQPlan failed to reduce output MSE: {err_plan:.3e} vs {err_plain:.3e}"
+
+
+def test_overlay_with_concept_cone_and_shared_w2() -> None:
+    """Verify .spko v1 builder supports 2D Concept-Cone bases and optional shared_experts.w2."""
+    with tempfile.TemporaryDirectory() as tmp:
+        spko_p = os.path.join(tmp, "cone_sw2.spko")
+        rng = np.random.default_rng(123)
+        wo_b = {10: rng.normal(0.0, 0.1, size=(64, 64)).astype(np.float32)}
+        sw2 = {10: rng.normal(0.0, 0.1, size=(64, 32)).astype(np.float32)}
+        cone = np.eye(64, dtype=np.float32)[:2]  # rank-2 orthonormal cone
+        rep = build_wo_b_overlay_from_tensors(
+            wo_b_weights=wo_b,
+            directions={10: cone},
+            out_spko_path=spko_p,
+            alpha=0.90,
+            kl_measured=0.011,
+            shared_w2_weights=sw2,
+            shared_w2_directions={10: cone},
+        )
+        assert rep["meta"]["include_shared_w2"] is True
+        assert rep["layers"]["10"]["cone_rank"] == 2
+        assert rep["layers"]["10"]["row_norm_rel_drift"] < 1e-4
+        assert rep["layers"]["10"]["refusal_proj_after"] < 0.15 * rep["layers"]["10"]["refusal_proj_before"]
+        sw2_stat = rep["layers"]["10"]["shared_experts_w2"]
+        assert sw2_stat["tensor"] == "layers.10.ffn.shared_experts.w2.weight"
+        assert sw2_stat["cone_rank"] == 2
+        assert sw2_stat["row_norm_rel_drift"] < 1e-4
+        assert sw2_stat["refusal_proj_after"] < 0.15 * sw2_stat["refusal_proj_before"]
+        with open(spko_p, "rb") as f:
+            assert f.read(8) == SPKO_MAGIC

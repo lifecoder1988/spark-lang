@@ -24,7 +24,38 @@ def main() -> None:
     p_b.add_argument("--alpha", type=float, default=0.85)
     p_b.add_argument("--kl-measured", type=float, default=None)
 
+    p_s = sub.add_parser(
+        "run-streaming",
+        help="Run streaming layer-by-layer Concept-Cone abliteration + KL guard directly on HF checkpoint",
+    )
+    p_s.add_argument("--hf-dir", required=True, help="Official lossless HF DeepSeek-V4.1-Flash-1214 directory")
+    p_s.add_argument("--out", required=True, help="Output .spko v1 overlay file path")
+    p_s.add_argument("--layer-start", type=int, default=10)
+    p_s.add_argument("--layer-end", type=int, default=38)
+    p_s.add_argument("--preserve-top-k", type=int, default=8)
+    p_s.add_argument("--kl-limit", type=float, default=0.02)
+    p_s.add_argument("--mini-batch-size", type=int, default=32)
+    p_s.add_argument("--no-engram", action="store_true", help="Skip on-demand Engram lookup during activation collection")
+    p_s.add_argument("--no-shared-w2", action="store_true", help="Only orthogonalize attn.wo_b (skip shared_experts.w2)")
+
     args = parser.parse_args()
+    if args.cmd == "run-streaming":
+        from tools.abliterate.stream_abliterate import StreamingAbliterationConfig, run_streaming_abliteration
+
+        scfg = StreamingAbliterationConfig(
+            hf_dir=args.hf_dir,
+            out_spko_path=args.out,
+            layer_start=args.layer_start,
+            layer_end=args.layer_end,
+            preserve_top_k=args.preserve_top_k,
+            kl_limit=args.kl_limit,
+            mini_batch_size=args.mini_batch_size,
+            use_engram=not args.no_engram,
+            include_shared_w2=not args.no_shared_w2,
+        )
+        report = run_streaming_abliteration(scfg)
+        print(json.dumps({k: v for k, v in report.items() if k != "layers"}, indent=2, ensure_ascii=False))
+        return
     if args.cmd == "build-overlay":
         import torch
         from safetensors import safe_open
