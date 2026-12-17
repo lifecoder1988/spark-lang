@@ -1,0 +1,135 @@
+#pragma once
+
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+#include "spark/config.hpp"
+
+namespace spark {
+
+// Exact C++ port of DeepSeek-V4.1-Flash-1214 EngramLayout & NgramHashState.
+// Keeps the 189 GiB Engram FP8 tables strictly on NVMe (.spke v1) with a bounded LRU row cache.
+class EngramTableNVMe {
+public:
+    EngramTableNVMe() = default;
+    ~EngramTableNVMe();
+
+    EngramTableNVMe(const EngramTableNVMe&) = delete;
+    EngramTableNVMe& operator=(const EngramTableNVMe&) = delete;
+
+    void open(const std::string& spke_path, size_t max_cache_rows = 262144);
+    void close();
+
+    bool is_open() const { return fd_ >= 0; }
+    uint64_t num_embeddings() const { return num_embeddings_; }
+    uint32_t head_dim() const { return head_dim_; }
+
+    // Fetch `n_rows` dequantized FP32 rows (each length head_dim_) for `indices[0..n_rows-1]`.
+    void lookup_f32(const int64_t* indices, size_t n_rows, float* out_f32);
+
+    // Direct FP8 -> BF16 batch lookup (eliminates intermediate FP32 buffer & conversion pass).
+    void lookup_bf16(const int64_t* indices, size_t n_rows, uint16_t* out_bf16);
+
+private:
+    void start_pool(size_t n_workers);
+    void stop_pool();
+    void fetch_misses_parallel(const std::vector<int64_t>& miss_ids,
+                               std::vector<uint8_t>& miss_raw,
+                               std::vector<uint8_t>& ok_mask);
+    void lookup_raw_batch(const int64_t* indices, size_t n_rows, std::vector<uint8_t>& out_raw);
+
+    int fd_ = -1;
+    bool use_direct_ = false;
+    uint64_t num_embeddings_ = 0;
+    uint32_t head_dim_ = 256;
+    uint32_t block_size_ = 32;
+    uint32_t row_stride_ = 264;
+    uint64_t data_offset_ = 4096;
+    std::atomic<uint64_t> buffered_bytes_since_fadvise_{0};
+
+    // Flat contiguous Clock (Second-Chance LRU) cache slab (fixed RAM ceiling).
+    size_t max_cache_rows_ = 262144;
+    size_t ring_cursor_ = 0;
+    std::mutex cache_mu_;
+    std::vector<uint8_t> cache_slab_;
+    std::vector<int64_t> cache_keys_;
+    std::vector<uint8_t> cache_ref_;
+    std::unordered_map<int64_t, uint32_t> cache_index_;
+
+    // Two-tier persistent worker pool for concurrent NVMe pread() (zero per-step std::thread spawn!):
+    // - Small batches (<= 96 misses, Decode/Verify): wakes only 24 fast workers (no wake overhead).
+    // - Large batches (> 96 misses, Prefill): wakes all 128 workers (~526K 4KB random IOPS vs ~82K at QD=24!).
+    static constexpr size_t kFastPoolWorkers = 24;
+    static constexpr size_t kFullPoolWorkers = 128;
+    std::mutex dispatch_mu_;
+    std::mutex pool_mu_;
+    std::condition_variable pool_cv_fast_;
+    std::condition_variable pool_cv_big_;
+    std::condition_variable pool_done_cv_;
+    std::vector<std::thread> workers_;
+    bool pool_stop_ = false;
+    uint64_t pool_gen_fast_ = 0;
+    uint64_t pool_gen_big_ = 0;
+    size_t pool_active_ = 0;
+    size_t pool_pending_ = 0;
+    const int64_t* job_ids_ = nullptr;
+    const uint32_t* job_order_ = nullptr;
+    uint8_t* job_raw_ = nullptr;
+    uint8_t* job_ok_ = nullptr;
+    size_t job_count_ = 0;
+};
+
+class EngramHasher {
+public:
+    EngramHasher() = default;
+
+    // Initialize from ModelConfig + compressed token map (token_id -> compressed_id)
+    // and exact hash multipliers (matching numpy PCG64 seed=10007*layer_id or loaded from manifest).
+    void init(const ModelConfig& cfg,
+              std::vector<int32_t> compressed_token_map,
+              std::vector<std::vector<int64_t>> multipliers);
+
+    // Load official compressed token map + PCG64 multipliers (SPKM0001 binary generated from engram.py).
+    bool load_meta_bin(const ModelConfig& cfg, const std::string& path);
+
+    // Build default synthetic map (identity mod compressed_vocab_size) for unit tests.
+    void init_default(const ModelConfig& cfg);
+
+    // Compute exact primes matching official engram.py: find_next_prime starting at engram_vocab_size - 1.
+    static bool is_prime(int64_t n);
+    static int64_t next_prime(int64_t start, const std::unordered_map<int64_t, bool>& seen);
+
+    int n_layers() const { return static_cast<int>(layer_ids_.size()); }
+    int n_hash_cols() const { return (max_ngram_size_ - 1) * n_heads_; }
+
+    // Compute hash_ids [seqlen, n_hash_cols] for a given engram_layer_idx and token history.
+    // Optional `image_mask_history`: when non-null and non-zero at a position, that position is treated as a
+    // masked boundary (pad_id_) so image tokens take no part in n-grams (matching official engram.py).
+    void compute_hashes(int engram_layer_idx,
+                        const std::vector<int32_t>& token_history,
+                        int start_pos,
+                        int seqlen,
+                        std::vector<int64_t>& out_hash_ids,
+                        const std::vector<uint8_t>* image_mask_history = nullptr) const;
+
+private:
+    int max_ngram_size_ = 4;
+    int n_heads_ = 8;
+    int32_t pad_id_ = 2;
+    std::vector<int> layer_ids_;
+    std::vector<int32_t> token_map_;
+    // primes_[layer][ngram_idx][head]
+    std::vector<std::vector<std::vector<int64_t>>> primes_;
+    // offsets_[layer][col]
+    std::vector<std::vector<int64_t>> offsets_;
+    // multipliers_[layer][lookback]
+    std::vector<std::vector<int64_t>> multipliers_;
+};
+
+}  // namespace spark

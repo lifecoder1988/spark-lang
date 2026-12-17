@@ -1,0 +1,101 @@
+---
+title: Operations Runbook
+status: active
+owner: spark-lang
+last_reviewed: 2026-12-17
+source_of_truth: true
+applies_to:
+  - scripts/**
+  - engine/src/runtime_config.cpp
+  - engine/src/server/**
+---
+
+# Operations Runbook（运维与排障手册）
+
+## 1. 标准部署与启动流程
+
+### 1.1 在目标 DGX Spark 上编译与回归验证
+
+```bash
+# 从开发机同步并原生编译 + 运行全部 CTest（GB10 sm_121a）
+bash scripts/build_and_test_spark.sh node0
+
+# 本机使用 CMake Presets 构建（含 ASan/UBSan/TSan 预设）
+cd engine
+cmake --preset release-gb10
+cmake --build --preset release-gb10 -j
+ctest --preset release-gb10 --output-on-failure
+```
+
+### 1.2 双机 2× DGX Spark 集群拉起
+
+使用标准化启动脚本（自动同步关键 `SPARK_*` 环境变量并在退出时回收 worker）：
+
+```bash
+RANK0_WEIGHTS=/data/dsv41/rank0-tp2-ws2.spkw \
+RANK1_WEIGHTS=/data/dsv41/rank1-tp2-ws2.spkw \
+TOKENIZER=/data/dsv41/tokenizer.json \
+bash scripts/serve_2x_spark.sh \
+  --rank1-host node1 \
+  --peers 10.0.0.1:29500,10.0.0.2:29500 \
+  --engram /data/dsv41/engram_l1.spke,/data/dsv41/engram_l14.spke \
+  --host 0.0.0.0 --port 8888
+```
+
+> 先加 `--dry-run` 核对双节点命令，确认无误再正式拉起。严禁未经确认终止 `node1`/`node0` 上现有其他业务进程。
+
+### 1.3 健康检查、就绪探针与指标采集
+
+```bash
+curl -sf http://127.0.0.1:8888/health
+curl -sf http://127.0.0.1:8888/ready
+curl -sf http://127.0.0.1:8888/metrics
+```
+
+## 2. 统一运行时配置（`RuntimeConfig` / `SPARK_*` 环境变量）
+
+所有运行时开关集中由 `engine/src/runtime_config.cpp` 解析与校验。**标注 `集群一致` 的变量会在多卡启动时自动计算 64-bit FNV-1a 哈希并在全节点比对，不一致将立即报错退出，防止静默分叉或死锁。**
+
+| 环境变量 | 默认值 | 集群一致 | 说明 |
+| --- | --- | :---: | --- |
+| `SPARK_LOG_LEVEL` | `info` | 否 | 日志级别：`debug` / `info` / `warn` / `error` |
+| `SPARK_API_KEY` | 空（关闭） | 否 | Rank 0 `/v1/*` Bearer 鉴权密钥（日志不打印明文） |
+| `SPARK_MAX_BATCH` | `4` | 否 | 连续批处理最大并发槽位 `[1, 16]` |
+| `SPARK_MAX_CONNS` | `64` | 否 | HTTP 最大并发连接数 `[4, 1024]` |
+| `SPARK_MAX_QUEUE` | `128` | 否 | 请求队列上限 `[4, 4096]` |
+| `SPARK_RADIX_CACHE_MB` | `2048` | 否 | RadixAttention 前缀缓存预算（MiB，`0` 为关闭） |
+| `SPARK_ENGRAM_CACHE_MB` | `512` | 否 | 每张 Engram 表 Clock-LRU 行缓存预算（MiB） |
+| `SPARK_DISABLE_DECODE_GRAPH` | `0` | **是** | 设为 `1` 禁用 Decode CUDA Graph（排查图捕获问题用） |
+| `SPARK_DISABLE_RADIX_CACHE` | `0` | **是** | 设为 `1` 禁用 RadixAttention 前缀复用 |
+| `SPARK_ALLOW_SYNTHETIC_ENGRAM` | `0` | **是** | 仅调试用：允许生产大模型缺失 `engram_meta.bin` 时降级 |
+| `SPARK_PREFILL_CHUNK` | `4096` | **是** | Prefill 分块长度 `[64, 4096]` |
+| `SPARK_EXPERT_TOPP` | `1.0` | **是** | MoE 专家 top-p 裁剪阈值（`1.0` = 严格无损） |
+| `SPARK_EXL3_TC_PREFILL_MIN_M` | `192` | **是** | EXL3 硬件 MXFP8 TC Prefill 启用 token 阈值 |
+| `SPARK_EXL3_DEQUANT_MIN_M` | `4096` | **是** | Legacy EXL3 解压回退阈值 |
+| `SPARK_OPTIMAL_STOP` | `0` | **是** | DSpark 累积置信度最优早停开关 |
+| `SPARK_COPY_DRAFTER` | `0` | **是** | 启用无损 6-gram 后缀 Copy-Drafter |
+| `SPARK_BATCH_MAX_DRAFT` | `-1` | **是** | 批处理 DSpark 最大草稿长度（`-1` 自适应） |
+| `SPARK_RDMA_FP32` | `0` | **是** | 设为 `1` 将 RDMA 线缆归约切回 FP32（默认 BF16） |
+| `SPARK_RDMA_DUAL_KB` | `32` | **是** | CX7 双轨条带化载荷阈值（KiB，`>= 4`） |
+| `SPARK_KEEP_FULL_ENGRAM_WKV` | `0` | **是** | 设为 `1` 禁止 2× Spark 对 `engram.wkv` 列分片 |
+| `SPARK_KEEP_BF16_HEAD` | `0` | **是** | 设为 `1` 保留 `head.weight` 为 BF16（禁止 2× 自动 MXFP8 转换） |
+| `SPARK_PROFILE` | `0` | 否 | 启用逐阶段 CUDA 耗时剖析输出 |
+
+## 3. 常见故障排查
+
+### 3.1 启动报 `Cluster RuntimeConfig mismatch`
+- **原因**：Rank 0 与 Worker 节点上的 `SPARK_*` 环境变量不一致。
+- **处置**：统一通过 `scripts/serve_2x_spark.sh` 透传环境，或核对启动日志中的 `RuntimeConfig{..., hash=0x...}`。
+
+### 3.2 ConnectX-7 RoCE v2 建链失败或回退 TCP
+- 核对网卡端口状态：`ibv_devinfo` 确认 `PORT_ACTIVE` 且 RoCE v2 GID 存在。
+- 核对 `--peers` 顺序：`rank 0` 对应索引 0，`rank 1` 对应索引 1，且两端 TCP bootstrap 端口可达。
+- 临时排障可显式传 `--transport tcp` 隔离 RDMA 硬件问题。
+
+### 3.3 内存水位逼近 112 GiB / OOM 风险
+- 检查 `/metrics` 中的 `spark_process_max_rss_bytes` 与 `spark_radix_cache_used_bytes`，确保单机常驻权重 `<= 104 GiB`、系统可用余量 `>= 6 GiB`。
+- 必要时调低 `SPARK_RADIX_CACHE_MB`（如 `512`）或 `SPARK_ENGRAM_CACHE_MB`（如 `256`）。
+- 确认 Engram `.spke` 所在文件系统支持 `O_DIRECT`（日志若出现 `O_DIRECT open failed` 警告，检查文件权限与对齐）。
+
+### 3.4 优雅停止
+- 向 Rank 0 发送 `SIGINT` 或 `SIGTERM`：Rank 0 会立即停止接收新连接、等待在途 HTTP 响应收尾并向所有 Worker 广播 `kSparkShutdownMagic`，各节点自动干净退出。

@@ -1,0 +1,418 @@
+#pragma once
+
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+#include <cstdint>
+#include <functional>
+#include <future>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "spark/comm.hpp"
+#include "spark/config.hpp"
+#include "spark/engram.hpp"
+#include "spark/memory.hpp"
+#include "spark/radix_cache.hpp"
+#include "spark/spkw_format.hpp"
+#include "spark/vision.hpp"
+
+namespace spark {
+
+struct GenerationParams {
+    int max_new_tokens = 256;
+    float temperature = 0.6f;
+    float top_p = 0.95f;
+    int top_k = 50;
+    bool enable_dspark = true;
+    bool dspark_adaptive = true;
+    float dspark_conf_threshold = 0.60f;
+    bool enable_copy_drafter = false;  // Opt-in lossless suffix Copy-Drafter (6-gram, best on edits/repeats)
+    float expert_topp = 1.0f;          // Opt-in lossy MoE top-p expert pruning (1.0 = strictly lossless top-k)
+    bool enable_radix_cache = true;
+    int prefix_hint_len = 0;  // Optional shared system-prompt token boundary for Radix caching
+    bool force_rank0_sampling = false;  // Set automatically under constrained decoding for multi-rank lockstep
+    uint64_t seed = 42;
+};
+
+struct GenerationStats {
+    int prompt_tokens = 0;
+    int cached_prompt_tokens = 0;
+    int generated_tokens = 0;
+    double prefill_ms = 0.0;
+    double decode_ms = 0.0;
+    int dspark_drafted = 0;
+    int dspark_accepted = 0;
+    int dspark_skipped_steps = 0;
+    int copy_drafted = 0;
+    int copy_accepted = 0;
+    float dspark_avg_conf = 0.0f;
+};
+
+struct BatchRequest {
+    std::vector<int32_t> prompt_tokens;
+    GenerationParams params;
+};
+
+struct BatchResult {
+    std::vector<int32_t> output_tokens;
+    GenerationStats stats;
+};
+
+struct BatchStats {
+    int num_requests = 0;
+    int max_concurrency = 0;
+    int total_prompt_tokens = 0;
+    int total_generated_tokens = 0;
+    double wall_ms = 0.0;
+    double decode_wall_ms = 0.0;
+    double draft_ms = 0.0;
+    double verify_ms = 0.0;
+    int decode_steps = 0;
+    int total_slot_steps = 0;
+    int dspark_drafted = 0;
+    int dspark_accepted = 0;
+};
+
+// Runtime KV cache for DeepSeek-V4.1-Flash-1214 CSA2 + Sliding Window + Compressor state.
+struct LayerKVCache {
+    GpuBuffer window_kv;        // [window_ring_cap(), head_dim] BF16 ring buffer (padded for lossless verify rollback)
+    GpuBuffer comp_kv_fp4;      // [max_seq / ratio, head_dim / 2] E2M1 packed (only kv_source layers)
+    GpuBuffer comp_kv_scale;    // [max_seq / ratio, head_dim / 16] E4M3 scales (only kv_source layers)
+    GpuBuffer index_k;          // [max_seq / ratio, index_head_dim] BF16 (only kv_source layers)
+    // Partial group buffer for compress_ratio > 1 (plus 8-slot GPU ring for zero-sync ratio=2 decode/verify)
+    std::vector<float> comp_kv_state;
+    std::vector<float> comp_score_state;
+    GpuBuffer comp_kv_ring_dev;     // [8, head_dim] FP32
+    GpuBuffer comp_score_ring_dev;  // [8, head_dim] FP32
+    int comp_len = 0;
+};
+
+class DeepSeekV41Model {
+public:
+    DeepSeekV41Model(std::shared_ptr<WeightStore> weights,
+                     std::shared_ptr<Communicator> comm);
+    ~DeepSeekV41Model();
+
+    void attach_engram_tables(const std::vector<std::string>& spke_paths,
+                              const std::string& engram_meta_json = "");
+
+    void reset_kv_cache();
+    void clear_radix_cache();
+    void set_radix_cache_budget_mb(size_t mb);
+    RadixCacheStats radix_cache_stats() const;
+
+    // Run forward pass for `tokens` starting at `start_pos`.
+    // Returns full FP32 logits for the last token [vocab_size] on host.
+    std::vector<float> forward_logits(const std::vector<int32_t>& tokens,
+                                      int start_pos,
+                                      const std::vector<ImageInput>* images = nullptr);
+
+    // Full autoregressive (+ optional RadixAttention prefix reuse + Confidence-Adaptive DSpark) generation.
+    // Optional `on_token` callback is invoked synchronously as each output token is accepted/generated.
+    // Optional `logit_processor` masks/modifies FP32 logits [vocab_size] before sampling (e.g. JSON Schema).
+    // Optional `images` supplies preprocessed VL images spliced into <｜deepseek_image｜> spans.
+    std::vector<int32_t> generate(const std::vector<int32_t>& prompt_tokens,
+                                  const GenerationParams& params,
+                                  GenerationStats* stats = nullptr,
+                                  const std::function<void(int32_t)>& on_token = nullptr,
+                                  const std::function<void(float*, int)>& logit_processor = nullptr,
+                                  const std::vector<ImageInput>* images = nullptr);
+
+    // Iteration-level continuous batching across up to `max_batch` concurrent KV slots.
+    // All active sequences share one batched forward pass (embed, Engram, mHC, QKV/WO, MoE, RDMA, LM head);
+    // CSA2 KV cache update & sparse attention execute per slot. Supports both plain and DSpark modes.
+    std::vector<BatchResult> generate_batch(const std::vector<BatchRequest>& requests,
+                                            int max_batch = 4,
+                                            BatchStats* batch_stats = nullptr);
+
+    bool has_dspark() const { return has_dspark_; }
+    bool has_vision() const { return vision_encoder_ && vision_encoder_->is_available(); }
+    const VisionEncoder* vision_encoder() const { return vision_encoder_.get(); }
+    bool decode_graph_enabled() const { return use_decode_graph_; }
+    void reset_profile() { prof_.reset(); }
+    void print_profile(const char* label) const;
+    void set_expert_topp(float topp);
+    float expert_topp() const { return expert_topp_; }
+    const ModelConfig& config() const { return cfg_; }
+    const WeightStore& weights() const { return *weights_; }
+
+private:
+    struct CompressorCheckpoint {
+        int comp_len = 0;
+        std::vector<float> comp_kv_state;
+        std::vector<float> comp_score_state;
+    };
+
+    struct SeqKVState {
+        std::vector<LayerKVCache> kv_caches;
+        std::vector<GpuBuffer> mtp_window_kv;
+        std::vector<int32_t> token_history;
+        int active_kv_source_layer = -1;
+        GpuBuffer shared_topk_idxs_dev;
+        int shared_topk_seqlen = 0;
+        int shared_topk_comp_k = 0;
+        GpuBuffer shared_cand_mask_dev;
+        int shared_cand_seqlen = 0;
+        int shared_candidates_width = 0;
+        bool allocated = false;
+    };
+
+    struct BatchSlice {
+        int slot_idx = 0;
+        int start_pos = 0;
+        std::vector<int32_t> tokens;
+    };
+
+    struct DraftSlotReq {
+        int slot_idx = 0;
+        int32_t last_tok = 0;
+        int cur_pos = 0;
+        float conf_threshold = 0.60f;
+        int max_draft = 5;
+    };
+
+    struct SeedSlotReq {
+        int slot_idx = 0;
+        const __nv_bfloat16* mh_dev = nullptr;
+        int start_pos = 0;
+        int seqlen = 0;
+    };
+
+    void ensure_batch_slot(int slot_idx);
+    void swap_in_slot(SeqKVState& st);
+    void run_seg_attn_post_and_allreduce(int layer_id,
+                                         int seqlen,
+                                         __nv_bfloat16* attn_o,
+                                         const int32_t* pos_dev,
+                                         const float* cos_tbl,
+                                         const float* sin_tbl,
+                                         int n_local_heads,
+                                         int n_local_groups,
+                                         float* out_tp_partial_f32,
+                                         __nv_bfloat16* out_tp_partial_bf16);
+    bool try_run_layer_segmented(int layer_id,
+                                 __nv_bfloat16* h_stream,
+                                 float* pre_mix,
+                                 int seqlen,
+                                 int start_pos,
+                                 const std::vector<BatchSlice>* batch_slices = nullptr,
+                                 const std::vector<int>* batch_offsets = nullptr);
+    void run_attention_kv_slice(int layer_id,
+                                const __nv_bfloat16* x_norm,
+                                const __nv_bfloat16* qr_norm,
+                                const __nv_bfloat16* q,
+                                const __nv_bfloat16* kv_norm,
+                                const int32_t* pos_dev,
+                                __nv_bfloat16* attn_o,
+                                int seqlen,
+                                int start_pos,
+                                int n_local_heads);
+    std::vector<float> forward_batch_tokens(const std::vector<BatchSlice>& slices,
+                                            bool all_logits,
+                                            bool capture_main_hidden_dev,
+                                            std::vector<int32_t>* out_greedy_ids);
+
+    int window_ring_cap() const {
+        return cfg_.sliding_window + std::max(cfg_.sliding_window, 32);
+    }
+    void init_buffers();
+    void invalidate_decode_graphs();
+    void destroy_decode_graphs();
+    RadixKVSnapshot capture_kv_snapshot(int prefix_len,
+                                        const std::vector<uint16_t>* last_main_hidden = nullptr,
+                                        bool capture_mtp_kv = false);
+    void restore_kv_snapshot(const RadixKVSnapshot& snap, const std::vector<int32_t>& prefix_tokens);
+    std::vector<CompressorCheckpoint> save_compressor_checkpoints() const;
+    void rollback_compressor_after_verify(const std::vector<CompressorCheckpoint>& saved,
+                                          int verify_start_pos,
+                                          int accepted_tokens);
+
+    // Forward pass returning logits for all `seqlen` positions if all_logits=true, else last token only.
+    // When capture_main_hidden_dev=true, stores hc-mean target layer activations directly in main_hidden_dev_ (GPU).
+    // When out_greedy_ids!=nullptr, computes exact distributed GPU argmax (8 B/row RDMA) and returns empty logits.
+    std::vector<float> forward_internal(const std::vector<int32_t>& tokens,
+                                        int start_pos,
+                                        bool all_logits,
+                                        bool capture_main_hidden_dev = false,
+                                        std::vector<int32_t>* out_greedy_ids = nullptr,
+                                        const std::vector<ImageInput>* images = nullptr);
+    void run_layer(int layer_id,
+                   __nv_bfloat16* h_stream,
+                   float* pre_mix,
+                   int seqlen,
+                   int start_pos,
+                   const std::vector<int32_t>& token_history,
+                   std::vector<std::future<std::vector<uint16_t>>>* engram_prefetch = nullptr,
+                   const uint8_t* image_mask_dev = nullptr);
+    void run_attention(int layer_id,
+                       const __nv_bfloat16* x_norm,
+                       __nv_bfloat16* attn_out,
+                       int seqlen,
+                       int start_pos,
+                       bool precomputed_qkv = false,
+                       float* out_tp_partial_f32 = nullptr,
+                       bool use_seg_post_graph = false,
+                       __nv_bfloat16* out_tp_partial_bf16 = nullptr);
+    void run_moe(int layer_id,
+                 const __nv_bfloat16* x_norm,
+                 __nv_bfloat16* moe_out,
+                 int seqlen,
+                 bool is_mtp = false,
+                 int mtp_stage = 0,
+                 const uint8_t* image_mask_dev = nullptr);
+    void run_decode_ffn_block(int layer_id,
+                              __nv_bfloat16* h_stream,
+                              float* pre_mix,
+                              const __nv_bfloat16* h_next,
+                              const float* attn_pre);
+    void run_dspark_prefill_seed_dev(const __nv_bfloat16* mh_dev,
+                                     int start_pos,
+                                     int seqlen);
+    void run_dspark_prefill_seed_batch_dev(const std::vector<SeedSlotReq>& reqs);
+    std::vector<int32_t> run_dspark_draft_dev(int32_t last_tok,
+                                              const __nv_bfloat16* mh_last_dev,
+                                              int cur_pos,
+                                              float conf_threshold,
+                                              std::vector<float>* out_conf = nullptr,
+                                              bool main_kv_already_seeded = false);
+    bool run_dspark_draft_batch_dev(const std::vector<DraftSlotReq>& reqs,
+                                    std::vector<std::vector<int32_t>>& out_drafts,
+                                    std::vector<std::vector<float>>& out_confs);
+    std::vector<int32_t> distributed_argmax_f32(const float* logits_local_dev,
+                                                int rows,
+                                                int local_v,
+                                                int vocab_start);
+    int32_t sample_logits(const float* logits_ptr,
+                          int vocab_size,
+                          const GenerationParams& params,
+                          uint64_t& rng_state);
+
+    std::shared_ptr<WeightStore> weights_;
+    std::shared_ptr<Communicator> comm_;
+    ModelConfig cfg_;
+    cudaStream_t stream_ = nullptr;
+    cudaStream_t shared_stream_ = nullptr;
+    cudaEvent_t ev_xnorm_ready_ = nullptr;
+    cudaEvent_t ev_shared_done_ = nullptr;
+    bool has_dspark_ = false;
+    bool use_decode_graph_ = true;
+    bool use_radix_cache_ = true;
+    bool use_bf16_rdma_ = true;
+    bool profile_enabled_ = false;
+    float expert_topp_ = 1.0f;
+
+    // Auto-detected per-layer routed MoE partition: supports EP=2/3 and TP=2 seamlessly!
+    struct MoEPartition {
+        int exp_start = 0;
+        int exp_count = 0;
+        int inter_dim = 0;
+        bool is_tp = false;
+    };
+
+    struct DecodeProfile {
+        int calls = 0;
+        double embed_ms = 0.0;
+        double engram_ms = 0.0;
+        double mhc_ms = 0.0;
+        double attn_qkv_ms = 0.0;
+        double attn_comp_idx_ms = 0.0;
+        double attn_csa2_ms = 0.0;
+        double attn_wo_ms = 0.0;
+        double attn_rdma_ms = 0.0;
+        double moe_gate_ms = 0.0;
+        double moe_routed_ms = 0.0;
+        double moe_shared_rdma_ms = 0.0;
+        double lm_head_ms = 0.0;
+        double dspark_draft_ms = 0.0;
+        void reset() { *this = DecodeProfile{}; }
+    } prof_;
+
+    // Precomputed RoPE tables (base SW theta=10000 and compressed YaRN theta=160000)
+    GpuBuffer rope_cos_sw_, rope_sin_sw_;
+    GpuBuffer rope_cos_comp_, rope_sin_comp_;
+
+    // Per-layer CSA2 KV caches + MTP DSpark sliding-window KV caches
+    std::vector<LayerKVCache> kv_caches_;
+    std::vector<GpuBuffer> mtp_window_kv_;
+    // S5 SGLang-style RadixAttention prefix KV cache
+    std::unique_ptr<RadixPrefixCache> radix_cache_;
+    // Pre-built GPU expert descriptor tables for zero-host-sync fused Decode MoE!
+    std::vector<GpuBuffer> layer_expert_descs_;
+    std::vector<int> layer_uniform_exl3_bpw_;
+    std::vector<MoEPartition> layer_moe_part_;
+    std::vector<GpuBuffer> mtp_expert_descs_;
+    std::vector<MoEPartition> mtp_moe_part_;
+    std::vector<uint8_t> engram_wkv_sharded_;
+    // Per-layer captured CUDA Graphs: single-rank M=1 FFN + multi-rank segmented M=1..kMaxGraphM!
+    static constexpr int kMaxGraphM = 24;
+    int max_prefill_chunk_ = 2048;
+    std::vector<cudaGraphExec_t> decode_ffn_graphs_;
+    std::vector<cudaGraphExec_t> seg_attn_pre_graphs_;
+    std::vector<cudaGraphExec_t> seg_attn_post_graphs_;
+    std::vector<cudaGraphExec_t> seg_ffn_graphs_;
+    std::vector<uint8_t> seg_attn_pre_warmed_;
+    std::vector<uint8_t> seg_attn_post_warmed_;
+    std::vector<uint8_t> seg_ffn_warmed_;
+    GpuBuffer decode_h_next_;
+    GpuBuffer decode_attn_pre_;
+    GpuBuffer decode_attn_post_;
+    GpuBuffer decode_attn_comb_;
+    GpuBuffer decode_ffn_pre_;
+    GpuBuffer decode_ffn_post_;
+    GpuBuffer decode_ffn_comb_;
+    GpuBuffer decode_x_col_;
+    GpuBuffer decode_x_norm_;
+    GpuBuffer decode_sub_out_;
+    GpuBuffer decode_router_logits_;
+    GpuBuffer decode_topk_w_;
+    GpuBuffer decode_topk_i_;
+    GpuBuffer decode_y_acc_f32_;
+    GpuBuffer decode_g_buf_;
+    GpuBuffer decode_u_buf_;
+    GpuBuffer decode_act_buf_;
+    GpuBuffer seg_qr_;
+    GpuBuffer seg_qr_norm_;
+    GpuBuffer seg_q_;
+    GpuBuffer seg_kv_;
+    GpuBuffer seg_kv_norm_;
+    GpuBuffer seg_attn_o_;
+    GpuBuffer seg_wo_mid_;
+    GpuBuffer shared_out_f32_;
+    GpuBuffer noise_emb_dev_;
+    bool noise_emb_ready_ = false;
+
+    int active_kv_source_layer_ = -1;
+    GpuBuffer shared_topk_idxs_dev_;
+    int shared_topk_seqlen_ = 0;
+    int shared_topk_comp_k_ = 0;
+    GpuBuffer shared_cand_mask_dev_;
+    int shared_cand_seqlen_ = 0;
+    int shared_candidates_width_ = 0;
+    // Dedicated buffers for dual-stream Shared Expert overlap with RoCE AllReduce
+    GpuBuffer shared_g_buf_, shared_u_buf_, shared_act_buf_;
+
+    // Engram NVMe tables + hasher
+    EngramHasher engram_hasher_;
+    std::vector<std::unique_ptr<EngramTableNVMe>> engram_tables_;
+
+    // Reusable activation buffers (zero per-step malloc)
+    ScratchArena scratch_;
+    GpuBuffer h_buf_;            // [max_chunk, hc_mult, hidden]
+    GpuBuffer pre_mix_buf_;      // [max_chunk, hc_mult]
+    GpuBuffer logits_local_;     // [max_ver_toks, local_vocab]
+    GpuBuffer logits_full_;      // [max_ver_toks, vocab_size]
+    GpuBuffer main_hidden_dev_;  // [max_chunk, n_targets, hidden] BF16 (GPU-resident for DSpark)
+    GpuBuffer last_mh_dev_;      // [n_targets, hidden] BF16
+    GpuBuffer argmax_vals_dev_;  // [max_chunk] FP32
+    GpuBuffer argmax_idxs_dev_;  // [max_chunk] int32
+    GpuBuffer pos_dev_;          // [max_chunk] int32 (uploaded once per forward_internal instead of 40x!)
+    GpuBuffer image_mask_dev_;   // [max_chunk] uint8 (uploaded when chunk contains VL image tokens)
+    std::unique_ptr<VisionEncoder> vision_encoder_;
+    std::vector<int32_t> token_history_;
+    std::vector<uint8_t> image_mask_history_;
+    // Lazy pool of independent KV states for C=2..8 continuous batching (~60 MB/slot @ 32K ctx)
+    std::vector<SeqKVState> batch_slots_;
+};
+
+}  // namespace spark

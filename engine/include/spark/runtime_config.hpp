@@ -1,0 +1,76 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+
+#include "spark/log.hpp"
+
+namespace spark {
+
+class Communicator;
+
+// Centralized, validated runtime configuration for all SPARK_* environment variables.
+// Eliminates scattered std::getenv() calls and provides cluster_consistency_hash() so
+// multi-rank deployments fail fast if nodes diverge on numerically/collectively relevant knobs.
+struct RuntimeConfig {
+    // Logging
+    LogLevel log_level = LogLevel::INFO;
+
+    // Weight loading (.spkw)
+    bool keep_full_engram_wkv = false;   // SPARK_KEEP_FULL_ENGRAM_WKV
+    bool keep_bf16_head = false;         // SPARK_KEEP_BF16_HEAD
+
+    // Execution, caching & speculative decoding
+    bool disable_decode_graph = false;   // SPARK_DISABLE_DECODE_GRAPH
+    bool disable_radix_cache = false;    // SPARK_DISABLE_RADIX_CACHE
+    size_t radix_cache_mb = 2048;        // SPARK_RADIX_CACHE_MB
+    size_t engram_cache_mb = 512;        // SPARK_ENGRAM_CACHE_MB
+    bool allow_synthetic_engram = false; // SPARK_ALLOW_SYNTHETIC_ENGRAM
+    int prefill_chunk = 4096;            // SPARK_PREFILL_CHUNK [64, 4096]
+    float expert_topp = 1.0f;            // SPARK_EXPERT_TOPP (0.0, 1.0]
+    int exl3_tc_prefill_min_m = 192;     // SPARK_EXL3_TC_PREFILL_MIN_M
+    int exl3_dequant_min_m = 4096;       // SPARK_EXL3_DEQUANT_MIN_M
+    bool optimal_stop = false;           // SPARK_OPTIMAL_STOP
+    bool copy_drafter = false;           // SPARK_COPY_DRAFTER
+    int batch_max_draft = -1;            // SPARK_BATCH_MAX_DRAFT (-1 = adaptive)
+
+    // Multi-rank collectives & RDMA
+    bool rdma_fp32 = false;              // SPARK_RDMA_FP32
+    size_t rdma_dual_kb = 32;            // SPARK_RDMA_DUAL_KB (>= 4)
+
+    // HTTP/SSE OpenAI server (rank 0)
+    int max_batch = 4;                   // SPARK_MAX_BATCH [1, 16]
+    int max_conns = 64;                  // SPARK_MAX_CONNS [4, 1024]
+    size_t max_queue = 128;              // SPARK_MAX_QUEUE [4, 4096]
+    std::string api_key;                 // SPARK_API_KEY (masked in summary)
+
+    // Profiling & benchmarking
+    bool profile = false;                // SPARK_PROFILE
+    bool profile_prefill = false;        // SPARK_PROFILE_PREFILL
+    bool skip_single_bench = false;      // SPARK_SKIP_SINGLE_BENCH
+    bool conf_sweep = false;             // SPARK_CONF_SWEEP
+    bool topp_sweep = false;             // SPARK_TOPP_SWEEP
+    bool prefill_bench = false;          // SPARK_PREFILL_BENCH
+    int prefill_max_len = 8192;          // SPARK_PREFILL_MAX_LEN
+    bool batch_extra = false;            // SPARK_BATCH_EXTRA
+
+    // Parse & validate all SPARK_* environment variables. Throws std::invalid_argument on invalid values.
+    static RuntimeConfig from_env();
+
+    // Process-wide validated configuration singleton (lazy-loaded from env; overridable in tests).
+    static const RuntimeConfig& global();
+    static void set_global(RuntimeConfig cfg);
+    static void reload_from_env();
+
+    // Deterministic FNV-1a 64-bit fingerprint over all collective/numerical fields that must match across ranks.
+    uint64_t cluster_consistency_hash() const;
+
+    // Human-readable startup summary (secrets such as api_key are never printed).
+    std::string summary() const;
+
+    // Cross-rank verification via Communicator::all_gather_bytes_host; throws on any rank mismatch.
+    static void verify_cluster_consistency(Communicator& comm, const RuntimeConfig& cfg);
+};
+
+}  // namespace spark

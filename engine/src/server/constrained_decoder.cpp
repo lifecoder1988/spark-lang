@@ -1,0 +1,1160 @@
+#include "spark/constrained_decoder.hpp"
+#include "spark/server.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+
+namespace spark {
+
+namespace {
+
+constexpr int kMaxSchemaDepth = 32;
+constexpr size_t kMaxActivePdaStates = 64;
+
+inline bool is_json_ws(uint8_t b) {
+    return b == ' ' || b == '\t' || b == '\r' || b == '\n';
+}
+
+inline bool is_hex_digit(uint8_t b) {
+    return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F');
+}
+
+// Returns true if `s` is valid UTF-8 containing no control bytes (< 0x20), no '"', and no '\\'.
+bool check_plain_utf8_json_str_safe(std::string_view s) {
+    if (s.empty()) return false;
+    size_t i = 0;
+    while (i < s.size()) {
+        uint8_t c = static_cast<uint8_t>(s[i]);
+        if (c < 0x20 || c == '"' || c == '\\') return false;
+        if ((c & 0x80u) == 0) {
+            ++i;
+        } else if ((c & 0xE0u) == 0xC0u) {
+            if (i + 1 >= s.size() || (static_cast<uint8_t>(s[i + 1]) & 0xC0u) != 0x80u) return false;
+            i += 2;
+        } else if ((c & 0xF0u) == 0xE0u) {
+            if (i + 2 >= s.size() ||
+                (static_cast<uint8_t>(s[i + 1]) & 0xC0u) != 0x80u ||
+                (static_cast<uint8_t>(s[i + 2]) & 0xC0u) != 0x80u) return false;
+            i += 3;
+        } else if ((c & 0xF8u) == 0xF0u) {
+            if (i + 3 >= s.size() ||
+                (static_cast<uint8_t>(s[i + 1]) & 0xC0u) != 0x80u ||
+                (static_cast<uint8_t>(s[i + 2]) & 0xC0u) != 0x80u ||
+                (static_cast<uint8_t>(s[i + 3]) & 0xC0u) != 0x80u) return false;
+            i += 4;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+// String sub-states
+enum StrSub : uint8_t {
+    kStrNormal = 0,
+    kStrEscape = 1,
+    kStrHex1   = 2,
+    kStrHex2   = 3,
+    kStrHex3   = 4,
+    kStrHex4   = 5,
+};
+
+// Number sub-states
+enum NumSub : uint8_t {
+    kNumAfterMinus = 0,
+    kNumZero       = 1,
+    kNumIntDigits  = 2,
+    kNumDot        = 3,
+    kNumFracDigits = 4,
+    kNumExpSign    = 5,
+    kNumExpNeedDig = 6,
+    kNumExpDigits  = 7,
+};
+
+// Array sub-states
+enum ArrSub : uint8_t {
+    kArrAfterOpen  = 0,
+    kArrAfterValue = 1,
+    kArrAfterComma = 2,
+};
+
+// Object sub-states
+enum ObjSub : uint8_t {
+    kObjAfterOpen  = 0,
+    kObjAfterComma = 1,
+    kObjInKey      = 2,
+    kObjKeyEscape  = 3,
+    kObjKeyHex1    = 4,
+    kObjKeyHex2    = 5,
+    kObjKeyHex3    = 6,
+    kObjKeyHex4    = 7,
+    kObjAfterKey   = 8,
+    kObjAfterColon = 9,
+    kObjAfterValue = 10,
+};
+
+}  // namespace
+
+std::shared_ptr<VocabByteIndex> VocabByteIndex::build(const Tokenizer& tokenizer, int model_vocab_size) {
+    auto idx = std::make_shared<VocabByteIndex>();
+    int v = std::max(model_vocab_size, tokenizer.vocab_size());
+    idx->vocab_size = v;
+    idx->token_bytes.resize(static_cast<size_t>(v));
+    idx->is_special.assign(static_cast<size_t>(v), 0);
+    idx->is_plain_utf8_str_safe.assign(static_cast<size_t>(v), 0);
+
+    for (int32_t id = 0; id < v; ++id) {
+        if (tokenizer.is_special_token(id)) {
+            idx->is_special[id] = 1;
+            continue;
+        }
+        std::string b = tokenizer.decode_token(id, true);
+        if (b.empty()) continue;
+        uint8_t first = static_cast<uint8_t>(b[0]);
+        idx->by_first_byte[first].push_back(id);
+        if (check_plain_utf8_json_str_safe(b)) {
+            idx->is_plain_utf8_str_safe[id] = 1;
+        }
+        idx->token_bytes[id] = std::move(b);
+    }
+    return idx;
+}
+
+const JsonValue* JsonSchemaConstrainedDecoder::resolve_ref(const std::string& ref, const JsonValue& root_doc) const {
+    if (ref.rfind("#/", 0) != 0) return nullptr;
+    const JsonValue* cur = &root_doc;
+    size_t pos = 2;
+    while (pos <= ref.size() && cur != nullptr) {
+        size_t slash = ref.find('/', pos);
+        std::string seg = (slash == std::string::npos) ? ref.substr(pos) : ref.substr(pos, slash - pos);
+        // Unescape JSON Pointer tokens (~1 -> /, ~0 -> ~)
+        std::string key;
+        key.reserve(seg.size());
+        for (size_t i = 0; i < seg.size(); ++i) {
+            if (seg[i] == '~' && i + 1 < seg.size()) {
+                if (seg[i + 1] == '1') { key.push_back('/'); ++i; continue; }
+                if (seg[i + 1] == '0') { key.push_back('~'); ++i; continue; }
+            }
+            key.push_back(seg[i]);
+        }
+        cur = cur->find(key);
+        if (slash == std::string::npos) break;
+        pos = slash + 1;
+    }
+    return cur;
+}
+
+int JsonSchemaConstrainedDecoder::compile_node(const JsonValue& node,
+                                               const JsonValue& root_doc,
+                                               int depth,
+                                               std::string* err) {
+    if (depth > kMaxSchemaDepth) {
+        if (err) *err = "JSON Schema nesting depth exceeded";
+        return -1;
+    }
+    if (!node.is_object()) {
+        int id = static_cast<int>(nodes_.size());
+        nodes_.push_back(SchemaNode{NodeKind::Any});
+        return id;
+    }
+
+    // Handle $ref
+    if (const auto* ref_v = node.find("$ref"); ref_v && ref_v->is_string()) {
+        const JsonValue* target = resolve_ref(ref_v->str_val, root_doc);
+        if (!target) {
+            if (err) *err = "Unresolvable JSON Schema $ref: " + ref_v->str_val;
+            return -1;
+        }
+        return compile_node(*target, root_doc, depth + 1, err);
+    }
+
+    // Handle const
+    if (const auto* const_v = node.find("const")) {
+        int id = static_cast<int>(nodes_.size());
+        SchemaNode sn;
+        sn.kind = NodeKind::ConstLiteral;
+        sn.literal = json_stringify(*const_v);
+        nodes_.push_back(std::move(sn));
+        return id;
+    }
+
+    // Handle enum
+    if (const auto* enum_v = node.find("enum"); enum_v && enum_v->is_array() && !enum_v->arr_val.empty()) {
+        bool all_strings = true;
+        for (const auto& ev : enum_v->arr_val) {
+            if (!ev.is_string()) { all_strings = false; break; }
+        }
+        if (all_strings) {
+            int id = static_cast<int>(nodes_.size());
+            SchemaNode sn;
+            sn.kind = NodeKind::String;
+            for (const auto& ev : enum_v->arr_val) {
+                sn.string_enum.push_back(json_escape(ev.str_val));
+            }
+            nodes_.push_back(std::move(sn));
+            return id;
+        }
+        int uid = static_cast<int>(nodes_.size());
+        nodes_.push_back(SchemaNode{NodeKind::Union});
+        std::vector<int> kids;
+        for (const auto& ev : enum_v->arr_val) {
+            int cid = static_cast<int>(nodes_.size());
+            SchemaNode c;
+            c.kind = NodeKind::ConstLiteral;
+            c.literal = json_stringify(ev);
+            nodes_.push_back(std::move(c));
+            kids.push_back(cid);
+        }
+        nodes_[uid].children = std::move(kids);
+        return uid;
+    }
+
+    // Handle anyOf / oneOf
+    const JsonValue* union_v = node.find("anyOf");
+    if (!union_v) union_v = node.find("oneOf");
+    if (union_v && union_v->is_array() && !union_v->arr_val.empty()) {
+        int uid = static_cast<int>(nodes_.size());
+        nodes_.push_back(SchemaNode{NodeKind::Union});
+        std::vector<int> kids;
+        for (const auto& sub : union_v->arr_val) {
+            int cid = compile_node(sub, root_doc, depth + 1, err);
+            if (cid < 0) return -1;
+            kids.push_back(cid);
+        }
+        nodes_[uid].children = std::move(kids);
+        return uid;
+    }
+
+    // Handle type (single string or array of strings like ["string", "null"])
+    const JsonValue* type_v = node.find("type");
+    if (type_v && type_v->is_array() && !type_v->arr_val.empty()) {
+        int uid = static_cast<int>(nodes_.size());
+        nodes_.push_back(SchemaNode{NodeKind::Union});
+        std::vector<int> kids;
+        for (const auto& tv : type_v->arr_val) {
+            if (!tv.is_string()) continue;
+            JsonValue clone = node;
+            clone.obj_val["type"] = tv;
+            int cid = compile_node(clone, root_doc, depth + 1, err);
+            if (cid < 0) return -1;
+            kids.push_back(cid);
+        }
+        nodes_[uid].children = std::move(kids);
+        return uid;
+    }
+
+    std::string tstr;
+    if (type_v && type_v->is_string()) {
+        tstr = type_v->str_val;
+    } else if (node.find("properties") != nullptr) {
+        tstr = "object";
+    } else if (node.find("items") != nullptr) {
+        tstr = "array";
+    }
+
+    if (tstr.empty()) {
+        int id = static_cast<int>(nodes_.size());
+        nodes_.push_back(SchemaNode{NodeKind::Any});
+        return id;
+    }
+    if (tstr == "null") {
+        int id = static_cast<int>(nodes_.size());
+        nodes_.push_back(SchemaNode{NodeKind::Null});
+        return id;
+    }
+    if (tstr == "boolean") {
+        int id = static_cast<int>(nodes_.size());
+        nodes_.push_back(SchemaNode{NodeKind::Boolean});
+        return id;
+    }
+    if (tstr == "integer") {
+        int id = static_cast<int>(nodes_.size());
+        nodes_.push_back(SchemaNode{NodeKind::Integer});
+        return id;
+    }
+    if (tstr == "number") {
+        int id = static_cast<int>(nodes_.size());
+        nodes_.push_back(SchemaNode{NodeKind::Number});
+        return id;
+    }
+    if (tstr == "string") {
+        int id = static_cast<int>(nodes_.size());
+        SchemaNode sn;
+        sn.kind = NodeKind::String;
+        if (const auto* ml = node.find("minLength"); ml && ml->is_number()) {
+            sn.min_length = std::max(0, static_cast<int>(ml->as_int(0)));
+        }
+        if (const auto* xl = node.find("maxLength"); xl && xl->is_number()) {
+            sn.max_length = std::max(0, static_cast<int>(xl->as_int(-1)));
+        }
+        nodes_.push_back(std::move(sn));
+        return id;
+    }
+    if (tstr == "array") {
+        int id = static_cast<int>(nodes_.size());
+        nodes_.push_back(SchemaNode{NodeKind::Array});
+        int items_id = -1;
+        if (const auto* iv = node.find("items"); iv && iv->is_object()) {
+            items_id = compile_node(*iv, root_doc, depth + 1, err);
+            if (items_id < 0) return -1;
+        } else {
+            items_id = static_cast<int>(nodes_.size());
+            nodes_.push_back(SchemaNode{NodeKind::Any});
+        }
+        nodes_[id].items_node = items_id;
+        if (const auto* mi = node.find("minItems"); mi && mi->is_number()) {
+            nodes_[id].min_items = std::max(0, static_cast<int>(mi->as_int(0)));
+        }
+        if (const auto* xi = node.find("maxItems"); xi && xi->is_number()) {
+            nodes_[id].max_items = std::max(0, static_cast<int>(xi->as_int(-1)));
+        }
+        return id;
+    }
+    if (tstr == "object") {
+        int id = static_cast<int>(nodes_.size());
+        nodes_.push_back(SchemaNode{NodeKind::Object});
+
+        std::vector<std::string> req_names;
+        if (const auto* rv = node.find("required"); rv && rv->is_array()) {
+            for (const auto& rn : rv->arr_val) {
+                if (rn.is_string()) req_names.push_back(rn.str_val);
+            }
+        }
+
+        std::vector<PropSpec> props;
+        if (const auto* pv = node.find("properties"); pv && pv->is_object()) {
+            for (const auto& [pname, pschema] : pv->obj_val) {
+                int pnode = compile_node(pschema, root_doc, depth + 1, err);
+                if (pnode < 0) return -1;
+                bool is_req = std::find(req_names.begin(), req_names.end(), pname) != req_names.end();
+                props.push_back(PropSpec{pname, pnode, is_req});
+            }
+        }
+        // If required lists a property not in properties, add it as Any so schema stays enforceable
+        for (const auto& rn : req_names) {
+            bool found = false;
+            for (const auto& p : props) {
+                if (p.name == rn) { found = true; break; }
+            }
+            if (!found) {
+                int any_id = static_cast<int>(nodes_.size());
+                nodes_.push_back(SchemaNode{NodeKind::Any});
+                props.push_back(PropSpec{rn, any_id, true});
+            }
+        }
+
+        bool allow_add = true;
+        int add_node = -1;
+        if (const auto* av = node.find("additionalProperties")) {
+            if (av->is_bool()) {
+                allow_add = av->bool_val;
+            } else if (av->is_object()) {
+                allow_add = true;
+                add_node = compile_node(*av, root_doc, depth + 1, err);
+                if (add_node < 0) return -1;
+            }
+        }
+        if (allow_add && add_node < 0) {
+            add_node = static_cast<int>(nodes_.size());
+            nodes_.push_back(SchemaNode{NodeKind::Any});
+        }
+
+        nodes_[id].props = std::move(props);
+        nodes_[id].allow_additional = allow_add;
+        nodes_[id].additional_node = add_node;
+        return id;
+    }
+
+    if (err) *err = "Unsupported JSON Schema type: " + tstr;
+    return -1;
+}
+
+bool JsonSchemaConstrainedDecoder::init_json_object(std::shared_ptr<VocabByteIndex> vocab_index,
+                                                    int32_t eos_token_id,
+                                                    bool wait_for_think_end,
+                                                    int32_t think_end_token_id) {
+    JsonValue obj;
+    obj.type = JsonValue::Type::Object;
+    JsonValue t;
+    t.type = JsonValue::Type::String;
+    t.str_val = "object";
+    obj.obj_val["type"] = std::move(t);
+    return init_json_schema(obj, std::move(vocab_index), eos_token_id,
+                            wait_for_think_end, think_end_token_id, nullptr);
+}
+
+bool JsonSchemaConstrainedDecoder::init_json_schema(const JsonValue& schema_root,
+                                                    std::shared_ptr<VocabByteIndex> vocab_index,
+                                                    int32_t eos_token_id,
+                                                    bool wait_for_think_end,
+                                                    int32_t think_end_token_id,
+                                                    std::string* err) {
+    nodes_.clear();
+    root_node_ = compile_node(schema_root, schema_root, 0, err);
+    if (root_node_ < 0) {
+        active_ = false;
+        return false;
+    }
+    vocab_ = std::move(vocab_index);
+    eos_token_id_ = eos_token_id;
+    initial_wait_for_think_ = wait_for_think_end;
+    think_end_token_id_ = think_end_token_id;
+    active_ = true;
+    reset();
+    return true;
+}
+
+void JsonSchemaConstrainedDecoder::reset() {
+    states_.clear();
+    waiting_for_think_end_ = initial_wait_for_think_;
+    think_tail_buf_.clear();
+    if (!active_) return;
+    PdaState init;
+    Frame f;
+    f.kind = FrameKind::Value;
+    f.node_id = root_node_;
+    init.stack.push_back(std::move(f));
+    states_.push_back(std::move(init));
+}
+
+void JsonSchemaConstrainedDecoder::step_byte_state(const PdaState& st,
+                                                   uint8_t b,
+                                                   std::vector<PdaState>& out) const {
+    auto push_unique = [&](PdaState&& ns) {
+        if (out.size() >= kMaxActivePdaStates) return;
+        for (const auto& ex : out) {
+            if (ex == ns) return;
+        }
+        out.push_back(std::move(ns));
+    };
+
+    // Completed root JSON value: allow trailing JSON whitespace only
+    if (st.stack.empty()) {
+        if (is_json_ws(b)) push_unique(PdaState{st});
+        return;
+    }
+
+    const Frame& top = st.stack.back();
+
+    // ---- Value dispatch ----
+    if (top.kind == FrameKind::Value) {
+        if (is_json_ws(b)) {
+            push_unique(PdaState{st});
+            return;
+        }
+        const SchemaNode& sn = nodes_[top.node_id];
+
+        auto start_any_or_kind = [&](NodeKind k, int nid) {
+            PdaState ns = st;
+            ns.stack.pop_back();
+            if (k == NodeKind::Null) {
+                if (b == 'n') {
+                    Frame f;
+                    f.kind = FrameKind::Literal;
+                    f.node_id = nid;
+                    f.count = 1;
+                    f.key_buf = "null";
+                    ns.stack.push_back(std::move(f));
+                    push_unique(std::move(ns));
+                }
+            } else if (k == NodeKind::Boolean) {
+                if (b == 't') {
+                    Frame f;
+                    f.kind = FrameKind::Literal;
+                    f.node_id = nid;
+                    f.count = 1;
+                    f.key_buf = "true";
+                    ns.stack.push_back(std::move(f));
+                    push_unique(std::move(ns));
+                } else if (b == 'f') {
+                    Frame f;
+                    f.kind = FrameKind::Literal;
+                    f.node_id = nid;
+                    f.count = 1;
+                    f.key_buf = "false";
+                    ns.stack.push_back(std::move(f));
+                    push_unique(std::move(ns));
+                }
+            } else if (k == NodeKind::Integer || k == NodeKind::Number) {
+                Frame f;
+                f.kind = FrameKind::Number;
+                f.node_id = nid;
+                if (b == '-') {
+                    f.sub = kNumAfterMinus;
+                    ns.stack.push_back(std::move(f));
+                    push_unique(std::move(ns));
+                } else if (b == '0') {
+                    f.sub = kNumZero;
+                    ns.stack.push_back(std::move(f));
+                    push_unique(std::move(ns));
+                } else if (b >= '1' && b <= '9') {
+                    f.sub = kNumIntDigits;
+                    ns.stack.push_back(std::move(f));
+                    push_unique(std::move(ns));
+                }
+            } else if (k == NodeKind::String) {
+                if (b == '"') {
+                    Frame f;
+                    f.kind = FrameKind::String;
+                    f.node_id = nid;
+                    f.sub = kStrNormal;
+                    ns.stack.push_back(std::move(f));
+                    push_unique(std::move(ns));
+                }
+            } else if (k == NodeKind::Array) {
+                if (b == '[') {
+                    Frame f;
+                    f.kind = FrameKind::Array;
+                    f.node_id = nid;
+                    f.sub = kArrAfterOpen;
+                    ns.stack.push_back(std::move(f));
+                    push_unique(std::move(ns));
+                }
+            } else if (k == NodeKind::Object) {
+                if (b == '{') {
+                    Frame f;
+                    f.kind = FrameKind::Object;
+                    f.node_id = nid;
+                    f.sub = kObjAfterOpen;
+                    ns.stack.push_back(std::move(f));
+                    push_unique(std::move(ns));
+                }
+            } else if (k == NodeKind::ConstLiteral) {
+                const std::string& lit = nodes_[nid].literal;
+                if (!lit.empty() && static_cast<uint8_t>(lit[0]) == b) {
+                    if (lit.size() == 1) {
+                        push_unique(std::move(ns));
+                    } else {
+                        Frame f;
+                        f.kind = FrameKind::Literal;
+                        f.node_id = nid;
+                        f.count = 1;
+                        f.key_buf = lit;
+                        ns.stack.push_back(std::move(f));
+                        push_unique(std::move(ns));
+                    }
+                }
+            }
+        };
+
+        if (sn.kind == NodeKind::Any) {
+            if (b == 'n') start_any_or_kind(NodeKind::Null, top.node_id);
+            else if (b == 't' || b == 'f') start_any_or_kind(NodeKind::Boolean, top.node_id);
+            else if (b == '-' || (b >= '0' && b <= '9')) start_any_or_kind(NodeKind::Number, top.node_id);
+            else if (b == '"') start_any_or_kind(NodeKind::String, top.node_id);
+            else if (b == '[') start_any_or_kind(NodeKind::Array, top.node_id);
+            else if (b == '{') start_any_or_kind(NodeKind::Object, top.node_id);
+            return;
+        }
+        if (sn.kind == NodeKind::Union) {
+            for (int cid : sn.children) {
+                PdaState sub_st = st;
+                sub_st.stack.back().node_id = cid;
+                step_byte_state(sub_st, b, out);
+            }
+            return;
+        }
+        start_any_or_kind(sn.kind, top.node_id);
+        return;
+    }
+
+    // ---- Literal (true/false/null/const) ----
+    if (top.kind == FrameKind::Literal) {
+        if (top.count < top.key_buf.size() && static_cast<uint8_t>(top.key_buf[top.count]) == b) {
+            PdaState ns = st;
+            auto& f = ns.stack.back();
+            ++f.count;
+            if (f.count == f.key_buf.size()) {
+                ns.stack.pop_back();
+            }
+            push_unique(std::move(ns));
+        }
+        return;
+    }
+
+    // ---- String ----
+    if (top.kind == FrameKind::String) {
+        const SchemaNode& sn = nodes_[top.node_id];
+        const bool has_enum = !sn.string_enum.empty();
+
+        // String enum mode: match exact JSON-escaped inner bytes character-by-character!
+        if (has_enum) {
+            if (b == '"') {
+                for (const auto& cand : sn.string_enum) {
+                    if (cand == top.key_buf) {
+                        PdaState ns = st;
+                        ns.stack.pop_back();
+                        push_unique(std::move(ns));
+                        return;
+                    }
+                }
+                return;
+            }
+            std::string next_pfx = top.key_buf;
+            next_pfx.push_back(static_cast<char>(b));
+            for (const auto& cand : sn.string_enum) {
+                if (cand.size() >= next_pfx.size() && cand.compare(0, next_pfx.size(), next_pfx) == 0) {
+                    PdaState ns = st;
+                    ns.stack.back().key_buf = std::move(next_pfx);
+                    push_unique(std::move(ns));
+                    return;
+                }
+            }
+            return;
+        }
+
+        if (top.sub == kStrEscape) {
+            if (b == '"' || b == '\\' || b == '/' || b == 'b' || b == 'f' || b == 'n' || b == 'r' || b == 't') {
+                PdaState ns = st;
+                auto& f = ns.stack.back();
+                f.sub = kStrNormal;
+                ++f.count;
+                if (sn.max_length < 0 || static_cast<int>(f.count) <= sn.max_length) {
+                    push_unique(std::move(ns));
+                }
+            } else if (b == 'u') {
+                PdaState ns = st;
+                ns.stack.back().sub = kStrHex1;
+                push_unique(std::move(ns));
+            }
+            return;
+        }
+        if (top.sub >= kStrHex1 && top.sub <= kStrHex4) {
+            if (!is_hex_digit(b)) return;
+            PdaState ns = st;
+            auto& f = ns.stack.back();
+            if (f.sub == kStrHex4) {
+                f.sub = kStrNormal;
+                ++f.count;
+                if (sn.max_length >= 0 && static_cast<int>(f.count) > sn.max_length) return;
+            } else {
+                ++f.sub;
+            }
+            push_unique(std::move(ns));
+            return;
+        }
+
+        // kStrNormal
+        if (top.utf8_rem > 0) {
+            if ((b & 0xC0u) == 0x80u) {
+                PdaState ns = st;
+                --ns.stack.back().utf8_rem;
+                push_unique(std::move(ns));
+            }
+            return;
+        }
+        if (b == '"') {
+            if (static_cast<int>(top.count) >= sn.min_length) {
+                PdaState ns = st;
+                ns.stack.pop_back();
+                push_unique(std::move(ns));
+            }
+            return;
+        }
+        if (b < 0x20u) return;  // Unescaped control char forbidden by RFC 8259
+        if (sn.max_length >= 0 && static_cast<int>(top.count) >= sn.max_length) return;
+        if (b == '\\') {
+            PdaState ns = st;
+            ns.stack.back().sub = kStrEscape;
+            push_unique(std::move(ns));
+            return;
+        }
+        if ((b & 0x80u) == 0) {
+            PdaState ns = st;
+            ++ns.stack.back().count;
+            push_unique(std::move(ns));
+        } else if ((b & 0xE0u) == 0xC0u && b >= 0xC2u) {
+            PdaState ns = st;
+            ns.stack.back().utf8_rem = 1;
+            ++ns.stack.back().count;
+            push_unique(std::move(ns));
+        } else if ((b & 0xF0u) == 0xE0u) {
+            PdaState ns = st;
+            ns.stack.back().utf8_rem = 2;
+            ++ns.stack.back().count;
+            push_unique(std::move(ns));
+        } else if ((b & 0xF8u) == 0xF0u && b <= 0xF4u) {
+            PdaState ns = st;
+            ns.stack.back().utf8_rem = 3;
+            ++ns.stack.back().count;
+            push_unique(std::move(ns));
+        }
+        return;
+    }
+
+    // ---- Number / Integer ----
+    if (top.kind == FrameKind::Number) {
+        const bool is_int = (nodes_[top.node_id].kind == NodeKind::Integer);
+        bool can_end = (top.sub == kNumZero || top.sub == kNumIntDigits ||
+                        top.sub == kNumFracDigits || top.sub == kNumExpDigits);
+        bool stayed = false;
+        PdaState ns = st;
+        auto& f = ns.stack.back();
+
+        if (top.sub == kNumAfterMinus) {
+            if (b == '0') { f.sub = kNumZero; stayed = true; }
+            else if (b >= '1' && b <= '9') { f.sub = kNumIntDigits; stayed = true; }
+        } else if (top.sub == kNumZero) {
+            if (!is_int && b == '.') { f.sub = kNumDot; stayed = true; }
+            else if (!is_int && (b == 'e' || b == 'E')) { f.sub = kNumExpSign; stayed = true; }
+        } else if (top.sub == kNumIntDigits) {
+            if (b >= '0' && b <= '9') { stayed = true; }
+            else if (!is_int && b == '.') { f.sub = kNumDot; stayed = true; }
+            else if (!is_int && (b == 'e' || b == 'E')) { f.sub = kNumExpSign; stayed = true; }
+        } else if (top.sub == kNumDot) {
+            if (b >= '0' && b <= '9') { f.sub = kNumFracDigits; stayed = true; }
+        } else if (top.sub == kNumFracDigits) {
+            if (b >= '0' && b <= '9') { stayed = true; }
+            else if (b == 'e' || b == 'E') { f.sub = kNumExpSign; stayed = true; }
+        } else if (top.sub == kNumExpSign) {
+            if (b == '+' || b == '-') { f.sub = kNumExpNeedDig; stayed = true; }
+            else if (b >= '0' && b <= '9') { f.sub = kNumExpDigits; stayed = true; }
+        } else if (top.sub == kNumExpNeedDig) {
+            if (b >= '0' && b <= '9') { f.sub = kNumExpDigits; stayed = true; }
+        } else if (top.sub == kNumExpDigits) {
+            if (b >= '0' && b <= '9') { stayed = true; }
+        }
+
+        if (stayed) {
+            push_unique(std::move(ns));
+            return;
+        }
+        // Delimiter ends the number: pop Number frame and forward byte `b` to parent!
+        if (can_end && (is_json_ws(b) || b == ',' || b == '}' || b == ']')) {
+            PdaState popped = st;
+            popped.stack.pop_back();
+            step_byte_state(popped, b, out);
+        }
+        return;
+    }
+
+    // ---- Array ----
+    if (top.kind == FrameKind::Array) {
+        const SchemaNode& sn = nodes_[top.node_id];
+        int items_nid = (sn.kind == NodeKind::Array && sn.items_node >= 0) ? sn.items_node : top.node_id;
+        int min_items = (sn.kind == NodeKind::Array) ? sn.min_items : 0;
+        int max_items = (sn.kind == NodeKind::Array) ? sn.max_items : -1;
+
+        if (is_json_ws(b)) {
+            push_unique(PdaState{st});
+            return;
+        }
+        if (top.sub == kArrAfterOpen) {
+            if (b == ']') {
+                if (static_cast<int>(top.count) >= min_items) {
+                    PdaState ns = st;
+                    ns.stack.pop_back();
+                    push_unique(std::move(ns));
+                }
+                return;
+            }
+            if (max_items >= 0 && static_cast<int>(top.count) >= max_items) return;
+            PdaState ns = st;
+            ns.stack.back().sub = kArrAfterValue;
+            ++ns.stack.back().count;
+            Frame vf;
+            vf.kind = FrameKind::Value;
+            vf.node_id = items_nid;
+            ns.stack.push_back(std::move(vf));
+            step_byte_state(ns, b, out);
+            return;
+        }
+        if (top.sub == kArrAfterValue) {
+            if (b == ']') {
+                if (static_cast<int>(top.count) >= min_items) {
+                    PdaState ns = st;
+                    ns.stack.pop_back();
+                    push_unique(std::move(ns));
+                }
+                return;
+            }
+            if (b == ',') {
+                if (max_items >= 0 && static_cast<int>(top.count) >= max_items) return;
+                PdaState ns = st;
+                ns.stack.back().sub = kArrAfterComma;
+                push_unique(std::move(ns));
+            }
+            return;
+        }
+        if (top.sub == kArrAfterComma) {
+            PdaState ns = st;
+            ns.stack.back().sub = kArrAfterValue;
+            ++ns.stack.back().count;
+            Frame vf;
+            vf.kind = FrameKind::Value;
+            vf.node_id = items_nid;
+            ns.stack.push_back(std::move(vf));
+            step_byte_state(ns, b, out);
+            return;
+        }
+        return;
+    }
+
+    // ---- Object ----
+    if (top.kind == FrameKind::Object) {
+        const SchemaNode& sn = nodes_[top.node_id];
+        const bool is_any_obj = (sn.kind != NodeKind::Object);
+        const bool allow_add = is_any_obj ? true : sn.allow_additional;
+
+        auto all_required_seen = [&](uint64_t mask) -> bool {
+            if (is_any_obj) return true;
+            for (size_t i = 0; i < sn.props.size() && i < 64; ++i) {
+                if (sn.props[i].required && ((mask & (1ULL << i)) == 0)) return false;
+            }
+            return true;
+        };
+        auto has_unseen_known_prop = [&](uint64_t mask) -> bool {
+            if (is_any_obj) return true;
+            for (size_t i = 0; i < sn.props.size() && i < 64; ++i) {
+                if ((mask & (1ULL << i)) == 0) return true;
+            }
+            return false;
+        };
+
+        if (top.sub == kObjAfterOpen || top.sub == kObjAfterComma) {
+            if (is_json_ws(b)) {
+                push_unique(PdaState{st});
+                return;
+            }
+            if (b == '}' && top.sub == kObjAfterOpen) {
+                if (all_required_seen(top.seen_mask)) {
+                    PdaState ns = st;
+                    ns.stack.pop_back();
+                    push_unique(std::move(ns));
+                }
+                return;
+            }
+            if (b == '"') {
+                if (!allow_add && !has_unseen_known_prop(top.seen_mask)) return;
+                PdaState ns = st;
+                auto& f = ns.stack.back();
+                f.sub = kObjInKey;
+                f.utf8_rem = 0;
+                f.matched_prop = -1;
+                f.key_buf.clear();
+                push_unique(std::move(ns));
+            }
+            return;
+        }
+
+        if (top.sub == kObjInKey) {
+            // Strict closed object: match ONLY prefixes of unseen declared properties!
+            if (!allow_add && !is_any_obj) {
+                if (b == '"') {
+                    for (size_t i = 0; i < sn.props.size() && i < 64; ++i) {
+                        if ((top.seen_mask & (1ULL << i)) != 0) continue;
+                        if (json_escape(sn.props[i].name) == top.key_buf) {
+                            PdaState ns = st;
+                            auto& f = ns.stack.back();
+                            f.sub = kObjAfterKey;
+                            f.seen_mask |= (1ULL << i);
+                            f.matched_prop = static_cast<int16_t>(i);
+                            f.key_buf.clear();
+                            push_unique(std::move(ns));
+                            return;
+                        }
+                    }
+                    return;
+                }
+                std::string next_pfx = top.key_buf;
+                next_pfx.push_back(static_cast<char>(b));
+                for (size_t i = 0; i < sn.props.size() && i < 64; ++i) {
+                    if ((top.seen_mask & (1ULL << i)) != 0) continue;
+                    std::string esc = json_escape(sn.props[i].name);
+                    if (esc.size() >= next_pfx.size() && esc.compare(0, next_pfx.size(), next_pfx) == 0) {
+                        PdaState ns = st;
+                        ns.stack.back().key_buf = std::move(next_pfx);
+                        push_unique(std::move(ns));
+                        return;
+                    }
+                }
+                return;
+            }
+
+            // Open object (allow_additional == true): allow any valid JSON string key
+            if (top.utf8_rem > 0) {
+                if ((b & 0xC0u) == 0x80u) {
+                    PdaState ns = st;
+                    --ns.stack.back().utf8_rem;
+                    if (ns.stack.back().key_buf.size() < 128) ns.stack.back().key_buf.push_back(static_cast<char>(b));
+                    push_unique(std::move(ns));
+                }
+                return;
+            }
+            if (b == '"') {
+                PdaState ns = st;
+                auto& f = ns.stack.back();
+                f.sub = kObjAfterKey;
+                f.matched_prop = -1;
+                if (!is_any_obj) {
+                    for (size_t i = 0; i < sn.props.size() && i < 64; ++i) {
+                        if (json_escape(sn.props[i].name) == f.key_buf) {
+                            if ((f.seen_mask & (1ULL << i)) != 0) return;  // Disallow duplicate declared key
+                            f.seen_mask |= (1ULL << i);
+                            f.matched_prop = static_cast<int16_t>(i);
+                            break;
+                        }
+                    }
+                }
+                f.key_buf.clear();
+                push_unique(std::move(ns));
+                return;
+            }
+            if (b < 0x20u) return;
+            if (b == '\\') {
+                PdaState ns = st;
+                ns.stack.back().sub = kObjKeyEscape;
+                if (ns.stack.back().key_buf.size() < 128) ns.stack.back().key_buf.push_back('\\');
+                push_unique(std::move(ns));
+                return;
+            }
+            if ((b & 0x80u) == 0) {
+                PdaState ns = st;
+                if (ns.stack.back().key_buf.size() < 128) ns.stack.back().key_buf.push_back(static_cast<char>(b));
+                push_unique(std::move(ns));
+            } else if ((b & 0xE0u) == 0xC0u && b >= 0xC2u) {
+                PdaState ns = st;
+                ns.stack.back().utf8_rem = 1;
+                if (ns.stack.back().key_buf.size() < 128) ns.stack.back().key_buf.push_back(static_cast<char>(b));
+                push_unique(std::move(ns));
+            } else if ((b & 0xF0u) == 0xE0u) {
+                PdaState ns = st;
+                ns.stack.back().utf8_rem = 2;
+                if (ns.stack.back().key_buf.size() < 128) ns.stack.back().key_buf.push_back(static_cast<char>(b));
+                push_unique(std::move(ns));
+            } else if ((b & 0xF8u) == 0xF0u && b <= 0xF4u) {
+                PdaState ns = st;
+                ns.stack.back().utf8_rem = 3;
+                if (ns.stack.back().key_buf.size() < 128) ns.stack.back().key_buf.push_back(static_cast<char>(b));
+                push_unique(std::move(ns));
+            }
+            return;
+        }
+
+        if (top.sub == kObjKeyEscape) {
+            if (b == '"' || b == '\\' || b == '/' || b == 'b' || b == 'f' || b == 'n' || b == 'r' || b == 't') {
+                PdaState ns = st;
+                ns.stack.back().sub = kObjInKey;
+                if (ns.stack.back().key_buf.size() < 128) ns.stack.back().key_buf.push_back(static_cast<char>(b));
+                push_unique(std::move(ns));
+            } else if (b == 'u') {
+                PdaState ns = st;
+                ns.stack.back().sub = kObjKeyHex1;
+                if (ns.stack.back().key_buf.size() < 128) ns.stack.back().key_buf.push_back('u');
+                push_unique(std::move(ns));
+            }
+            return;
+        }
+        if (top.sub >= kObjKeyHex1 && top.sub <= kObjKeyHex4) {
+            if (!is_hex_digit(b)) return;
+            PdaState ns = st;
+            auto& f = ns.stack.back();
+            if (f.key_buf.size() < 128) f.key_buf.push_back(static_cast<char>(b));
+            f.sub = (f.sub == kObjKeyHex4) ? static_cast<uint8_t>(kObjInKey) : static_cast<uint8_t>(f.sub + 1);
+            push_unique(std::move(ns));
+            return;
+        }
+
+        if (top.sub == kObjAfterKey) {
+            if (is_json_ws(b)) {
+                push_unique(PdaState{st});
+                return;
+            }
+            if (b == ':') {
+                PdaState ns = st;
+                auto& f = ns.stack.back();
+                f.sub = kObjAfterValue;
+                int val_nid = top.node_id;  // Any fallback
+                if (!is_any_obj) {
+                    if (f.matched_prop >= 0 && static_cast<size_t>(f.matched_prop) < sn.props.size()) {
+                        val_nid = sn.props[f.matched_prop].node_id;
+                    } else if (sn.additional_node >= 0) {
+                        val_nid = sn.additional_node;
+                    }
+                }
+                Frame vf;
+                vf.kind = FrameKind::Value;
+                vf.node_id = val_nid;
+                ns.stack.push_back(std::move(vf));
+                push_unique(std::move(ns));
+            }
+            return;
+        }
+
+        if (top.sub == kObjAfterValue) {
+            if (is_json_ws(b)) {
+                push_unique(PdaState{st});
+                return;
+            }
+            if (b == '}') {
+                if (all_required_seen(top.seen_mask)) {
+                    PdaState ns = st;
+                    ns.stack.pop_back();
+                    push_unique(std::move(ns));
+                }
+                return;
+            }
+            if (b == ',') {
+                if (!allow_add && !has_unseen_known_prop(top.seen_mask)) return;
+                PdaState ns = st;
+                ns.stack.back().sub = kObjAfterComma;
+                push_unique(std::move(ns));
+            }
+            return;
+        }
+    }
+}
+
+bool JsonSchemaConstrainedDecoder::step_bytes_all(const std::vector<PdaState>& cur,
+                                                  std::string_view bytes,
+                                                  std::vector<PdaState>& next) const {
+    if (cur.empty()) return false;
+    std::vector<PdaState> a = cur;
+    std::vector<PdaState> b_vec;
+    for (unsigned char ch : bytes) {
+        b_vec.clear();
+        for (const auto& st : a) {
+            step_byte_state(st, ch, b_vec);
+            if (b_vec.size() >= kMaxActivePdaStates) break;
+        }
+        if (b_vec.empty()) return false;
+        a.swap(b_vec);
+    }
+    next = std::move(a);
+    return !next.empty();
+}
+
+bool JsonSchemaConstrainedDecoder::can_accept_bytes(std::string_view bytes) const {
+    if (!active_ || waiting_for_think_end_) return true;
+    std::vector<PdaState> tmp;
+    return step_bytes_all(states_, bytes, tmp);
+}
+
+bool JsonSchemaConstrainedDecoder::advance_bytes(std::string_view bytes) {
+    if (!active_ || waiting_for_think_end_) return true;
+    std::vector<PdaState> next;
+    if (!step_bytes_all(states_, bytes, next)) return false;
+    states_ = std::move(next);
+    return true;
+}
+
+bool JsonSchemaConstrainedDecoder::is_complete() const {
+    if (!active_ || waiting_for_think_end_) return true;
+    for (const auto& st : states_) {
+        if (st.stack.empty()) return true;
+        // Also complete if root is a single valid Number at end of input!
+        if (st.stack.size() == 1 && st.stack[0].kind == FrameKind::Number) {
+            uint8_t s = st.stack[0].sub;
+            if (s == kNumZero || s == kNumIntDigits || s == kNumFracDigits || s == kNumExpDigits) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool JsonSchemaConstrainedDecoder::is_pure_unconstrained_string_state() const {
+    if (states_.size() != 1 || states_[0].stack.empty()) return false;
+    const Frame& top = states_[0].stack.back();
+    if (top.kind != FrameKind::String) return false;
+    if (top.sub != kStrNormal || top.utf8_rem != 0) return false;
+    const SchemaNode& sn = nodes_[top.node_id];
+    return sn.string_enum.empty() && sn.max_length < 0;
+}
+
+void JsonSchemaConstrainedDecoder::mask_logits(float* logits, int vocab_size) const {
+    if (!active_ || waiting_for_think_end_ || !vocab_ || states_.empty()) return;
+    const int V = std::min(vocab_size, vocab_->vocab_size);
+    const float neg_inf = -std::numeric_limits<float>::infinity();
+
+    std::vector<uint8_t> allowed(static_cast<size_t>(V), 0);
+    int allowed_cnt = 0;
+
+    if (is_complete() && eos_token_id_ >= 0 && eos_token_id_ < V) {
+        allowed[eos_token_id_] = 1;
+        ++allowed_cnt;
+    }
+
+    // Pre-filter by allowed first byte (< 2 us!) so >98% of vocab is skipped immediately!
+    std::array<std::vector<PdaState>, 256> after_first;
+    std::array<uint8_t, 256> first_ok{};
+    for (int b = 0; b < 256; ++b) {
+        for (const auto& st : states_) {
+            step_byte_state(st, static_cast<uint8_t>(b), after_first[b]);
+            if (after_first[b].size() >= kMaxActivePdaStates) break;
+        }
+        if (!after_first[b].empty()) first_ok[b] = 1;
+    }
+
+    const bool fast_str = is_pure_unconstrained_string_state();
+    std::vector<PdaState> tmp;
+
+    for (int b = 0; b < 256; ++b) {
+        if (!first_ok[b]) continue;
+        const auto& bucket = vocab_->by_first_byte[b];
+        for (int32_t id : bucket) {
+            if (id < 0 || id >= V) continue;
+            const std::string& bytes = vocab_->token_bytes[id];
+            if (bytes.size() == 1) {
+                allowed[id] = 1;
+                ++allowed_cnt;
+                continue;
+            }
+            if (fast_str && vocab_->is_plain_utf8_str_safe[id]) {
+                allowed[id] = 1;
+                ++allowed_cnt;
+                continue;
+            }
+            if (step_bytes_all(after_first[b], std::string_view(bytes).substr(1), tmp)) {
+                allowed[id] = 1;
+                ++allowed_cnt;
+            }
+        }
+    }
+
+    // Guardrail: never produce all -inf logits if a synthetic tiny vocab lacks valid next bytes
+    if (allowed_cnt == 0) return;
+
+    for (int i = 0; i < V; ++i) {
+        if (!allowed[i]) logits[i] = neg_inf;
+    }
+    for (int i = V; i < vocab_size; ++i) {
+        logits[i] = neg_inf;
+    }
+}
+
+void JsonSchemaConstrainedDecoder::accept_token(int32_t token_id) {
+    if (!active_) return;
+    if (waiting_for_think_end_) {
+        if (think_end_token_id_ >= 0 && token_id == think_end_token_id_) {
+            waiting_for_think_end_ = false;
+            think_tail_buf_.clear();
+            return;
+        }
+        if (vocab_ && token_id >= 0 && token_id < vocab_->vocab_size && !vocab_->is_special[token_id]) {
+            think_tail_buf_ += vocab_->token_bytes[token_id];
+            size_t pos = think_tail_buf_.find("</think>");
+            if (pos != std::string::npos) {
+                waiting_for_think_end_ = false;
+                std::string rem = think_tail_buf_.substr(pos + 8);
+                think_tail_buf_.clear();
+                if (!rem.empty()) advance_bytes(rem);
+                return;
+            }
+            if (think_tail_buf_.size() > 32) {
+                think_tail_buf_.erase(0, think_tail_buf_.size() - 16);
+            }
+        }
+        return;
+    }
+    if (token_id == eos_token_id_) return;
+    if (!vocab_ || token_id < 0 || token_id >= vocab_->vocab_size) return;
+    if (vocab_->is_special[token_id]) return;
+    const std::string& bytes = vocab_->token_bytes[token_id];
+    if (!bytes.empty()) {
+        advance_bytes(bytes);
+    }
+}
+
+}  // namespace spark

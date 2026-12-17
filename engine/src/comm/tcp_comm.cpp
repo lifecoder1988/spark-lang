@@ -1,0 +1,376 @@
+#include "spark/comm.hpp"
+#include "spark/memory.hpp"
+
+#include <arpa/inet.h>
+#include <cuda_bf16.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <chrono>
+#include <cstring>
+#include <iostream>
+#include <stdexcept>
+#include <thread>
+#include <vector>
+
+namespace spark {
+
+namespace {
+
+void parse_host_port(const std::string& addr, std::string& host, int& port) {
+    auto pos = addr.rfind(':');
+    if (pos == std::string::npos) {
+        throw std::runtime_error("Invalid peer address (expected host:port): " + addr);
+    }
+    host = addr.substr(0, pos);
+    port = std::stoi(addr.substr(pos + 1));
+}
+
+void set_sock_opts(int fd) {
+    int one = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    struct timeval tv{};
+    tv.tv_sec = 30;
+    tv.tv_usec = 0;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+}
+
+void send_all(int fd, const void* buf, size_t len) {
+    const uint8_t* p = static_cast<const uint8_t*>(buf);
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t n = ::send(fd, p + sent, len - sent, MSG_NOSIGNAL);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            throw std::runtime_error("TCP send failed");
+        }
+        if (n == 0) throw std::runtime_error("TCP send returned 0");
+        sent += static_cast<size_t>(n);
+    }
+}
+
+void recv_all(int fd, void* buf, size_t len) {
+    uint8_t* p = static_cast<uint8_t*>(buf);
+    size_t got = 0;
+    while (got < len) {
+        ssize_t n = ::recv(fd, p + got, len - got, 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            throw std::runtime_error("TCP recv failed or timed out");
+        }
+        if (n == 0) throw std::runtime_error("TCP peer disconnected");
+        got += static_cast<size_t>(n);
+    }
+}
+
+// Zero-spin infinite-wait control-plane recv using poll() (immune to SO_RCVTIMEO).
+void recv_all_ctrl_blocking(int fd, void* buf, size_t len) {
+    uint8_t* p = static_cast<uint8_t*>(buf);
+    size_t got = 0;
+    while (got < len) {
+        struct pollfd pfd{};
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+        int pr = ::poll(&pfd, 1, -1);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            throw std::runtime_error("TCP ctrl poll failed");
+        }
+        if (pfd.revents & (POLLERR | POLLNVAL)) {
+            throw std::runtime_error("TCP ctrl socket error");
+        }
+        ssize_t n = ::recv(fd, p + got, len - got, 0);
+        if (n < 0) {
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+            throw std::runtime_error("TCP ctrl recv failed");
+        }
+        if (n == 0) throw std::runtime_error("TCP ctrl peer disconnected");
+        got += static_cast<size_t>(n);
+    }
+}
+
+inline float bf16_bits_to_f32(uint16_t b) {
+    uint32_t u = static_cast<uint32_t>(b) << 16;
+    float f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+
+inline uint16_t f32_to_bf16_bits(float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    uint32_t lsb = (u >> 16) & 1;
+    uint32_t rounding_bias = 0x7fff + lsb;
+    return static_cast<uint16_t>((u + rounding_bias) >> 16);
+}
+
+class TcpCommunicator final : public Communicator {
+public:
+    explicit TcpCommunicator(const TopologyConfig& topo)
+        : rank_(topo.rank), world_size_(topo.world_size), peer_fds_(topo.world_size, -1) {
+        if (static_cast<int>(topo.peer_addrs.size()) != world_size_) {
+            throw std::runtime_error("peer_addrs length must equal world_size");
+        }
+
+        // Full-mesh connection rule: lower rank connects to higher rank; higher rank accepts.
+        std::string my_host;
+        int my_port = 0;
+        parse_host_port(topo.peer_addrs[rank_], my_host, my_port);
+
+        int listen_fd = -1;
+        if (rank_ > 0) {
+            listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+            if (listen_fd < 0) throw std::runtime_error("socket() failed");
+            int one = 1;
+            setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+            sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            addr.sin_port = htons(static_cast<uint16_t>(my_port));
+            addr.sin_addr.s_addr = INADDR_ANY;
+            if (::bind(listen_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+                ::close(listen_fd);
+                throw std::runtime_error("bind() failed on port " + std::to_string(my_port));
+            }
+            if (::listen(listen_fd, world_size_ * 2) != 0) {
+                ::close(listen_fd);
+                throw std::runtime_error("listen() failed");
+            }
+        }
+
+        // Launch accept thread for lower ranks while connecting to higher ranks
+        std::exception_ptr accept_err = nullptr;
+        std::thread accept_th([&]() {
+            try {
+                for (int i = 0; i < rank_; ++i) {
+                    int cfd = ::accept(listen_fd, nullptr, nullptr);
+                    if (cfd < 0) throw std::runtime_error("accept() failed");
+                    set_sock_opts(cfd);
+                    int32_t peer_rank = -1;
+                    recv_all(cfd, &peer_rank, sizeof(peer_rank));
+                    if (peer_rank < 0 || peer_rank >= rank_) {
+                        ::close(cfd);
+                        throw std::runtime_error("Unexpected peer_rank on accept");
+                    }
+                    peer_fds_[peer_rank] = cfd;
+                }
+            } catch (...) {
+                accept_err = std::current_exception();
+            }
+        });
+
+        // Connect to all peers with peer_rank > rank_
+        for (int p = rank_ + 1; p < world_size_; ++p) {
+            std::string ph;
+            int pp = 0;
+            parse_host_port(topo.peer_addrs[p], ph, pp);
+            int fd = -1;
+            for (int attempt = 0; attempt < 100; ++attempt) {
+                fd = ::socket(AF_INET, SOCK_STREAM, 0);
+                sockaddr_in addr{};
+                addr.sin_family = AF_INET;
+                addr.sin_port = htons(static_cast<uint16_t>(pp));
+                inet_pton(AF_INET, ph.c_str(), &addr.sin_addr);
+                if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0) {
+                    break;
+                }
+                ::close(fd);
+                fd = -1;
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+            if (fd < 0) {
+                if (accept_th.joinable()) accept_th.join();
+                if (listen_fd >= 0) ::close(listen_fd);
+                throw std::runtime_error("Failed to connect to peer " + topo.peer_addrs[p]);
+            }
+            set_sock_opts(fd);
+            int32_t my_r = rank_;
+            send_all(fd, &my_r, sizeof(my_r));
+            peer_fds_[p] = fd;
+        }
+
+        if (accept_th.joinable()) accept_th.join();
+        if (listen_fd >= 0) ::close(listen_fd);
+        if (accept_err) std::rethrow_exception(accept_err);
+    }
+
+    ~TcpCommunicator() override {
+        for (int fd : peer_fds_) {
+            if (fd >= 0) ::close(fd);
+        }
+    }
+
+    int rank() const override { return rank_; }
+    int world_size() const override { return world_size_; }
+    std::string backend_name() const override { return "tcp-mesh"; }
+
+    void all_reduce_sum_f32_host(float* buf, size_t count) override {
+        if (count == 0) return;
+        std::vector<float> local(buf, buf + count);
+        std::vector<float> peer_buf(count);
+        for (int p = 0; p < world_size_; ++p) {
+            if (p == rank_) continue;
+            if (rank_ < p) {
+                send_all(peer_fds_[p], local.data(), count * sizeof(float));
+                recv_all(peer_fds_[p], peer_buf.data(), count * sizeof(float));
+            } else {
+                recv_all(peer_fds_[p], peer_buf.data(), count * sizeof(float));
+                send_all(peer_fds_[p], local.data(), count * sizeof(float));
+            }
+            for (size_t i = 0; i < count; ++i) buf[i] += peer_buf[i];
+        }
+    }
+
+    void all_reduce_sum_f32(float* buf, size_t count, cudaStream_t stream) override {
+        if (count == 0) return;
+        std::vector<float> local(count);
+        SPARK_CUDA_CHECK(cudaMemcpyAsync(local.data(), buf, count * sizeof(float), cudaMemcpyDeviceToHost, stream));
+        SPARK_CUDA_CHECK(cudaStreamSynchronize(stream));
+
+        std::vector<float> acc = local;
+        std::vector<float> peer_buf(count);
+
+        for (int p = 0; p < world_size_; ++p) {
+            if (p == rank_) continue;
+            if (rank_ < p) {
+                send_all(peer_fds_[p], local.data(), count * sizeof(float));
+                recv_all(peer_fds_[p], peer_buf.data(), count * sizeof(float));
+            } else {
+                recv_all(peer_fds_[p], peer_buf.data(), count * sizeof(float));
+                send_all(peer_fds_[p], local.data(), count * sizeof(float));
+            }
+            for (size_t i = 0; i < count; ++i) acc[i] += peer_buf[i];
+        }
+
+        SPARK_CUDA_CHECK(cudaMemcpyAsync(buf, acc.data(), count * sizeof(float), cudaMemcpyHostToDevice, stream));
+    }
+
+    void all_reduce_sum_bf16(uint16_t* buf, size_t count, cudaStream_t stream) override {
+        if (count == 0) return;
+        std::vector<uint16_t> local(count);
+        SPARK_CUDA_CHECK(cudaMemcpyAsync(local.data(), buf, count * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream));
+        SPARK_CUDA_CHECK(cudaStreamSynchronize(stream));
+
+        std::vector<float> acc(count);
+        for (size_t i = 0; i < count; ++i) acc[i] = bf16_bits_to_f32(local[i]);
+        std::vector<uint16_t> peer_buf(count);
+
+        for (int p = 0; p < world_size_; ++p) {
+            if (p == rank_) continue;
+            if (rank_ < p) {
+                send_all(peer_fds_[p], local.data(), count * sizeof(uint16_t));
+                recv_all(peer_fds_[p], peer_buf.data(), count * sizeof(uint16_t));
+            } else {
+                recv_all(peer_fds_[p], peer_buf.data(), count * sizeof(uint16_t));
+                send_all(peer_fds_[p], local.data(), count * sizeof(uint16_t));
+            }
+            for (size_t i = 0; i < count; ++i) acc[i] += bf16_bits_to_f32(peer_buf[i]);
+        }
+
+        for (size_t i = 0; i < count; ++i) local[i] = f32_to_bf16_bits(acc[i]);
+        SPARK_CUDA_CHECK(cudaMemcpyAsync(buf, local.data(), count * sizeof(uint16_t), cudaMemcpyHostToDevice, stream));
+    }
+
+    void all_gather_f32(const float* sendbuf, float* recvbuf, size_t local_count, cudaStream_t stream) override {
+        if (local_count == 0) return;
+        std::vector<float> local(local_count);
+        SPARK_CUDA_CHECK(cudaMemcpyAsync(local.data(), sendbuf, local_count * sizeof(float), cudaMemcpyDeviceToHost, stream));
+        SPARK_CUDA_CHECK(cudaStreamSynchronize(stream));
+
+        std::vector<float> gathered(local_count * world_size_);
+        std::memcpy(gathered.data() + rank_ * local_count, local.data(), local_count * sizeof(float));
+
+        for (int p = 0; p < world_size_; ++p) {
+            if (p == rank_) continue;
+            float* dst = gathered.data() + p * local_count;
+            if (rank_ < p) {
+                send_all(peer_fds_[p], local.data(), local_count * sizeof(float));
+                recv_all(peer_fds_[p], dst, local_count * sizeof(float));
+            } else {
+                recv_all(peer_fds_[p], dst, local_count * sizeof(float));
+                send_all(peer_fds_[p], local.data(), local_count * sizeof(float));
+            }
+        }
+        SPARK_CUDA_CHECK(cudaMemcpyAsync(recvbuf, gathered.data(), gathered.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
+    }
+
+    void all_gather_bytes_host(const void* sendbuf, void* recvbuf, size_t local_bytes) override {
+        if (local_bytes == 0) return;
+        const uint8_t* src = static_cast<const uint8_t*>(sendbuf);
+        uint8_t* dst_base = static_cast<uint8_t*>(recvbuf);
+        std::memcpy(dst_base + static_cast<size_t>(rank_) * local_bytes, src, local_bytes);
+        for (int p = 0; p < world_size_; ++p) {
+            if (p == rank_) continue;
+            uint8_t* dst = dst_base + static_cast<size_t>(p) * local_bytes;
+            if (rank_ < p) {
+                send_all(peer_fds_[p], src, local_bytes);
+                recv_all(peer_fds_[p], dst, local_bytes);
+            } else {
+                recv_all(peer_fds_[p], dst, local_bytes);
+                send_all(peer_fds_[p], src, local_bytes);
+            }
+        }
+    }
+
+    void broadcast_i32(int32_t* buf, size_t count, int root, cudaStream_t stream) override {
+        if (count == 0) return;
+        std::vector<int32_t> host(count);
+        if (rank_ == root) {
+            SPARK_CUDA_CHECK(cudaMemcpyAsync(host.data(), buf, count * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+            SPARK_CUDA_CHECK(cudaStreamSynchronize(stream));
+            for (int p = 0; p < world_size_; ++p) {
+                if (p == root) continue;
+                send_all(peer_fds_[p], host.data(), count * sizeof(int32_t));
+            }
+        } else {
+            recv_all(peer_fds_[root], host.data(), count * sizeof(int32_t));
+            SPARK_CUDA_CHECK(cudaMemcpyAsync(buf, host.data(), count * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        }
+    }
+
+    void broadcast_ctrl_bytes_host(void* buf, size_t bytes, int root) override {
+        if (bytes == 0) return;
+        if (root < 0 || root >= world_size_) {
+            throw std::runtime_error("Invalid broadcast root rank");
+        }
+        if (rank_ == root) {
+            for (int p = 0; p < world_size_; ++p) {
+                if (p == root) continue;
+                send_all(peer_fds_[p], buf, bytes);
+            }
+        } else {
+            recv_all_ctrl_blocking(peer_fds_[root], buf, bytes);
+        }
+    }
+
+    void barrier() override {
+        uint8_t tok = 0xA5, rx = 0;
+        for (int p = 0; p < world_size_; ++p) {
+            if (p == rank_) continue;
+            if (rank_ < p) {
+                send_all(peer_fds_[p], &tok, 1);
+                recv_all(peer_fds_[p], &rx, 1);
+            } else {
+                recv_all(peer_fds_[p], &rx, 1);
+                send_all(peer_fds_[p], &tok, 1);
+            }
+        }
+    }
+
+private:
+    int rank_ = 0;
+    int world_size_ = 1;
+    std::vector<int> peer_fds_;
+};
+
+}  // namespace
+
+std::unique_ptr<Communicator> create_tcp_communicator(const TopologyConfig& topo) {
+    return std::make_unique<TcpCommunicator>(topo);
+}
+
+}  // namespace spark
