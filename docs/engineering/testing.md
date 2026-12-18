@@ -2,7 +2,7 @@
 title: 测试与验证规范
 status: active
 owner: spark-lang
-last_reviewed: 2026-12-15
+last_reviewed: 2026-12-18
 source_of_truth: true
 applies_to:
   - engine/**
@@ -10,6 +10,12 @@ applies_to:
 ---
 
 # 测试与验证规范
+
+## 0. 架构与治理硬门禁（本地 & CI 必过）
+
+每次提交与 PR 必须先通过以下纯离线静态门禁（< 2 秒）：
+- **架构与依赖硬门禁**：`python3 scripts/arch_gate.py`（7 项硬门禁全通过，见 [ADR-0005](../adr/0005-layered-architecture-and-hard-gates.md)）。
+- **文档与 Skill 治理门禁**：`wing check --strict`（`0 Errors, 0 Warnings`）。
 
 ## 1. C++/CUDA 单元测试（`engine/tests/`）
 

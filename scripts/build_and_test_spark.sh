@@ -6,13 +6,17 @@ set -euo pipefail
 TARGET_HOST="${1:-spark-node0}"
 REMOTE_DIR="${2:-~/spark-lang}"
 
+ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+echo "[spark-lang] Running architecture & dependency hard gate..."
+python3 "${ROOT_DIR}/scripts/arch_gate.py"
+
 echo "[spark-lang] Syncing workspace to ${TARGET_HOST}:${REMOTE_DIR} ..."
 rsync -az --delete \
   --exclude '.git' \
   --exclude 'engine/build' \
   --exclude '__pycache__' \
   --exclude '.pytest_cache' \
-  "$(cd "$(dirname "$0")/.." && pwd)/" "${TARGET_HOST}:${REMOTE_DIR}/"
+  "${ROOT_DIR}/" "${TARGET_HOST}:${REMOTE_DIR}/"
 
 echo "[spark-lang] Building C++20/CUDA13 (sm_121a) engine on ${TARGET_HOST} ..."
 ssh "${TARGET_HOST}" "set -euo pipefail
