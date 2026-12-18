@@ -570,6 +570,104 @@ void launch_csa2_gpu_topk_merge(
     cudaStream_t stream,
     int sw_hist_len = -1);
 
+// ============================================================================
+// 4b. Multi-Slot Batched CSA2 KV Update, Compressor, Top-K Merge & Sparse Attn
+//     Eliminates O(C * 40) serial per-slot kernel launches & duplicate compressor
+//     weight reads in generate_batch (C=2..16 plain & DSpark verify).
+// ============================================================================
+
+struct alignas(16) BatchSwSliceDesc {
+    __nv_bfloat16* window_kv;  // [win_cap, head_dim] slot ring buffer
+    __nv_bfloat16* sw_lin;     // optional [hist_len + seqlen, head_dim] linear causal buffer (nullptr if unused)
+    int32_t tok_off;           // token row offset in kv_norm [M, head_dim]
+    int32_t seqlen;            // tokens in this slice
+    int32_t start_pos;
+    int32_t hist_len;          // >0 when sw_lin != nullptr
+};
+static_assert(sizeof(BatchSwSliceDesc) == 32, "BatchSwSliceDesc must be 32B aligned");
+
+struct alignas(16) BatchCompPoolR2Desc {
+    float* ring_kv;            // [8, head_dim] slot compressor KV ring
+    float* ring_sc;            // [8, head_dim] slot compressor gate score ring
+    int32_t tok_off;           // token row offset in raw_kv / raw_sc [M, head_dim]
+    int32_t seqlen;            // tokens in this slice (<= 8)
+    int32_t start_pos;
+    int32_t group_off;         // output group row offset in pooled_out [total_new_groups, head_dim]
+};
+static_assert(sizeof(BatchCompPoolR2Desc) == 32, "BatchCompPoolR2Desc must be 32B aligned");
+
+struct alignas(16) BatchCompGroupScatterDesc {
+    uint8_t* dst_fp4;          // &kc.comp_kv_fp4[dst_g * (head_dim / 2)]
+    uint8_t* dst_scale;        // &kc.comp_kv_scale[dst_g * (head_dim / 16)]
+    __nv_bfloat16* dst_idx_k;  // &kc.index_k[dst_g * index_head_dim] (or nullptr)
+    uint64_t reserved;
+};
+static_assert(sizeof(BatchCompGroupScatterDesc) == 32, "BatchCompGroupScatterDesc must be 32B aligned");
+
+struct alignas(16) BatchAttnTokenDesc {
+    const __nv_bfloat16* sw_kv;
+    const uint8_t* comp_kv_fp4;
+    const uint8_t* comp_kv_scale;
+    const float* idx_scores;   // [comp_len] row for this token (or nullptr)
+    const uint8_t* cand_mask;  // [comp_len] row for this token (or nullptr)
+    int32_t* topk_idxs;        // [sw_topk + comp_topk] row in slot's shared_topk_idxs_dev
+    int32_t local_s;           // 0 .. slice_seqlen - 1
+    int32_t start_pos;         // slice start_pos
+    int32_t sw_len;
+    int32_t sw_topk;
+    int32_t comp_len;
+    int32_t comp_topk;
+    int32_t sw_hist_len;       // -1 for ring buffer, >= 0 for linear [hist | cur]
+    int32_t merge_mode;        // 0 = idx_scores topk, 1 = reuse comp_topk, 2 = recent fallback
+};
+static_assert(sizeof(BatchAttnTokenDesc) == 80, "BatchAttnTokenDesc must be 80B (16B aligned)");
+
+void launch_csa2_batched_sw_kv(
+    const __nv_bfloat16* kv_norm,
+    const BatchSwSliceDesc* descs,
+    int num_slices,
+    int head_dim,
+    int win,
+    int win_cap,
+    cudaStream_t stream);
+
+void launch_csa2_batched_compressor_pool_r2(
+    const float* raw_kv,
+    const float* raw_sc,
+    const BatchCompPoolR2Desc* descs,
+    __nv_bfloat16* pooled_out,
+    int num_slices,
+    int head_dim,
+    cudaStream_t stream);
+
+void launch_csa2_batched_pack_scatter_kv(
+    const __nv_bfloat16* kv_in,
+    const __nv_bfloat16* idx_k_in,
+    const BatchCompGroupScatterDesc* descs,
+    int total_new_groups,
+    int head_dim,
+    int index_head_dim,
+    cudaStream_t stream);
+
+void launch_csa2_batched_topk_merge(
+    const BatchAttnTokenDesc* descs,
+    int total_tokens,
+    int win,
+    int ratio,
+    cudaStream_t stream);
+
+void launch_csa2_batched_sparse_attn(
+    const __nv_bfloat16* q,
+    const BatchAttnTokenDesc* descs,
+    const float* attn_sink,
+    __nv_bfloat16* out,
+    int total_tokens,
+    int n_heads,
+    int head_dim,
+    int max_total_topk,
+    float softmax_scale,
+    cudaStream_t stream);
+
 // Engram gated residual injection: x += gate * value (matching official Engram.forward exactly)
 // Optional `image_mask` [seqlen]: positions where image_mask[s] != 0 receive zero Engram contribution.
 void launch_engram_gate_inject(

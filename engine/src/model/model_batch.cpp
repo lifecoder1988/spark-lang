@@ -70,6 +70,7 @@ std::vector<float> DeepSeekV41Model::forward_batch_tokens(const std::vector<Batc
                                                           bool all_logits,
                                                           bool capture_main_hidden_dev,
                                                           std::vector<int32_t>* out_greedy_ids) {
+    batch_host_off_ = 0;
     int M = 0;
     std::vector<int> offsets(slices.size(), 0);
     std::vector<int32_t> flat_toks;
@@ -315,25 +316,8 @@ std::vector<float> DeepSeekV41Model::forward_batch_tokens(const std::vector<Batc
         kernels::launch_apply_rope_tail(kv_norm, cos_tbl, sin_tbl, pos_dev, M, 1, cfg_.head_dim, cfg_.qk_rope_head_dim, false, stream_);
         kernels::launch_act_quant_fp8_inplace(kv_norm, M, cfg_.head_dim, stream_);
 
-        // Per-slot KV update & CSA2 sparse attention
-        for (size_t si = 0; si < slices.size(); ++si) {
-            const auto& sl = slices[si];
-            int len = static_cast<int>(sl.tokens.size());
-            if (len == 0) continue;
-            int off = offsets[si];
-            SlotSwapGuard swap_guard(this, batch_slots_[sl.slot_idx]);
-            const size_t kv_slice_mark = scratch_.mark();
-            run_attention_kv_slice(
-                l,
-                x_norm + static_cast<size_t>(off) * D,
-                qr_norm + static_cast<size_t>(off) * cfg_.q_lora_rank,
-                q + static_cast<size_t>(off) * n_local_heads * cfg_.head_dim,
-                kv_norm + static_cast<size_t>(off) * cfg_.head_dim,
-                pos_dev + off,
-                attn_o + static_cast<size_t>(off) * n_local_heads * cfg_.head_dim,
-                len, sl.start_pos, n_local_heads);
-            scratch_.restore(kv_slice_mark);
-        }
+        // Batched multi-slot KV update, compressor, topk_merge & CSA2 sparse attention
+        run_attention_kv_batch(l, x_norm, qr_norm, q, kv_norm, pos_dev, attn_o, M, n_local_heads, slices, offsets);
 
         kernels::launch_apply_rope_tail(attn_o, cos_tbl, sin_tbl, pos_dev, M, n_local_heads, cfg_.head_dim, cfg_.qk_rope_head_dim, true, stream_);
         kernels::launch_act_quant_fp8_inplace(attn_o, M * n_local_heads, cfg_.head_dim, stream_);

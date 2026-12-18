@@ -1210,7 +1210,7 @@ static void dispatch_linear_impl(
                     break;
                 }
             }
-            if (M >= 2 && M <= 16 && (K % 8 == 0)) {
+            if (M >= 2 && (M <= 8 || (M <= 16 && (K % 32 != 0))) && (K % 8 == 0)) {
                 auto run_bf16_b = [&](auto m_tag, auto exact_tag) {
                     constexpr int MT = decltype(m_tag)::value;
                     constexpr bool EX = decltype(exact_tag)::value;
@@ -1224,7 +1224,7 @@ static void dispatch_linear_impl(
                 else if (M == 5) run_bf16_b(std::integral_constant<int, 5>{}, std::true_type{});
                 else if (M == 6) run_bf16_b(std::integral_constant<int, 6>{}, std::true_type{});
                 else run_bf16_b(std::integral_constant<int, 8>{}, std::false_type{});
-            } else if (M > 16 && (K % 32 == 0)) {
+            } else if (M > 8 && (K % 32 == 0)) {
                 if constexpr (std::is_same_v<OutT, float>) {
                     detail::launch_tc_batched_gemm_f32(x, weight.data, nullptr, y, M, N, K, 0, accumulate, stream);
                 } else {
@@ -1314,7 +1314,7 @@ static void dispatch_linear_impl(
                 launch_pdl(mxfp8_batched_gemv_hw16_kernel<OutT, 1, true>, grid, dim3(256), 0, stream,
                     x, static_cast<const uint8_t*>(weight.data),
                     static_cast<const uint8_t*>(weight.scale), y, M, N, K, accumulate);
-            } else if (M >= 2 && M <= 16 && (K % 16 == 0)) {
+            } else if (M >= 2 && (M <= 8 || (M <= 16 && (K % 32 != 0))) && (K % 16 == 0)) {
                 auto run_mxfp8_b = [&](auto m_tag, auto exact_tag) {
                     constexpr int MT = decltype(m_tag)::value;
                     constexpr bool EX = decltype(exact_tag)::value;
@@ -1336,7 +1336,7 @@ static void dispatch_linear_impl(
                 else if (M == 5) run_mxfp8_b(std::integral_constant<int, 5>{}, std::true_type{});
                 else if (M == 6) run_mxfp8_b(std::integral_constant<int, 6>{}, std::true_type{});
                 else run_mxfp8_b(std::integral_constant<int, 8>{}, std::false_type{});
-            } else if (M > 16 && (K % 32 == 0)) {
+            } else if (M > 8 && (K % 32 == 0)) {
                 const auto* wd = static_cast<const uint8_t*>(weight.data);
                 const auto* ws = static_cast<const uint8_t*>(weight.scale);
                 if constexpr (std::is_same_v<OutT, float>) {

@@ -88,9 +88,36 @@ DeepSeekV41Model::~DeepSeekV41Model() {
     }
     if (ev_xnorm_ready_) cudaEventDestroy(ev_xnorm_ready_);
     if (ev_shared_done_) cudaEventDestroy(ev_shared_done_);
+    if (batch_host_ring_) {
+        cudaFreeHost(batch_host_ring_);
+        batch_host_ring_ = nullptr;
+        batch_host_cap_ = 0;
+        batch_host_off_ = 0;
+    }
     if (stream_) {
         cudaStreamDestroy(stream_);
     }
+}
+
+uint8_t* DeepSeekV41Model::alloc_batch_host_staging(size_t bytes) {
+    size_t aligned = (bytes + 63ULL) & ~63ULL;
+    if (aligned == 0) aligned = 64ULL;
+    if (!batch_host_ring_ || aligned > batch_host_cap_) {
+        if (stream_) SPARK_CUDA_CHECK(cudaStreamSynchronize(stream_));
+        if (batch_host_ring_) {
+            cudaFreeHost(batch_host_ring_);
+            batch_host_ring_ = nullptr;
+        }
+        batch_host_cap_ = std::max(aligned * 2, static_cast<size_t>(512ULL * 1024));
+        SPARK_CUDA_CHECK(cudaMallocHost(reinterpret_cast<void**>(&batch_host_ring_), batch_host_cap_));
+        batch_host_off_ = 0;
+    } else if (batch_host_off_ + aligned > batch_host_cap_) {
+        if (stream_) SPARK_CUDA_CHECK(cudaStreamSynchronize(stream_));
+        batch_host_off_ = 0;
+    }
+    uint8_t* ptr = batch_host_ring_ + batch_host_off_;
+    batch_host_off_ += aligned;
+    return ptr;
 }
 
 void DeepSeekV41Model::init_buffers() {
@@ -334,6 +361,13 @@ void DeepSeekV41Model::init_buffers() {
     shared_out_f32_.allocate(sh_pre_m * D * sizeof(float));
     noise_emb_dev_.allocate(static_cast<size_t>(D) * sizeof(__nv_bfloat16));
     noise_emb_ready_ = false;
+    if (batch_host_ring_) {
+        cudaFreeHost(batch_host_ring_);
+        batch_host_ring_ = nullptr;
+    }
+    batch_host_cap_ = 512ULL * 1024;
+    SPARK_CUDA_CHECK(cudaMallocHost(reinterpret_cast<void**>(&batch_host_ring_), batch_host_cap_));
+    batch_host_off_ = 0;
     decode_ffn_graphs_.assign(cfg_.num_hidden_layers, nullptr);
     seg_attn_pre_graphs_.assign(static_cast<size_t>(cfg_.num_hidden_layers) * kMaxGraphM, nullptr);
     seg_attn_post_graphs_.assign(static_cast<size_t>(cfg_.num_hidden_layers) * kMaxGraphM, nullptr);

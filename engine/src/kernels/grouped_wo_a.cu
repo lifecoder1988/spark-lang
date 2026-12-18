@@ -336,7 +336,7 @@ void launch_grouped_wo_a_tensor(
     cudaStream_t stream) {
     if (wo_a.dtype == TensorDType::MXFP8_UE8M0) {
         int total = n_local_groups * o_lora_rank;
-        if (M >= 2 && M <= 16 && (o_lora_rank % 32 == 0) && (group_in_dim % 32 == 0)) {
+        if (M >= 2 && M <= 8 && (o_lora_rank % 32 == 0) && (group_in_dim % 32 == 0)) {
             auto run_woa_b = [&](auto m_tag, auto exact_tag) {
                 constexpr int MT = decltype(m_tag)::value;
                 constexpr bool EX = decltype(exact_tag)::value;
@@ -351,11 +351,11 @@ void launch_grouped_wo_a_tensor(
             else if (M == 5) run_woa_b(std::integral_constant<int, 5>{}, std::true_type{});
             else if (M == 6) run_woa_b(std::integral_constant<int, 6>{}, std::true_type{});
             else run_woa_b(std::integral_constant<int, 8>{}, std::false_type{});
-        } else if (M > 16 && (o_lora_rank % 64 == 0) && (group_in_dim % 32 == 0)) {
+        } else if (M > 8 && (o_lora_rank % 64 == 0) && (group_in_dim % 32 == 0)) {
             detail::launch_mxfp8_grouped_wo_a_tc(
                 o, static_cast<const uint8_t*>(wo_a.data), static_cast<const uint8_t*>(wo_a.scale),
                 out, M, n_local_groups, o_lora_rank, group_in_dim, stream);
-        } else if (M > 16 && (o_lora_rank % 32 == 0) && (group_in_dim % 32 == 0)) {
+        } else if (M > 8 && (o_lora_rank % 32 == 0) && (group_in_dim % 32 == 0)) {
             dim3 grid((total + 31) / 32, (M + 15) / 16);
             launch_pdl(grouped_wo_a_tc_mxfp8_kernel, grid, dim3(128), 0, stream,
                 o, static_cast<const uint8_t*>(wo_a.data),

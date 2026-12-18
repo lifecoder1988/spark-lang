@@ -221,6 +221,18 @@ private:
                                 int seqlen,
                                 int start_pos,
                                 int n_local_heads);
+    void run_attention_kv_batch(int layer_id,
+                                const __nv_bfloat16* x_norm,
+                                const __nv_bfloat16* qr_norm,
+                                const __nv_bfloat16* q,
+                                const __nv_bfloat16* kv_norm,
+                                const int32_t* pos_dev,
+                                __nv_bfloat16* attn_o,
+                                int total_tokens,
+                                int n_local_heads,
+                                const std::vector<BatchSlice>& slices,
+                                const std::vector<int>& offsets);
+    uint8_t* alloc_batch_host_staging(size_t bytes);
     std::vector<float> forward_batch_tokens(const std::vector<BatchSlice>& slices,
                                             bool all_logits,
                                             bool capture_main_hidden_dev,
@@ -427,8 +439,11 @@ private:
     std::unique_ptr<VisionEncoder> vision_encoder_;
     std::vector<int32_t> token_history_;
     std::vector<uint8_t> image_mask_history_;
-    // Lazy pool of independent KV states for C=2..8 continuous batching (~60 MB/slot @ 32K ctx)
+    // Lazy pool of independent KV states for C=2..16 continuous batching (~60 MB/slot @ 32K ctx)
     std::vector<SeqKVState> batch_slots_;
+    uint8_t* batch_host_ring_ = nullptr;
+    size_t batch_host_cap_ = 0;
+    size_t batch_host_off_ = 0;
 };
 
 }  // namespace spark

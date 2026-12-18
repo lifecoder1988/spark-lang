@@ -138,19 +138,18 @@ __global__ void pack_fp4_kv_kernel(
 //   - All 8 warps cooperatively load KV_TILE=8 KV rows into __shared__ memory ONCE (8x BW amortization!).
 //   - Vectorized BF16 (uint32_t / __nv_bfloat162) & FP4 (1 scale block = 16 dims per lane, 64-bit load) decode!
 //   - Zero shared-memory bank conflicts (`s_kv[r][lane + e*32]` maps lane -> bank lane).
-// Grid: (ceil(n_heads / 8), seqlen, split_k), Block: 256 threads (8 warps)
 template <int HEAD_DIM>
-__global__ void csa2_sparse_attn_splitk_kernel(
+__device__ __forceinline__ void csa2_sparse_attn_splitk_body(
     const __nv_bfloat16* __restrict__ q,
     const __nv_bfloat16* __restrict__ sw_kv,
     const uint8_t* __restrict__ comp_kv_fp4,
     const uint8_t* __restrict__ comp_kv_scale,
     const float* __restrict__ attn_sink,
-    const int32_t* __restrict__ topk_idxs,
+    const int32_t* __restrict__ idxs,
     __nv_bfloat16* __restrict__ out,
-    float* __restrict__ partial_o,    // [seqlen, n_heads, split_k, HEAD_DIM] (unused when split_k == 1)
-    float* __restrict__ partial_ml,   // [seqlen, n_heads, split_k, 2]        (unused when split_k == 1)
-    int seqlen,
+    float* __restrict__ partial_o,
+    float* __restrict__ partial_ml,
+    int s,
     int n_heads,
     int sw_len,
     int comp_len,
@@ -164,7 +163,6 @@ __global__ void csa2_sparse_attn_splitk_kernel(
     int warp_id = threadIdx.x >> 5;
     int lane    = threadIdx.x & 31;
     int h       = blockIdx.x * WARPS_PER_BLK + warp_id;
-    int s       = blockIdx.y;
     int sk      = blockIdx.z;
 
     // Partition [0, total_topk) evenly across split_k blocks
@@ -174,8 +172,6 @@ __global__ void csa2_sparse_attn_splitk_kernel(
 
     __shared__ float s_kv[KV_TILE][HEAD_DIM];
     __shared__ int32_t s_valid[KV_TILE];
-
-    const int32_t* idxs = topk_idxs + static_cast<size_t>(s) * total_topk;
 
     float q_reg[E_ITERS];
     float o_acc[E_ITERS];
@@ -195,7 +191,7 @@ __global__ void csa2_sparse_attn_splitk_kernel(
         int tile_n = min(KV_TILE, t_end - t0);
 
         if (warp_id < tile_n) {
-            int32_t kv_idx = idxs[t0 + warp_id];
+            int32_t kv_idx = idxs ? idxs[t0 + warp_id] : -1;
             if (lane == 0) s_valid[warp_id] = (kv_idx >= 0) ? 1 : 0;
             if (kv_idx >= 0) {
                 if (kv_idx < sw_len) {
@@ -297,6 +293,52 @@ __global__ void csa2_sparse_attn_splitk_kernel(
     }
 }
 
+// Grid: (ceil(n_heads / 8), seqlen, split_k), Block: 256 threads (8 warps)
+template <int HEAD_DIM>
+__global__ void csa2_sparse_attn_splitk_kernel(
+    const __nv_bfloat16* __restrict__ q,
+    const __nv_bfloat16* __restrict__ sw_kv,
+    const uint8_t* __restrict__ comp_kv_fp4,
+    const uint8_t* __restrict__ comp_kv_scale,
+    const float* __restrict__ attn_sink,
+    const int32_t* __restrict__ topk_idxs,
+    __nv_bfloat16* __restrict__ out,
+    float* __restrict__ partial_o,    // [seqlen, n_heads, split_k, HEAD_DIM] (unused when split_k == 1)
+    float* __restrict__ partial_ml,   // [seqlen, n_heads, split_k, 2]        (unused when split_k == 1)
+    int seqlen,
+    int n_heads,
+    int sw_len,
+    int comp_len,
+    int total_topk,
+    int split_k,
+    float softmax_scale) {
+    (void)seqlen;
+    const int s = blockIdx.y;
+    const int32_t* idxs = topk_idxs + static_cast<size_t>(s) * total_topk;
+    csa2_sparse_attn_splitk_body<HEAD_DIM>(
+        q, sw_kv, comp_kv_fp4, comp_kv_scale, attn_sink, idxs, out,
+        partial_o, partial_ml, s, n_heads, sw_len, comp_len, total_topk, split_k, softmax_scale);
+}
+
+template <int HEAD_DIM>
+__global__ void csa2_batched_sparse_attn_splitk_kernel(
+    const __nv_bfloat16* __restrict__ q,
+    const BatchAttnTokenDesc* __restrict__ descs,
+    const float* __restrict__ attn_sink,
+    __nv_bfloat16* __restrict__ out,
+    float* __restrict__ partial_o,
+    float* __restrict__ partial_ml,
+    int n_heads,
+    int split_k,
+    float softmax_scale) {
+    const int s = blockIdx.y;
+    const BatchAttnTokenDesc d = descs[s];
+    const int total_topk = d.sw_topk + d.comp_topk;
+    csa2_sparse_attn_splitk_body<HEAD_DIM>(
+        q, d.sw_kv, d.comp_kv_fp4, d.comp_kv_scale, attn_sink, d.topk_idxs, out,
+        partial_o, partial_ml, s, n_heads, d.sw_len, d.comp_len, total_topk, split_k, softmax_scale);
+}
+
 // Stage-2 Split-KV online softmax reduction kernel (< 5 us on GB10)
 // Grid: (n_heads, seqlen), Block: 256 threads
 template <int HEAD_DIM>
@@ -355,15 +397,15 @@ __global__ void csa2_splitk_reduce_kernel(
 }
 
 // Generic fallback for non-512 head_dim (e.g. small unit tests with head_dim=32/64)
-__global__ void csa2_sparse_attn_generic_kernel(
+__device__ __forceinline__ void csa2_sparse_attn_generic_body(
     const __nv_bfloat16* __restrict__ q,
     const __nv_bfloat16* __restrict__ sw_kv,
     const uint8_t* __restrict__ comp_kv_fp4,
     const uint8_t* __restrict__ comp_kv_scale,
     const float* __restrict__ attn_sink,
-    const int32_t* __restrict__ topk_idxs,
+    const int32_t* __restrict__ idxs,
     __nv_bfloat16* __restrict__ out,
-    int seqlen,
+    int s,
     int n_heads,
     int head_dim,
     int sw_len,
@@ -371,7 +413,6 @@ __global__ void csa2_sparse_attn_generic_kernel(
     int total_topk,
     float softmax_scale) {
     int h = blockIdx.x;
-    int s = blockIdx.y;
     int tid = threadIdx.x;
     __shared__ float s_dot[32];
     __shared__ float s_score;
@@ -387,10 +428,9 @@ __global__ void csa2_sparse_attn_generic_kernel(
 
     float m_max = -1e30f;
     float l_sum = 0.0f;
-    const int32_t* idxs = topk_idxs + static_cast<size_t>(s) * total_topk;
 
     for (int t = 0; t < total_topk; ++t) {
-        int32_t kv_idx = idxs[t];
+        int32_t kv_idx = idxs ? idxs[t] : -1;
         if (kv_idx < 0) continue;
         float partial = 0.0f;
         if (kv_idx < sw_len) {
@@ -448,6 +488,45 @@ __global__ void csa2_sparse_attn_generic_kernel(
     float scale_o = (l_fin > 0.0f) ? (alpha_s / l_fin) : 0.0f;
     __nv_bfloat16* o_ptr = out + (static_cast<size_t>(s) * n_heads + h) * head_dim;
     for (int d = tid; d < head_dim; d += blockDim.x) o_ptr[d] = __float2bfloat16(s_o[d] * scale_o);
+}
+
+__global__ void csa2_sparse_attn_generic_kernel(
+    const __nv_bfloat16* __restrict__ q,
+    const __nv_bfloat16* __restrict__ sw_kv,
+    const uint8_t* __restrict__ comp_kv_fp4,
+    const uint8_t* __restrict__ comp_kv_scale,
+    const float* __restrict__ attn_sink,
+    const int32_t* __restrict__ topk_idxs,
+    __nv_bfloat16* __restrict__ out,
+    int seqlen,
+    int n_heads,
+    int head_dim,
+    int sw_len,
+    int comp_len,
+    int total_topk,
+    float softmax_scale) {
+    (void)seqlen;
+    const int s = blockIdx.y;
+    const int32_t* idxs = topk_idxs + static_cast<size_t>(s) * total_topk;
+    csa2_sparse_attn_generic_body(
+        q, sw_kv, comp_kv_fp4, comp_kv_scale, attn_sink, idxs, out,
+        s, n_heads, head_dim, sw_len, comp_len, total_topk, softmax_scale);
+}
+
+__global__ void csa2_batched_sparse_attn_generic_kernel(
+    const __nv_bfloat16* __restrict__ q,
+    const BatchAttnTokenDesc* __restrict__ descs,
+    const float* __restrict__ attn_sink,
+    __nv_bfloat16* __restrict__ out,
+    int n_heads,
+    int head_dim,
+    float softmax_scale) {
+    const int s = blockIdx.y;
+    const BatchAttnTokenDesc d = descs[s];
+    const int total_topk = d.sw_topk + d.comp_topk;
+    csa2_sparse_attn_generic_body(
+        q, d.sw_kv, d.comp_kv_fp4, d.comp_kv_scale, attn_sink, d.topk_idxs, out,
+        s, n_heads, head_dim, d.sw_len, d.comp_len, total_topk, softmax_scale);
 }
 
 // Per-stream, CUDA-Graph-safe scratch for Split-KV FlashDecoding.
@@ -698,12 +777,11 @@ __global__ void csa2_gpu_cand_blocks_kernel(
     }
 }
 
-// 100% GPU Sliding-Window + Level-2 Top-K Sparse Indexer Merge (ascending position order, zero host sync!)
-// Grid: seqlen, Block: 256 threads
-__global__ void csa2_gpu_topk_merge_kernel(
-    const float* __restrict__ scores,
-    const uint8_t* __restrict__ cand_mask,
-    int32_t* __restrict__ out_idxs,
+__device__ __forceinline__ void csa2_topk_merge_body(
+    const float* __restrict__ sc_row,
+    const uint8_t* __restrict__ cm_row,
+    int32_t* __restrict__ dst,
+    int s,
     int start_pos,
     int win,
     int sw_len,
@@ -713,10 +791,7 @@ __global__ void csa2_gpu_topk_merge_kernel(
     int ratio,
     int mode,
     int sw_hist_len) {
-    int s = blockIdx.x;
     int tid = threadIdx.x;
-    int total_topk = sw_topk + comp_topk;
-    int32_t* dst = out_idxs + static_cast<size_t>(s) * total_topk;
 
     // 1. Write exact sliding-window prefix indices [0 .. sw_topk - 1]
     int cur_pos = start_pos + s;
@@ -748,7 +823,7 @@ __global__ void csa2_gpu_topk_merge_kernel(
     int32_t* cdst = dst + sw_topk;
 
     // Mode 2: fallback recent compressed positions (synthetic weights without indexer)
-    if (mode == 2 || !scores) {
+    if (mode == 2 || !sc_row) {
         int start_c = max(0, reach - comp_topk);
         for (int j = tid; j < comp_topk; j += 256) {
             int cidx = start_c + j;
@@ -758,8 +833,6 @@ __global__ void csa2_gpu_topk_merge_kernel(
     }
 
     // Mode 0: exact GPU top-comp_topk selection in ascending position order!
-    const float* sc_row = scores + static_cast<size_t>(s) * comp_len;
-    const uint8_t* cm_row = cand_mask ? (cand_mask + static_cast<size_t>(s) * comp_len) : nullptr;
     auto eff_score = [&](int t) -> float {
         if (t >= reach) return -1e30f;
         if (cm_row && !cm_row[t]) return -1e30f;
@@ -839,6 +912,39 @@ __global__ void csa2_gpu_topk_merge_kernel(
     for (int j = s_out_pos + tid; j < comp_topk; j += 256) {
         cdst[j] = -1;
     }
+}
+
+// 100% GPU Sliding-Window + Level-2 Top-K Sparse Indexer Merge (ascending position order, zero host sync!)
+// Grid: seqlen, Block: 256 threads
+__global__ void csa2_gpu_topk_merge_kernel(
+    const float* __restrict__ scores,
+    const uint8_t* __restrict__ cand_mask,
+    int32_t* __restrict__ out_idxs,
+    int start_pos,
+    int win,
+    int sw_len,
+    int sw_topk,
+    int comp_len,
+    int comp_topk,
+    int ratio,
+    int mode,
+    int sw_hist_len) {
+    const int s = blockIdx.x;
+    const int total_topk = sw_topk + comp_topk;
+    const float* sc_row = scores ? (scores + static_cast<size_t>(s) * comp_len) : nullptr;
+    const uint8_t* cm_row = cand_mask ? (cand_mask + static_cast<size_t>(s) * comp_len) : nullptr;
+    csa2_topk_merge_body(sc_row, cm_row, out_idxs + static_cast<size_t>(s) * total_topk,
+                         s, start_pos, win, sw_len, sw_topk, comp_len, comp_topk, ratio, mode, sw_hist_len);
+}
+
+__global__ void csa2_batched_topk_merge_kernel(
+    const BatchAttnTokenDesc* __restrict__ descs,
+    int win,
+    int ratio) {
+    const BatchAttnTokenDesc d = descs[blockIdx.x];
+    csa2_topk_merge_body(d.idx_scores, d.cand_mask, d.topk_idxs,
+                         d.local_s, d.start_pos, win, d.sw_len, d.sw_topk,
+                         d.comp_len, d.comp_topk, ratio, d.merge_mode, d.sw_hist_len);
 }
 
 // Engram gated residual injection (exact match with model.py Engram.forward lines 355-365)
@@ -1214,6 +1320,113 @@ __global__ void csa2_sparse_attn_prefill_tc_kernel(
     }
 }
 
+// Flattened-Head BF16 Tensor Core CSA2 Indexer score kernel for Decode / DSpark Verify (seqlen < 8, D = 128).
+// Flips the MMA M-dimension from seqlen (1..7) to n_local_heads (tiles of 16 heads) and preloads BN=32
+// compressed KV vectors coalesced once into b_reg[8][2] registers, eliminating the 32x uncoalesced 256B-strided
+// scalar k_idx reload bottleneck across all contexts comp_len >= 1!
+// Grid: ((comp_len + 31) / 32, 1), Block: 128 threads (4 warps x 8 KV cols = BN=32).
+__global__ void csa2_indexer_scores_decode_tc_kernel(
+    const __nv_bfloat16* __restrict__ q_idx,
+    const __nv_bfloat16* __restrict__ k_idx,
+    const __nv_bfloat16* __restrict__ weights,
+    float* __restrict__ scores_out,
+    int seqlen,
+    int comp_len,
+    int n_local_heads,
+    float head_weight_scale) {
+    constexpr int BN = 32, BH = 16, D = 128, D_STR = 136;
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;   // 0..3
+    const int lane = tid & 31;
+    const int grp = lane >> 2;  // 0..7
+    const int t4 = lane & 3;    // 0..3
+    const int tb = blockIdx.x * BN;
+
+    __shared__ __align__(16) __nv_bfloat16 s_k[BN][D_STR];
+    __shared__ __align__(16) __nv_bfloat16 s_q[BH][D_STR];
+    __shared__ float s_w[BH];
+
+    // 1. Coalesced 128-bit load of K[tb..tb+31, 0..127] once per CTA (32 * 16 = 512 uint4 -> 4 per thread)
+    #pragma unroll
+    for (int i = tid; i < 512; i += 128) {
+        const int lt = i >> 4;
+        const int d8 = (i & 15) * 8;
+        const int gt = tb + lt;
+        *reinterpret_cast<uint4*>(&s_k[lt][d8]) = (gt < comp_len)
+            ? __ldg(reinterpret_cast<const uint4*>(k_idx + static_cast<size_t>(gt) * D + d8))
+            : make_uint4(0, 0, 0, 0);
+    }
+    __syncthreads();
+
+    // Preload this warp's 8 KV rows x 128 BF16 dims directly into registers for reuse across all s & h0!
+    uint32_t b_reg[8][2];
+    const int nr = wid * 8 + grp;
+    #pragma unroll
+    for (int ks = 0; ks < 8; ++ks) {
+        const int k0 = ks * 16;
+        b_reg[ks][0] = *reinterpret_cast<const uint32_t*>(&s_k[nr][k0 + t4 * 2]);
+        b_reg[ks][1] = *reinterpret_cast<const uint32_t*>(&s_k[nr][k0 + t4 * 2 + 8]);
+    }
+
+    // 2. Sweep s in [0, seqlen) and head tiles h0 in [0, n_local_heads) step 16
+    for (int s = 0; s < seqlen; ++s) {
+        float s_tot0 = 0.0f;
+        float s_tot1 = 0.0f;
+        for (int h0 = 0; h0 < n_local_heads; h0 += BH) {
+            // Load Q[s, h0..h0+15, 0..127] (16 * 16 = 256 uint4 -> 2 per thread) + 16 head weights
+            #pragma unroll
+            for (int i = tid; i < 256; i += 128) {
+                const int lh = i >> 4;
+                const int d8 = (i & 15) * 8;
+                const int gh = h0 + lh;
+                *reinterpret_cast<uint4*>(&s_q[lh][d8]) = (gh < n_local_heads)
+                    ? __ldg(reinterpret_cast<const uint4*>(q_idx + (static_cast<size_t>(s) * n_local_heads + gh) * D + d8))
+                    : make_uint4(0, 0, 0, 0);
+            }
+            if (tid < BH) {
+                const int gh = h0 + tid;
+                s_w[tid] = (gh < n_local_heads)
+                    ? (__bfloat162float(__ldg(weights + static_cast<size_t>(s) * n_local_heads + gh)) * head_weight_scale)
+                    : 0.0f;
+            }
+            __syncthreads();
+
+            float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+            #pragma unroll
+            for (int ks = 0; ks < 8; ++ks) {
+                const int k0 = ks * 16;
+                const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&s_q[grp][k0 + t4 * 2]);
+                const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&s_q[grp + 8][k0 + t4 * 2]);
+                const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&s_q[grp][k0 + t4 * 2 + 8]);
+                const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&s_q[grp + 8][k0 + t4 * 2 + 8]);
+                csa2_mma_m16n8k16_bf16(d0, d1, d2, d3, a0, a1, a2, a3, b_reg[ks][0], b_reg[ks][1]);
+            }
+
+            const float w0 = s_w[grp];
+            const float w1 = s_w[grp + 8];
+            if (d0 > 0.0f) s_tot0 = fmaf(d0, w0, s_tot0);
+            if (d2 > 0.0f) s_tot0 = fmaf(d2, w1, s_tot0);
+            if (d1 > 0.0f) s_tot1 = fmaf(d1, w0, s_tot1);
+            if (d3 > 0.0f) s_tot1 = fmaf(d3, w1, s_tot1);
+            __syncthreads();
+        }
+
+        // Reduce across grp = 0..7 (lanes with identical t4 hold the same 2 KV columns gt0, gt0+1)
+        s_tot0 += __shfl_xor_sync(0xffffffff, s_tot0, 4);
+        s_tot1 += __shfl_xor_sync(0xffffffff, s_tot1, 4);
+        s_tot0 += __shfl_xor_sync(0xffffffff, s_tot0, 8);
+        s_tot1 += __shfl_xor_sync(0xffffffff, s_tot1, 8);
+        s_tot0 += __shfl_xor_sync(0xffffffff, s_tot0, 16);
+        s_tot1 += __shfl_xor_sync(0xffffffff, s_tot1, 16);
+
+        if (grp == 0) {
+            const int gt0 = tb + wid * 8 + t4 * 2;
+            if (gt0 < comp_len)     scores_out[static_cast<size_t>(s) * comp_len + gt0]     = s_tot0;
+            if (gt0 + 1 < comp_len) scores_out[static_cast<size_t>(s) * comp_len + gt0 + 1] = s_tot1;
+        }
+    }
+}
+
 // High-throughput BF16 Tensor Core CSA2 Indexer score kernel (BM=32, BN=64, index_head_dim=128).
 // Loads s_k[64][128] (16 KB) once and shares it across all n_local_heads (20x+ faster than scalar kernel!).
 // Grid: ((comp_len + 63) / 64, (seqlen + 31) / 32), Block: 256 threads (WM=2, WN=4 -> 16x16 per warp).
@@ -1347,7 +1560,7 @@ void launch_csa2_sparse_attn(
             }
         }
         int split_k = (total_topk >= 128)
-                          ? ((seqlen <= 2) ? 16 : (seqlen <= 4) ? 8 : (seqlen <= 8) ? 4 : 1)
+                          ? ((seqlen <= 2) ? 16 : (seqlen <= 4) ? 8 : (seqlen <= 15) ? 4 : 1)
                           : 1;
         float* partial_o = nullptr;
         float* partial_ml = nullptr;
@@ -1392,11 +1605,19 @@ void launch_csa2_indexer_scores(
     float head_weight_scale,
     cudaStream_t stream) {
     if (seqlen <= 0 || comp_len <= 0) return;
-    if (seqlen >= 8 && comp_len >= 16 && index_head_dim == 128) {
-        dim3 grid((comp_len + 63) / 64, (seqlen + 31) / 32);
-        csa2_indexer_scores_tc_kernel<<<grid, 256, 0, stream>>>(
-            q_idx, k_idx, weights, scores_out, seqlen, comp_len, n_local_heads, head_weight_scale);
-        return;
+    if (index_head_dim == 128) {
+        if (seqlen < 8) {
+            dim3 grid((comp_len + 31) / 32, 1);
+            csa2_indexer_scores_decode_tc_kernel<<<grid, 128, 0, stream>>>(
+                q_idx, k_idx, weights, scores_out, seqlen, comp_len, n_local_heads, head_weight_scale);
+            return;
+        }
+        if (comp_len >= 16) {
+            dim3 grid((comp_len + 63) / 64, (seqlen + 31) / 32);
+            csa2_indexer_scores_tc_kernel<<<grid, 256, 0, stream>>>(
+                q_idx, k_idx, weights, scores_out, seqlen, comp_len, n_local_heads, head_weight_scale);
+            return;
+        }
     }
     dim3 grid((comp_len + 63) / 64, seqlen);
     csa2_indexer_scores_kernel<<<grid, 64, 0, stream>>>(
@@ -1563,6 +1784,245 @@ void launch_engram_gate_inject(
     if (seqlen <= 0 || hc_mult <= 0 || dim <= 0) return;
     dim3 grid(hc_mult, seqlen);
     engram_gate_inject_kernel<<<grid, 256, 0, stream>>>(x, kv, q_w, k_w, image_mask, seqlen, hc_mult, dim, eps);
+}
+
+// ============================================================================
+// Multi-Slot Batched CSA2 KV Update, Compressor, Top-K Merge & Sparse Attention
+// ============================================================================
+
+__global__ void csa2_batched_sw_kv_kernel(
+    const __nv_bfloat16* __restrict__ kv_norm,
+    const BatchSwSliceDesc* __restrict__ descs,
+    int head_dim,
+    int win,
+    int win_cap) {
+    const int si = blockIdx.x;
+    const int tid = threadIdx.x;
+    const BatchSwSliceDesc d = descs[si];
+    if (d.seqlen <= 0 || !d.window_kv) return;
+
+    const __nv_bfloat16* src_kv = kv_norm + static_cast<size_t>(d.tok_off) * head_dim;
+
+    if (d.start_pos == 0) {
+        if (d.seqlen <= win_cap) {
+            const size_t n = static_cast<size_t>(d.seqlen) * head_dim;
+            for (size_t i = tid; i < n; i += blockDim.x) d.window_kv[i] = src_kv[i];
+        } else {
+            const int write_start = d.seqlen - win;
+            for (int r = 0; r < win; ++r) {
+                const int dst_slot = (write_start + r) % win_cap;
+                const __nv_bfloat16* sr = src_kv + static_cast<size_t>(write_start + r) * head_dim;
+                __nv_bfloat16* dr = d.window_kv + static_cast<size_t>(dst_slot) * head_dim;
+                for (int c = tid; c < head_dim; c += blockDim.x) dr[c] = sr[c];
+            }
+        }
+        return;
+    }
+
+    if (d.seqlen == 1) {
+        const int slot = d.start_pos % win_cap;
+        __nv_bfloat16* dst = d.window_kv + static_cast<size_t>(slot) * head_dim;
+        if ((head_dim & 7) == 0) {
+            const int n_u4 = head_dim >> 3;
+            const uint4* su4 = reinterpret_cast<const uint4*>(src_kv);
+            uint4* du4 = reinterpret_cast<uint4*>(dst);
+            for (int i = tid; i < n_u4; i += blockDim.x) du4[i] = su4[i];
+        } else {
+            for (int c = tid; c < head_dim; c += blockDim.x) dst[c] = src_kv[c];
+        }
+        return;
+    }
+
+    if (d.sw_lin) {
+        for (int r = 0; r < d.hist_len; ++r) {
+            const int src_slot = (d.start_pos - d.hist_len + r) % win_cap;
+            const __nv_bfloat16* sr = d.window_kv + static_cast<size_t>(src_slot) * head_dim;
+            __nv_bfloat16* dr = d.sw_lin + static_cast<size_t>(r) * head_dim;
+            for (int c = tid; c < head_dim; c += blockDim.x) dr[c] = sr[c];
+        }
+        for (int r = 0; r < d.seqlen; ++r) {
+            const __nv_bfloat16* sr = src_kv + static_cast<size_t>(r) * head_dim;
+            __nv_bfloat16* dr = d.sw_lin + static_cast<size_t>(d.hist_len + r) * head_dim;
+            for (int c = tid; c < head_dim; c += blockDim.x) dr[c] = sr[c];
+        }
+    }
+    __syncthreads();
+
+    const int write_start = max(0, d.seqlen - win);
+    const int write_n = d.seqlen - write_start;
+    for (int r = 0; r < write_n; ++r) {
+        const int dst_slot = (d.start_pos + write_start + r) % win_cap;
+        const __nv_bfloat16* sr = src_kv + static_cast<size_t>(write_start + r) * head_dim;
+        __nv_bfloat16* dr = d.window_kv + static_cast<size_t>(dst_slot) * head_dim;
+        for (int c = tid; c < head_dim; c += blockDim.x) dr[c] = sr[c];
+    }
+}
+
+__global__ void csa2_batched_compressor_pool_r2_kernel(
+    const float* __restrict__ raw_kv,
+    const float* __restrict__ raw_sc,
+    const BatchCompPoolR2Desc* __restrict__ descs,
+    __nv_bfloat16* __restrict__ pooled_out,
+    int head_dim) {
+    const int d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= head_dim) return;
+    const BatchCompPoolR2Desc desc = descs[blockIdx.y];
+    if (!desc.ring_kv || !desc.ring_sc || desc.seqlen <= 0) return;
+
+    int out_g = desc.group_off;
+    for (int s = 0; s < desc.seqlen; ++s) {
+        const int gpos = desc.start_pos + s;
+        const int cur_slot = gpos & 7;
+        const float kv_v = raw_kv[static_cast<size_t>(desc.tok_off + s) * head_dim + d];
+        const float sc_v = raw_sc[static_cast<size_t>(desc.tok_off + s) * head_dim + d];
+        desc.ring_kv[cur_slot * head_dim + d] = kv_v;
+        desc.ring_sc[cur_slot * head_dim + d] = sc_v;
+        if ((gpos & 1) == 1) {
+            const int prev_slot = (gpos - 1) & 7;
+            const float kv0 = desc.ring_kv[prev_slot * head_dim + d];
+            const float sc0 = desc.ring_sc[prev_slot * head_dim + d];
+            const float mx = fmaxf(sc0, sc_v);
+            const float e0 = expf(sc0 - mx);
+            const float e1 = expf(sc_v - mx);
+            const float denom = fmaxf(e0 + e1, 1e-30f);
+            pooled_out[static_cast<size_t>(out_g) * head_dim + d] =
+                __float2bfloat16((e0 * kv0 + e1 * kv_v) / denom);
+            ++out_g;
+        }
+    }
+}
+
+__global__ void csa2_batched_pack_scatter_kv_kernel(
+    const __nv_bfloat16* __restrict__ kv_in,
+    const __nv_bfloat16* __restrict__ idx_k_in,
+    const BatchCompGroupScatterDesc* __restrict__ descs,
+    int head_dim,
+    int index_head_dim) {
+    const int g = blockIdx.x;
+    const int tid = threadIdx.x;
+    const BatchCompGroupScatterDesc desc = descs[g];
+    const int n_blks = head_dim >> 4;
+    const __nv_bfloat16* row_in = kv_in + static_cast<size_t>(g) * head_dim;
+
+    for (int b = tid; b < n_blks; b += blockDim.x) {
+        const __nv_bfloat16* src = row_in + b * 16;
+        float amax = 6.0f * (1.0f / 512.0f);
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            amax = fmaxf(amax, fabsf(__bfloat162float(src[i])));
+        }
+        const uint8_t sc_raw = f32_to_fp8_e4m3(amax / 6.0f);
+        const float sc = fp8_e4m3_to_f32(sc_raw);
+        const float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+        desc.dst_scale[b] = sc_raw;
+        uint8_t* dst = desc.dst_fp4 + b * 8;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const uint8_t lo = f32_to_e2m1_nibble(fminf(fmaxf(__bfloat162float(src[2 * i]) * inv, -6.0f), 6.0f));
+            const uint8_t hi = f32_to_e2m1_nibble(fminf(fmaxf(__bfloat162float(src[2 * i + 1]) * inv, -6.0f), 6.0f));
+            dst[i] = static_cast<uint8_t>(lo | (hi << 4));
+        }
+    }
+
+    if (idx_k_in && desc.dst_idx_k) {
+        const __nv_bfloat16* ik_src = idx_k_in + static_cast<size_t>(g) * index_head_dim;
+        for (int d = tid; d < index_head_dim; d += blockDim.x) {
+            desc.dst_idx_k[d] = ik_src[d];
+        }
+    }
+}
+
+void launch_csa2_batched_sw_kv(
+    const __nv_bfloat16* kv_norm,
+    const BatchSwSliceDesc* descs,
+    int num_slices,
+    int head_dim,
+    int win,
+    int win_cap,
+    cudaStream_t stream) {
+    if (num_slices <= 0 || head_dim <= 0) return;
+    csa2_batched_sw_kv_kernel<<<num_slices, 256, 0, stream>>>(
+        kv_norm, descs, head_dim, win, win_cap);
+}
+
+void launch_csa2_batched_compressor_pool_r2(
+    const float* raw_kv,
+    const float* raw_sc,
+    const BatchCompPoolR2Desc* descs,
+    __nv_bfloat16* pooled_out,
+    int num_slices,
+    int head_dim,
+    cudaStream_t stream) {
+    if (num_slices <= 0 || head_dim <= 0) return;
+    dim3 grid((head_dim + 255) / 256, num_slices);
+    csa2_batched_compressor_pool_r2_kernel<<<grid, 256, 0, stream>>>(
+        raw_kv, raw_sc, descs, pooled_out, head_dim);
+}
+
+void launch_csa2_batched_pack_scatter_kv(
+    const __nv_bfloat16* kv_in,
+    const __nv_bfloat16* idx_k_in,
+    const BatchCompGroupScatterDesc* descs,
+    int total_new_groups,
+    int head_dim,
+    int index_head_dim,
+    cudaStream_t stream) {
+    if (total_new_groups <= 0 || head_dim < 16) return;
+    csa2_batched_pack_scatter_kv_kernel<<<total_new_groups, 256, 0, stream>>>(
+        kv_in, idx_k_in, descs, head_dim, index_head_dim);
+}
+
+void launch_csa2_batched_topk_merge(
+    const BatchAttnTokenDesc* descs,
+    int total_tokens,
+    int win,
+    int ratio,
+    cudaStream_t stream) {
+    if (total_tokens <= 0) return;
+    csa2_batched_topk_merge_kernel<<<total_tokens, 256, 0, stream>>>(descs, win, ratio);
+}
+
+void launch_csa2_batched_sparse_attn(
+    const __nv_bfloat16* q,
+    const BatchAttnTokenDesc* descs,
+    const float* attn_sink,
+    __nv_bfloat16* out,
+    int total_tokens,
+    int n_heads,
+    int head_dim,
+    int max_total_topk,
+    float softmax_scale,
+    cudaStream_t stream) {
+    if (total_tokens <= 0 || n_heads <= 0) return;
+    if (head_dim == 512) {
+        int split_k = (max_total_topk >= 128)
+                          ? ((total_tokens <= 2) ? 16 : (total_tokens <= 4) ? 8 : (total_tokens <= 16) ? 4 : 2)
+                          : 1;
+        float* partial_o = nullptr;
+        float* partial_ml = nullptr;
+        if (split_k > 1) {
+            if (!g_splitk_scratch.acquire(static_cast<size_t>(total_tokens) * n_heads * split_k, 512,
+                                          stream, partial_o, partial_ml)) {
+                split_k = 1;
+            }
+        }
+        dim3 grid((n_heads + 7) / 8, total_tokens, split_k);
+        csa2_batched_sparse_attn_splitk_kernel<512><<<grid, 256, 0, stream>>>(
+            q, descs, attn_sink, out, partial_o, partial_ml,
+            n_heads, split_k, softmax_scale);
+        if (split_k > 1) {
+            dim3 rgrid(n_heads, total_tokens);
+            csa2_splitk_reduce_kernel<512><<<rgrid, 256, 0, stream>>>(
+                partial_o, partial_ml, attn_sink, out, n_heads, split_k);
+        }
+        return;
+    }
+    if (head_dim <= 0 || head_dim > 512) {
+        throw std::invalid_argument("launch_csa2_batched_sparse_attn: unsupported head_dim=" + std::to_string(head_dim));
+    }
+    dim3 grid(n_heads, total_tokens);
+    csa2_batched_sparse_attn_generic_kernel<<<grid, 256, 0, stream>>>(
+        q, descs, attn_sink, out, n_heads, head_dim, softmax_scale);
 }
 
 }  // namespace kernels

@@ -361,6 +361,397 @@ void DeepSeekV41Model::run_attention_kv_slice(int layer_id,
     prof_mark(prof_.attn_csa2_ms, tp);
 }
 
+void DeepSeekV41Model::run_attention_kv_batch(int layer_id,
+                                              const __nv_bfloat16* x_norm,
+                                              const __nv_bfloat16* qr_norm,
+                                              const __nv_bfloat16* q,
+                                              const __nv_bfloat16* kv_norm,
+                                              const int32_t* pos_dev,
+                                              __nv_bfloat16* attn_o,
+                                              int total_tokens,
+                                              int n_local_heads,
+                                              const std::vector<BatchSlice>& slices,
+                                              const std::vector<int>& offsets) {
+    if (total_tokens <= 0 || slices.empty()) return;
+
+    const int D = cfg_.hidden_size;
+    const int ratio = cfg_.compress_ratio(layer_id);
+    const bool is_kv_src = (ratio > 0 && cfg_.is_kv_source(layer_id));
+
+    bool can_batch = (cfg_.head_dim > 0 && cfg_.head_dim <= 512 &&
+                      (ratio == 0 || ratio == 1 || ratio == 2) &&
+                      (!is_kv_src || (cfg_.head_dim >= 16 && (cfg_.head_dim % 16 == 0))) &&
+                      offsets.size() == slices.size());
+    int n_active = 0;
+    int check_cursor = 0;
+    uint64_t seen_slots_lo = 0ULL;
+    for (size_t si = 0; si < slices.size() && can_batch; ++si) {
+        const auto& sl = slices[si];
+        const int len = static_cast<int>(sl.tokens.size());
+        if (len <= 0) continue;
+        if (offsets[si] != check_cursor ||
+            sl.slot_idx < 0 || sl.slot_idx >= static_cast<int>(batch_slots_.size()) ||
+            sl.slot_idx >= 64 || ((seen_slots_lo >> sl.slot_idx) & 1ULL) != 0ULL) {
+            can_batch = false;
+            break;
+        }
+        seen_slots_lo |= (1ULL << sl.slot_idx);
+        if (is_kv_src && ratio == 2) {
+            if (len > 7 || batch_slots_[sl.slot_idx].kv_caches[layer_id].comp_kv_ring_dev.bytes() == 0) {
+                can_batch = false;
+                break;
+            }
+        }
+        check_cursor += len;
+        ++n_active;
+    }
+    if (check_cursor != total_tokens || n_active <= 0) can_batch = false;
+
+    if (!can_batch) {
+        for (size_t si = 0; si < slices.size(); ++si) {
+            const auto& sl = slices[si];
+            const int len = static_cast<int>(sl.tokens.size());
+            if (len == 0) continue;
+            const int off = offsets[si];
+            SlotSwapGuard swap_guard(this, batch_slots_[sl.slot_idx]);
+            const size_t kv_slice_mark = scratch_.mark();
+            run_attention_kv_slice(
+                layer_id,
+                x_norm + static_cast<size_t>(off) * D,
+                qr_norm + static_cast<size_t>(off) * cfg_.q_lora_rank,
+                q + static_cast<size_t>(off) * n_local_heads * cfg_.head_dim,
+                kv_norm + static_cast<size_t>(off) * cfg_.head_dim,
+                pos_dev + off,
+                attn_o + static_cast<size_t>(off) * n_local_heads * cfg_.head_dim,
+                len, sl.start_pos, n_local_heads);
+            scratch_.restore(kv_slice_mark);
+        }
+        return;
+    }
+
+    const size_t batch_mark = scratch_.mark();
+    const std::string pfx = "layers." + std::to_string(layer_id) + ".attn.";
+    const int win = cfg_.sliding_window;
+    const int win_cap = window_ring_cap();
+    const float* cos_tbl = (ratio > 0) ? rope_cos_comp_.as<float>() : rope_cos_sw_.as<float>();
+    const float* sin_tbl = (ratio > 0) ? rope_sin_comp_.as<float>() : rope_sin_sw_.as<float>();
+
+    // 1. Batched KV-source Compressor across all active slots (reads compressor weights ONCE at M = total_tokens!)
+    if (is_kv_src) {
+        for (const auto& sl : slices) {
+            if (sl.tokens.empty()) continue;
+            auto& slot = batch_slots_[sl.slot_idx];
+            slot.active_kv_source_layer = layer_id;
+            slot.shared_topk_seqlen = 0;
+            slot.shared_topk_comp_k = 0;
+        }
+        const auto* comp_wkv = weights_->find(pfx + "compressor.wkv.weight");
+        if (comp_wkv) {
+            int total_new_groups = 0;
+            for (const auto& sl : slices) {
+                const int len = static_cast<int>(sl.tokens.size());
+                if (len <= 0) continue;
+                total_new_groups += (ratio == 1) ? len : (((sl.start_pos + len) / 2) - (sl.start_pos / 2));
+            }
+
+            __nv_bfloat16* comp_lat_all = nullptr;
+            if (ratio == 1) {
+                comp_lat_all = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(total_tokens) * cfg_.head_dim);
+                kernels::launch_linear(x_norm, *comp_wkv, comp_lat_all, total_tokens, cfg_.head_dim, D, false, stream_);
+            } else {
+                auto* raw_kv = scratch_.alloc<float>(static_cast<size_t>(total_tokens) * cfg_.head_dim);
+                auto* raw_sc = scratch_.alloc<float>(static_cast<size_t>(total_tokens) * cfg_.head_dim);
+                kernels::launch_linear_f32_out(x_norm, *comp_wkv, raw_kv, total_tokens, cfg_.head_dim, D, false, stream_);
+                kernels::launch_linear_f32_out(x_norm, weights_->get(pfx + "compressor.wgate.weight"), raw_sc,
+                                               total_tokens, cfg_.head_dim, D, false, stream_);
+                if (total_new_groups > 0) {
+                    comp_lat_all = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(total_new_groups) * cfg_.head_dim);
+                }
+                const size_t pool_bytes = static_cast<size_t>(n_active) * sizeof(kernels::BatchCompPoolR2Desc);
+                auto* h_pool = reinterpret_cast<kernels::BatchCompPoolR2Desc*>(alloc_batch_host_staging(pool_bytes));
+                auto* d_pool = scratch_.alloc<kernels::BatchCompPoolR2Desc>(n_active);
+                int ai = 0;
+                int g_off = 0;
+                for (size_t si = 0; si < slices.size(); ++si) {
+                    const auto& sl = slices[si];
+                    const int len = static_cast<int>(sl.tokens.size());
+                    if (len <= 0) continue;
+                    auto& kc = batch_slots_[sl.slot_idx].kv_caches[layer_id];
+                    const int ng = ((sl.start_pos + len) / 2) - (sl.start_pos / 2);
+                    h_pool[ai++] = kernels::BatchCompPoolR2Desc{
+                        kc.comp_kv_ring_dev.as<float>(),
+                        kc.comp_score_ring_dev.as<float>(),
+                        offsets[si], len, sl.start_pos, g_off};
+                    g_off += ng;
+                }
+                SPARK_CUDA_CHECK(cudaMemcpyAsync(d_pool, h_pool, pool_bytes, cudaMemcpyHostToDevice, stream_));
+                kernels::launch_csa2_batched_compressor_pool_r2(
+                    raw_kv, raw_sc, d_pool, comp_lat_all, n_active, cfg_.head_dim, stream_);
+            }
+
+            if (total_new_groups > 0) {
+                const auto* idx_wk = weights_->find(pfx + "indexer.wk.weight");
+                const size_t sdesc_bytes = static_cast<size_t>(total_new_groups) * sizeof(kernels::BatchCompGroupScatterDesc);
+                const size_t gpos_bytes = static_cast<size_t>(total_new_groups) * sizeof(int32_t);
+                uint8_t* h_cg = alloc_batch_host_staging(sdesc_bytes + gpos_bytes);
+                uint8_t* d_cg = scratch_.alloc<uint8_t>(sdesc_bytes + gpos_bytes);
+                auto* h_sdesc = reinterpret_cast<kernels::BatchCompGroupScatterDesc*>(h_cg);
+                auto* h_gpos = reinterpret_cast<int32_t*>(h_cg + sdesc_bytes);
+                auto* d_sdesc = reinterpret_cast<kernels::BatchCompGroupScatterDesc*>(d_cg);
+                auto* d_gpos = reinterpret_cast<int32_t*>(d_cg + sdesc_bytes);
+
+                int g_cur = 0;
+                for (const auto& sl : slices) {
+                    const int len = static_cast<int>(sl.tokens.size());
+                    if (len <= 0) continue;
+                    auto& kc = batch_slots_[sl.slot_idx].kv_caches[layer_id];
+                    const int ng = (ratio == 1) ? len : (((sl.start_pos + len) / 2) - (sl.start_pos / 2));
+                    const int base_g = kc.comp_len;
+                    for (int g = 0; g < ng; ++g) {
+                        const int dst_g = base_g + g;
+                        h_gpos[g_cur] = dst_g * ratio;
+                        h_sdesc[g_cur] = kernels::BatchCompGroupScatterDesc{
+                            kc.comp_kv_fp4.as<uint8_t>() + static_cast<size_t>(dst_g) * (cfg_.head_dim / 2),
+                            kc.comp_kv_scale.as<uint8_t>() + static_cast<size_t>(dst_g) * (cfg_.head_dim / 16),
+                            idx_wk ? (kc.index_k.as<__nv_bfloat16>() + static_cast<size_t>(dst_g) * cfg_.index_head_dim) : nullptr,
+                            0ULL};
+                        ++g_cur;
+                    }
+                    kc.comp_len += ng;
+                }
+                SPARK_CUDA_CHECK(cudaMemcpyAsync(d_cg, h_cg, sdesc_bytes + gpos_bytes, cudaMemcpyHostToDevice, stream_));
+
+                const auto& cnorm = weights_->get(pfx + "compressor.norm.weight");
+                auto* lat_norm = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(total_new_groups) * cfg_.head_dim);
+                kernels::launch_rmsnorm(
+                    comp_lat_all,
+                    cnorm.dtype == TensorDType::BF16 ? static_cast<const __nv_bfloat16*>(cnorm.data) : nullptr,
+                    cnorm.dtype == TensorDType::FP32 ? static_cast<const float*>(cnorm.data) : nullptr,
+                    lat_norm, total_new_groups, cfg_.head_dim, cfg_.rms_norm_eps, stream_);
+
+                __nv_bfloat16* idx_k_norm = nullptr;
+                if (idx_wk) {
+                    auto* idx_k_raw = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(total_new_groups) * cfg_.index_head_dim);
+                    idx_k_norm = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(total_new_groups) * cfg_.index_head_dim);
+                    kernels::launch_linear(lat_norm, *idx_wk, idx_k_raw, total_new_groups, cfg_.index_head_dim, cfg_.head_dim, false, stream_);
+                    const auto& ikn = weights_->get(pfx + "indexer.k_norm.weight");
+                    kernels::launch_rmsnorm(
+                        idx_k_raw,
+                        ikn.dtype == TensorDType::BF16 ? static_cast<const __nv_bfloat16*>(ikn.data) : nullptr,
+                        ikn.dtype == TensorDType::FP32 ? static_cast<const float*>(ikn.data) : nullptr,
+                        idx_k_norm, total_new_groups, cfg_.index_head_dim, cfg_.rms_norm_eps, stream_);
+                    kernels::launch_apply_rope_tail(idx_k_norm, cos_tbl, sin_tbl, d_gpos, total_new_groups, 1,
+                                                    cfg_.index_head_dim, cfg_.qk_rope_head_dim, false, stream_);
+                    kernels::launch_act_quant_fp4_inplace(idx_k_norm, total_new_groups, cfg_.index_head_dim, 32, false, stream_);
+                }
+
+                kernels::launch_apply_rope_tail(lat_norm, cos_tbl, sin_tbl, d_gpos, total_new_groups, 1,
+                                                cfg_.head_dim, cfg_.qk_rope_head_dim, false, stream_);
+                kernels::launch_csa2_batched_pack_scatter_kv(
+                    lat_norm, idx_k_norm, d_sdesc, total_new_groups, cfg_.head_dim, cfg_.index_head_dim, stream_);
+            }
+        }
+    }
+
+    // 2. Optional Batched Sparse Indexer (when any slot has comp_len > index_topk on an index_source layer)
+    const auto* idx_wqb = (ratio > 0 && cfg_.is_index_source(layer_id)) ? weights_->find(pfx + "indexer.wq_b.weight") : nullptr;
+    const auto* idx_wp  = (ratio > 0 && cfg_.is_index_source(layer_id)) ? weights_->find(pfx + "indexer.weights_proj.weight") : nullptr;
+    const int cand_cap = (cfg_.candidate_block_size > 0 && cfg_.candidate_topk_blocks > 0)
+                             ? (cfg_.candidate_block_size * cfg_.candidate_topk_blocks)
+                             : INT32_MAX;
+
+    size_t total_idx_sc_elems = 0;
+    if (idx_wqb && idx_wp) {
+        for (const auto& sl : slices) {
+            const int len = static_cast<int>(sl.tokens.size());
+            if (len <= 0) continue;
+            const auto& slot = batch_slots_[sl.slot_idx];
+            if (slot.active_kv_source_layer >= 0) {
+                const int cl = slot.kv_caches[slot.active_kv_source_layer].comp_len;
+                if (cl > cfg_.index_topk || cl > cand_cap) {
+                    total_idx_sc_elems += static_cast<size_t>(len) * cl;
+                }
+            }
+        }
+    }
+
+    float* idx_sc_cat = nullptr;
+    if (total_idx_sc_elems > 0) {
+        const int n_idx_local_h = static_cast<int>(idx_wp->shape[0]);
+        auto* idx_q_all = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(total_tokens) * n_idx_local_h * cfg_.index_head_dim);
+        auto* idx_w_all = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(total_tokens) * n_idx_local_h);
+        idx_sc_cat = scratch_.alloc<float>(total_idx_sc_elems);
+
+        kernels::launch_linear(qr_norm, *idx_wqb, idx_q_all, total_tokens, n_idx_local_h * cfg_.index_head_dim, cfg_.q_lora_rank, false, stream_);
+        kernels::launch_apply_rope_tail(idx_q_all, cos_tbl, sin_tbl, pos_dev, total_tokens, n_idx_local_h,
+                                        cfg_.index_head_dim, cfg_.qk_rope_head_dim, false, stream_);
+        kernels::launch_act_quant_fp4_inplace(idx_q_all, total_tokens * n_idx_local_h, cfg_.index_head_dim, 32, false, stream_);
+        kernels::launch_linear(x_norm, *idx_wp, idx_w_all, total_tokens, n_idx_local_h, D, false, stream_);
+
+        const float hw_scale = 1.0f / (std::sqrt(static_cast<float>(cfg_.index_head_dim)) *
+                                       std::sqrt(static_cast<float>(cfg_.index_n_heads)));
+        size_t sc_off = 0;
+        for (size_t si = 0; si < slices.size(); ++si) {
+            const auto& sl = slices[si];
+            const int len = static_cast<int>(sl.tokens.size());
+            if (len <= 0) continue;
+            auto& slot = batch_slots_[sl.slot_idx];
+            if (slot.active_kv_source_layer < 0) continue;
+            auto& src_kc = slot.kv_caches[slot.active_kv_source_layer];
+            const int cl = src_kc.comp_len;
+            if (cl > cfg_.index_topk || cl > cand_cap) {
+                const int off = offsets[si];
+                kernels::launch_csa2_indexer_scores(
+                    idx_q_all + static_cast<size_t>(off) * n_idx_local_h * cfg_.index_head_dim,
+                    src_kc.index_k.as<__nv_bfloat16>(),
+                    idx_w_all + static_cast<size_t>(off) * n_idx_local_h,
+                    idx_sc_cat + sc_off,
+                    len, cl, n_idx_local_h, cfg_.index_head_dim, hw_scale, stream_);
+                sc_off += static_cast<size_t>(len) * cl;
+            }
+        }
+        if (tp_attn_ && n_idx_local_h < cfg_.index_n_heads) {
+            comm_->all_reduce_sum_f32(idx_sc_cat, total_idx_sc_elems, stream_);
+        }
+    }
+
+    // 3. Pack [BatchSwSliceDesc | BatchAttnTokenDesc] into ONE pinned H2D upload + launch SW, topk_merge & sparse_attn!
+    const size_t sw_bytes = static_cast<size_t>(n_active) * sizeof(kernels::BatchSwSliceDesc);
+    const size_t tok_bytes = static_cast<size_t>(total_tokens) * sizeof(kernels::BatchAttnTokenDesc);
+    uint8_t* h_st = alloc_batch_host_staging(sw_bytes + tok_bytes);
+    uint8_t* d_st = scratch_.alloc<uint8_t>(sw_bytes + tok_bytes);
+    auto* h_sw_descs = reinterpret_cast<kernels::BatchSwSliceDesc*>(h_st);
+    auto* h_tok_descs = reinterpret_cast<kernels::BatchAttnTokenDesc*>(h_st + sw_bytes);
+    auto* d_sw_descs = reinterpret_cast<kernels::BatchSwSliceDesc*>(d_st);
+    auto* d_tok_descs = reinterpret_cast<kernels::BatchAttnTokenDesc*>(d_st + sw_bytes);
+
+    int ai = 0;
+    int max_total_topk = 0;
+    size_t sc_off = 0;
+    for (size_t si = 0; si < slices.size(); ++si) {
+        const auto& sl = slices[si];
+        const int len = static_cast<int>(sl.tokens.size());
+        if (len <= 0) continue;
+        const int off = offsets[si];
+        auto& slot = batch_slots_[sl.slot_idx];
+        auto& kc = slot.kv_caches[layer_id];
+
+        const __nv_bfloat16* sw_kv_ptr = nullptr;
+        __nv_bfloat16* sw_lin_ptr = nullptr;
+        int sw_len = 0;
+        int sw_hist_len = -1;
+        int hist_len = 0;
+        if (sl.start_pos == 0) {
+            sw_kv_ptr = kv_norm + static_cast<size_t>(off) * cfg_.head_dim;
+            sw_len = len;
+            sw_hist_len = 0;
+        } else if (len == 1) {
+            sw_kv_ptr = kc.window_kv.as<__nv_bfloat16>();
+            sw_len = win_cap;
+            sw_hist_len = -1;
+        } else {
+            hist_len = std::min(sl.start_pos, win - 1);
+            sw_lin_ptr = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(hist_len + len) * cfg_.head_dim);
+            sw_kv_ptr = sw_lin_ptr;
+            sw_len = hist_len + len;
+            sw_hist_len = hist_len;
+        }
+        h_sw_descs[ai++] = kernels::BatchSwSliceDesc{
+            kc.window_kv.as<__nv_bfloat16>(), sw_lin_ptr, off, len, sl.start_pos, hist_len};
+
+        const int sw_topk = (sw_hist_len >= 0) ? std::min(sw_len, win) : win;
+        const uint8_t* comp_fp4_ptr = nullptr;
+        const uint8_t* comp_sc_ptr = nullptr;
+        int comp_len = 0;
+        int comp_topk = 0;
+        int merge_mode = 2;
+        const float* slice_idx_sc = nullptr;
+        const uint8_t* slice_cand_mask = nullptr;
+
+        if (ratio > 0 && slot.active_kv_source_layer >= 0) {
+            auto& src_kc = slot.kv_caches[slot.active_kv_source_layer];
+            comp_len = src_kc.comp_len;
+            if (comp_len > 0) {
+                comp_fp4_ptr = src_kc.comp_kv_fp4.as<uint8_t>();
+                comp_sc_ptr = src_kc.comp_kv_scale.as<uint8_t>();
+                comp_topk = std::min(cfg_.index_topk, comp_len);
+                const bool need_indexer = (comp_len > cfg_.index_topk || comp_len > cand_cap);
+                if (idx_sc_cat && idx_wqb && idx_wp && need_indexer) {
+                    slice_idx_sc = idx_sc_cat + sc_off;
+                    sc_off += static_cast<size_t>(len) * comp_len;
+
+                    const bool is_cand_src = (layer_id == cfg_.candidate_source_layer_id);
+                    bool uses_cand = (cfg_.candidate_source_layer_id >= 0 && layer_id > cfg_.candidate_source_layer_id &&
+                                      slot.shared_candidates_width == comp_len &&
+                                      slot.shared_cand_seqlen == len);
+                    if (is_cand_src && cfg_.candidate_block_size > 0 && cfg_.candidate_topk_blocks > 0) {
+                        const size_t need_cm = static_cast<size_t>(len) * comp_len;
+                        if (slot.shared_cand_mask_dev.bytes() < need_cm) {
+                            slot.shared_cand_mask_dev.allocate(need_cm);
+                        }
+                        kernels::launch_csa2_gpu_cand_blocks(
+                            slice_idx_sc, slot.shared_cand_mask_dev.as<uint8_t>(),
+                            len, comp_len, sl.start_pos, ratio,
+                            cfg_.candidate_block_size, cfg_.candidate_topk_blocks, stream_);
+                        slot.shared_candidates_width = comp_len;
+                        slot.shared_cand_seqlen = len;
+                        uses_cand = true;
+                    }
+                    slice_cand_mask = uses_cand ? slot.shared_cand_mask_dev.as<uint8_t>() : nullptr;
+                    merge_mode = 0;
+                    slot.shared_topk_seqlen = len;
+                    slot.shared_topk_comp_k = comp_topk;
+                } else if (slot.shared_topk_seqlen == len && slot.shared_topk_comp_k == comp_topk) {
+                    merge_mode = 1;
+                } else {
+                    merge_mode = 2;
+                    slot.shared_topk_seqlen = len;
+                    slot.shared_topk_comp_k = comp_topk;
+                }
+            }
+        }
+
+        const int slot_total_topk = sw_topk + comp_topk;
+        max_total_topk = std::max(max_total_topk, slot_total_topk);
+        const size_t need_topk_bytes = static_cast<size_t>(len) * std::max(1, slot_total_topk) * sizeof(int32_t);
+        if (slot.shared_topk_idxs_dev.bytes() < need_topk_bytes) {
+            slot.shared_topk_idxs_dev.allocate(need_topk_bytes);
+        }
+        int32_t* slot_topk_base = slot.shared_topk_idxs_dev.as<int32_t>();
+
+        for (int s = 0; s < len; ++s) {
+            h_tok_descs[off + s] = kernels::BatchAttnTokenDesc{
+                sw_kv_ptr,
+                comp_fp4_ptr,
+                comp_sc_ptr,
+                slice_idx_sc ? (slice_idx_sc + static_cast<size_t>(s) * comp_len) : nullptr,
+                slice_cand_mask ? (slice_cand_mask + static_cast<size_t>(s) * comp_len) : nullptr,
+                slot_topk_base + static_cast<size_t>(s) * slot_total_topk,
+                s,
+                sl.start_pos,
+                sw_len,
+                sw_topk,
+                comp_len,
+                comp_topk,
+                sw_hist_len,
+                merge_mode};
+        }
+    }
+
+    SPARK_CUDA_CHECK(cudaMemcpyAsync(d_st, h_st, sw_bytes + tok_bytes, cudaMemcpyHostToDevice, stream_));
+    kernels::launch_csa2_batched_sw_kv(kv_norm, d_sw_descs, n_active, cfg_.head_dim, win, win_cap, stream_);
+    kernels::launch_csa2_batched_topk_merge(d_tok_descs, total_tokens, win, ratio, stream_);
+
+    const auto* sink_t = weights_->find(pfx + "attn_sink");
+    const float softmax_scale = 1.0f / std::sqrt(static_cast<float>(cfg_.head_dim));
+    kernels::launch_csa2_batched_sparse_attn(
+        q, d_tok_descs,
+        sink_t ? static_cast<const float*>(sink_t->data) : nullptr,
+        attn_o, total_tokens, n_local_heads, cfg_.head_dim, max_total_topk, softmax_scale, stream_);
+
+    scratch_.restore(batch_mark);
+}
+
 void DeepSeekV41Model::run_seg_attn_post_and_allreduce(int layer_id,
                                                        int seqlen,
                                                        __nv_bfloat16* attn_o,
@@ -1134,30 +1525,16 @@ bool DeepSeekV41Model::try_run_layer_segmented(int layer_id,
         kernels::launch_act_quant_fp8_inplace(seg_kv_norm_.as<__nv_bfloat16>(), seqlen, cfg_.head_dim, stream_);
     });
 
-    // KV cache update & CSA2 sparse attention (single stream or per-slot continuous batch)
+    // KV cache update & CSA2 sparse attention (single stream or batched multi-slot continuous batch)
     if (batch_slices == nullptr) {
         run_attention_kv_slice(layer_id, x_norm, seg_qr_norm_.as<__nv_bfloat16>(),
                                seg_q_.as<__nv_bfloat16>(), seg_kv_norm_.as<__nv_bfloat16>(),
                                pos_dev, attn_o, seqlen, start_pos, n_local_heads);
     } else {
-        for (size_t si = 0; si < batch_slices->size(); ++si) {
-            const auto& sl = (*batch_slices)[si];
-            int len = static_cast<int>(sl.tokens.size());
-            if (len == 0) continue;
-            int off = (*batch_offsets)[si];
-            SlotSwapGuard swap_guard(this, batch_slots_[sl.slot_idx]);
-            const size_t kv_slice_mark = scratch_.mark();
-            run_attention_kv_slice(
-                layer_id,
-                x_norm + static_cast<size_t>(off) * D,
-                seg_qr_norm_.as<__nv_bfloat16>() + static_cast<size_t>(off) * cfg_.q_lora_rank,
-                seg_q_.as<__nv_bfloat16>() + static_cast<size_t>(off) * n_local_heads * cfg_.head_dim,
-                seg_kv_norm_.as<__nv_bfloat16>() + static_cast<size_t>(off) * cfg_.head_dim,
-                pos_dev + off,
-                attn_o + static_cast<size_t>(off) * n_local_heads * cfg_.head_dim,
-                len, sl.start_pos, n_local_heads);
-            scratch_.restore(kv_slice_mark);
-        }
+        run_attention_kv_batch(layer_id, x_norm, seg_qr_norm_.as<__nv_bfloat16>(),
+                               seg_q_.as<__nv_bfloat16>(), seg_kv_norm_.as<__nv_bfloat16>(),
+                               pos_dev, attn_o, seqlen, n_local_heads,
+                               *batch_slices, *batch_offsets);
     }
 
     // Segment A2 (TP Attn only): inv-RoPE + FP8 quant + grouped wo_a + wo_b (CUDA Graph) + TP AllReduce.

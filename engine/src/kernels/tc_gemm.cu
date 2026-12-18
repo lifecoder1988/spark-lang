@@ -257,7 +257,9 @@ __global__ void mxfp8_hw_tc_gemm_64x128x64_kernel(
         #pragma unroll
         for (int ks = 0; ks < 2; ++ks) {
             const int ko = ks * 32;
-            const uint32_t sfb = static_cast<uint32_t>(sSB[cur][wid & 3][ks]);
+            const uint32_t raw_sfb = static_cast<uint32_t>(sSB[cur][wid & 3][ks]);
+            const bool zero_b = (raw_sfb == 255u);
+            const uint32_t sfb = zero_b ? 127u : raw_sfb;
             #pragma unroll
             for (int mi = 0; mi < 2; ++mi) {
                 const int r0 = wm + mi * 16 + grp;
@@ -273,8 +275,8 @@ __global__ void mxfp8_hw_tc_gemm_64x128x64_kernel(
                 for (int ni = 0; ni < 4; ++ni) {
                     const int n0 = wn + ni * 8 + grp;
                     const int swzb = (n0 & 3) << 4;
-                    const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sB[cur][n0][c0 ^ swzb]);
-                    const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sB[cur][n0][(c0 + 16) ^ swzb]);
+                    const uint32_t b0 = zero_b ? 0u : *reinterpret_cast<const uint32_t*>(&sB[cur][n0][c0 ^ swzb]);
+                    const uint32_t b1 = zero_b ? 0u : *reinterpret_cast<const uint32_t*>(&sB[cur][n0][(c0 + 16) ^ swzb]);
                     mma_mxf8_m16n8k32(acc[mi][ni][0], acc[mi][ni][1], acc[mi][ni][2], acc[mi][ni][3],
                                       a0, a1, a2, a3, b0, b1, sfa, sfb);
                 }
@@ -307,6 +309,177 @@ __global__ void mxfp8_hw_tc_gemm_64x128x64_kernel(
             store_elem(gm1, gn0 + 1, acc[mi][ni][3]);
         }
     }
+    pdl_trigger_next();
+}
+
+__device__ __forceinline__ uint32_t mxfp8_shfl_u4_elem(uint4 v, int src_lane, int tid4) {
+    uint32_t c0 = __shfl_sync(0xffffffff, v.x, src_lane);
+    uint32_t c1 = __shfl_sync(0xffffffff, v.y, src_lane);
+    uint32_t c2 = __shfl_sync(0xffffffff, v.z, src_lane);
+    uint32_t c3 = __shfl_sync(0xffffffff, v.w, src_lane);
+    uint32_t lo = (tid4 & 1) ? c1 : c0;
+    uint32_t hi = (tid4 & 1) ? c3 : c2;
+    return (tid4 & 2) ? hi : lo;
+}
+
+// Native Blackwell sm_121a hardware MXFP8 block-scaled Tensor Core GEMM for M <= 16 (BM=16, BN=64, BK=64).
+// - Eliminates the M=9..16 double-DRAM-read cliff (1x streaming weight read with ld.global.cs.v4.u32)
+//   and halves padded M rows vs BM=32.
+// - Zero s_b SMEM: each warp's 8 row-groups x 4 threads prefetch a full 64B cache line per row 1 BK=64
+//   step ahead in registers and unpack b0/b1 via warp shuffles, while 128 threads quantize X[16, 64]
+//   on-chip (BF16 -> per-32 UE8M0 + E4M3) with zero global scratch allocation (100% CUDA-Graph safe).
+template <typename OutT, bool GROUPED = false>
+__global__ void mxfp8_hw_tc_gemm_16x64x64_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const uint8_t* __restrict__ w,
+    const uint8_t* __restrict__ w_scale,
+    OutT* __restrict__ y,
+    int M, int N, int K,
+    int G, int R,
+    bool accumulate) {
+    constexpr int BM = 16, BN = 64;
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;  // 0..7
+    const int lane = tid & 31;
+    const int group = lane >> 2;   // 0..7
+    const int tid4 = lane & 3;     // 0..3
+    const int wn = warp_id * 8;
+
+    const int n_blk = blockIdx.x * BN;
+    const int m_base = blockIdx.y * BM;
+    const int g_idx = GROUPED ? (n_blk / R) : 0;
+    const int k_blocks = K >> 5;
+    const int k_u4 = K >> 4;
+    const bool use_cs = (M <= BM);
+    const int sf_row_off = (tid4 & 1) ? (group + 8) : group;
+
+    __shared__ __align__(16) uint8_t s_a[2][BM][32];
+    __shared__ uint8_t s_asc_u8[2][BM];
+
+    const int w_gn = n_blk + wn + group;
+    const bool w_valid = (w_gn < N);
+    const uint4* w_row_u4 = w_valid
+        ? reinterpret_cast<const uint4*>(w + static_cast<size_t>(w_gn) * K)
+        : nullptr;
+    const uint8_t* w_sc_row = w_valid
+        ? (w_scale + static_cast<size_t>(w_gn >> 5) * k_blocks)
+        : nullptr;
+
+    pdl_wait_producer();
+
+    uint4 pf_w = make_uint4(0u, 0u, 0u, 0u);
+    uint8_t pf_sc = 127u;
+    if (k_blocks > 0 && w_valid) {
+        if (tid4 < k_u4) {
+            pf_w = use_cs ? qg_ld_cs_u4(w_row_u4 + tid4) : __ldg(w_row_u4 + tid4);
+        }
+        if (tid4 < 2 && tid4 < k_blocks) {
+            pf_sc = __ldg(w_sc_row + tid4);
+        }
+    }
+
+    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+
+    const int x_ks = tid >> 6;          // 0..1 for tid < 128
+    const int x_lr = (tid >> 2) & 15;   // 0..15
+    const int x_c8 = tid & 3;           // 0..3
+
+    for (int ki2 = 0; ki2 < k_blocks; ki2 += 2) {
+        const uint4 cur_w = pf_w;
+        const uint8_t cur_sc = pf_sc;
+
+        // 1. Software-pipeline next 64B weight cache line for ki2 + 2 into registers
+        const int nki2 = ki2 + 2;
+        if (w_valid && nki2 < k_blocks) {
+            const int u4_idx = nki2 * 2 + tid4;
+            pf_w = (u4_idx < k_u4)
+                ? (use_cs ? qg_ld_cs_u4(w_row_u4 + u4_idx) : __ldg(w_row_u4 + u4_idx))
+                : make_uint4(0u, 0u, 0u, 0u);
+            pf_sc = (tid4 < 2 && (nki2 + tid4) < k_blocks)
+                ? __ldg(w_sc_row + nki2 + tid4)
+                : 127u;
+        } else {
+            pf_w = make_uint4(0u, 0u, 0u, 0u);
+            pf_sc = 127u;
+        }
+
+        // 2. Coalesced BF16 X[m_base..m_base+15, ki2*32..ki2*32+63] load + fused per-32 UE8M0 FP8 quant
+        if (tid < 128) {
+            const int kb = ki2 + x_ks;
+            const int gm = m_base + x_lr;
+            float amax = 1e-4f;
+            float2 f[4];
+            if (gm < M && kb < k_blocks) {
+                const __nv_bfloat16* xrow = GROUPED
+                    ? (x + (static_cast<size_t>(gm) * G + g_idx) * K + (kb << 5))
+                    : (x + static_cast<size_t>(gm) * K + (kb << 5));
+                uint4 xv = __ldg(reinterpret_cast<const uint4*>(xrow) + x_c8);
+                const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    f[j] = __bfloat1622float2(x2[j]);
+                    amax = fmaxf(amax, fmaxf(fabsf(f[j].x), fabsf(f[j].y)));
+                }
+            } else {
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) f[j] = make_float2(0.0f, 0.0f);
+            }
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, 1));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, 2));
+            uint8_t su8 = qg_ue8m0_ceil(amax * (1.0f / 448.0f));
+            float inv = 1.0f / __uint_as_float(static_cast<uint32_t>(su8) << 23);
+            uint16_t q0 = f32x2_to_e4m3x2(f[0].x * inv, f[0].y * inv);
+            uint16_t q1 = f32x2_to_e4m3x2(f[1].x * inv, f[1].y * inv);
+            uint16_t q2 = f32x2_to_e4m3x2(f[2].x * inv, f[2].y * inv);
+            uint16_t q3 = f32x2_to_e4m3x2(f[3].x * inv, f[3].y * inv);
+            *reinterpret_cast<uint2*>(&s_a[x_ks][x_lr][x_c8 * 8]) =
+                make_uint2(static_cast<uint32_t>(q0) | (static_cast<uint32_t>(q1) << 16),
+                           static_cast<uint32_t>(q2) | (static_cast<uint32_t>(q3) << 16));
+            if (x_c8 == 0) s_asc_u8[x_ks][x_lr] = su8;
+        }
+        __syncthreads();
+
+        // 3. Execute up to two sm_121a m16n8k32 hardware block-scaled MXFP8 MMAs from registers
+        #pragma unroll
+        for (int s = 0; s < 2; ++s) {
+            if (ki2 + s >= k_blocks) break;
+            const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&s_a[s][group][tid4 * 4]);
+            const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&s_a[s][group + 8][tid4 * 4]);
+            const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&s_a[s][group][tid4 * 4 + 16]);
+            const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&s_a[s][group + 8][tid4 * 4 + 16]);
+            const uint32_t sfa = static_cast<uint32_t>(s_asc_u8[s][sf_row_off]);
+
+            const int src_lo = (group << 2) | (s << 1);
+            uint32_t b0 = mxfp8_shfl_u4_elem(cur_w, src_lo, tid4);
+            uint32_t b1 = mxfp8_shfl_u4_elem(cur_w, src_lo + 1, tid4);
+            uint32_t sfb = __shfl_sync(0xffffffff, static_cast<uint32_t>(cur_sc), (group << 2) | s);
+            if (sfb == 255u) {
+                b0 = 0u;
+                b1 = 0u;
+                sfb = 127u;
+            }
+            mma_mxf8_m16n8k32(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1, sfa, sfb);
+        }
+        if (nki2 < k_blocks) __syncthreads();
+    }
+
+    auto store_elem = [&](int gm, int gn, float val) {
+        if (gm < M && gn < N) {
+            size_t idx = static_cast<size_t>(gm) * N + gn;
+            if constexpr (std::is_same_v<OutT, float>) {
+                y[idx] = accumulate ? (y[idx] + val) : val;
+            } else {
+                float prev = accumulate ? __bfloat162float(y[idx]) : 0.0f;
+                y[idx] = __float2bfloat16(prev + val);
+            }
+        }
+    };
+    const int gm0 = m_base + group;
+    const int gn0 = n_blk + wn + tid4 * 2;
+    store_elem(gm0,     gn0,     d0);
+    store_elem(gm0,     gn0 + 1, d1);
+    store_elem(gm0 + 8, gn0,     d2);
+    store_elem(gm0 + 8, gn0 + 1, d3);
     pdl_trigger_next();
 }
 
@@ -434,9 +607,11 @@ __global__ void mxfp8_fp8_tc_gemm_kernel(
             #pragma unroll
             for (int ni = 0; ni < RN; ++ni) {
                 int rn0 = wn + ni * 8 + group;
-                uint32_t b0 = *reinterpret_cast<const uint32_t*>(&s_b[rn0][tid4 * 4]);
-                uint32_t b1 = *reinterpret_cast<const uint32_t*>(&s_b[rn0][tid4 * 4 + 16]);
-                uint32_t sfb = static_cast<uint32_t>(s_bsc_u8[(wn + ni * 8) >> 5]);
+                uint32_t raw_sfb = static_cast<uint32_t>(s_bsc_u8[(wn + ni * 8) >> 5]);
+                bool zero_b = (raw_sfb == 255u);
+                uint32_t b0 = zero_b ? 0u : *reinterpret_cast<const uint32_t*>(&s_b[rn0][tid4 * 4]);
+                uint32_t b1 = zero_b ? 0u : *reinterpret_cast<const uint32_t*>(&s_b[rn0][tid4 * 4 + 16]);
+                uint32_t sfb = zero_b ? 127u : raw_sfb;
                 mma_mxf8_m16n8k32(acc[mi][ni][0], acc[mi][ni][1], acc[mi][ni][2], acc[mi][ni][3],
                                   a0, a1, a2, a3, b0, b1, sfa, sfb);
             }
@@ -592,6 +767,10 @@ void launch_mxfp8_tc_impl(const __nv_bfloat16* x, const uint8_t* wd, const uint8
         dim3 grid((N + 127) / 128, (M + 63) / 64);
         launch_pdl(mxfp8_hw_tc_gemm_64x128x64_kernel<OutT, false>, grid, dim3(256), 0, stream,
             act_fp8, act_sc, wd, ws, y, M, N, K, 1, N, accumulate);
+    } else if (M <= 16) {
+        dim3 grid((N + 63) / 64, (M + 15) / 16);
+        launch_pdl(mxfp8_hw_tc_gemm_16x64x64_kernel<OutT, false>, grid, dim3(256), 0, stream,
+            x, wd, ws, y, M, N, K, 1, N, accumulate);
     } else if (M <= 32) {
         dim3 grid((N + 63) / 64, (M + 31) / 32);
         launch_pdl(mxfp8_fp8_tc_gemm_kernel<OutT, 32, 64, 2, 4, false>, grid, dim3(256), 0, stream,
@@ -608,6 +787,113 @@ void launch_mxfp8_tc_impl(const __nv_bfloat16* x, const uint8_t* wd, const uint8
 }
 
 }  // namespace
+
+// High-throughput double-buffered BF16 Tensor Core GEMM for M=9..16 batched decode / verify
+// (BM=16, BN=64, BK=32, 256 threads = 8 warps, 12.8 KB SMEM, 100% CUDA-Graph safe).
+template <typename OutT>
+__global__ void bf16_tc_gemm_16x64x32_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ w,
+    OutT* __restrict__ y,
+    int M, int N, int K,
+    bool accumulate) {
+    constexpr int BM = 16, BN = 64, BK = 32;
+    constexpr int STR = 40;  // 32 + 8 BF16 padding -> zero LDS bank conflicts
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int grp = lane >> 2;
+    const int t4 = lane & 3;
+    const int wn = wid * 8;
+    const int m0 = blockIdx.y * BM;
+    const int n0 = blockIdx.x * BN;
+
+    __shared__ __align__(16) __nv_bfloat16 s_a[2][BM * STR];
+    __shared__ __align__(16) __nv_bfloat16 s_b[2][BN * STR];
+
+    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+
+    auto issue_stage = [&](int stage, int k_off) {
+        if (tid < 64) {
+            int lr = tid >> 2;
+            int k8 = (tid & 3) * 8;
+            int gm = m0 + lr;
+            __nv_bfloat16* dst = &s_a[stage][lr * STR + k8];
+            if (gm < M) {
+                qg_cp_async16(dst, x + static_cast<size_t>(gm) * K + k_off + k8);
+            } else {
+                *reinterpret_cast<uint4*>(dst) = make_uint4(0, 0, 0, 0);
+            }
+        }
+        {
+            int lr = tid >> 2;
+            int k8 = (tid & 3) * 8;
+            int gn = n0 + lr;
+            __nv_bfloat16* dst = &s_b[stage][lr * STR + k8];
+            if (gn < N) {
+                qg_cp_async16(dst, w + static_cast<size_t>(gn) * K + k_off + k8);
+            } else {
+                *reinterpret_cast<uint4*>(dst) = make_uint4(0, 0, 0, 0);
+            }
+        }
+        qg_cp_async_commit();
+    };
+
+    const int n_tiles = K / BK;
+    if (n_tiles <= 0) return;
+    pdl_wait_producer();
+    issue_stage(0, 0);
+
+    for (int kt = 0; kt < n_tiles; ++kt) {
+        const int cur = kt & 1;
+        if (kt + 1 < n_tiles) {
+            issue_stage(cur ^ 1, (kt + 1) * BK);
+            qg_cp_async_wait<1>();
+        } else {
+            qg_cp_async_wait<0>();
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (int kk = 0; kk < 2; ++kk) {
+            const int k_sub = kk * 16;
+            uint32_t a0, a1, a2, a3;
+            const __nv_bfloat16* ap = &s_a[cur][(lane & 15) * STR + k_sub + ((lane >> 4) * 8)];
+            uint32_t addr_a = static_cast<uint32_t>(__cvta_generic_to_shared(ap));
+            asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                         : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3)
+                         : "r"(addr_a));
+
+            uint32_t b0, b1;
+            const __nv_bfloat16* bp = &s_b[cur][(wn + (lane & 7)) * STR + k_sub + (((lane >> 3) & 1) * 8)];
+            uint32_t addr_b = static_cast<uint32_t>(__cvta_generic_to_shared(bp));
+            asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n"
+                         : "=r"(b0), "=r"(b1) : "r"(addr_b));
+
+            mma_m16n8k16_bf16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
+        }
+        __syncthreads();
+    }
+
+    auto store_elem = [&](int gm, int gn, float val) {
+        if (gm < M && gn < N) {
+            size_t idx = static_cast<size_t>(gm) * N + gn;
+            if constexpr (std::is_same_v<OutT, float>) {
+                y[idx] = accumulate ? (y[idx] + val) : val;
+            } else {
+                float prev = accumulate ? __bfloat162float(y[idx]) : 0.0f;
+                y[idx] = __float2bfloat16(prev + val);
+            }
+        }
+    };
+    const int r0 = m0 + grp;
+    const int c0 = n0 + wn + t4 * 2;
+    store_elem(r0,     c0,     d0);
+    store_elem(r0,     c0 + 1, d1);
+    store_elem(r0 + 8, c0,     d2);
+    store_elem(r0 + 8, c0 + 1, d3);
+    pdl_trigger_next();
+}
 
 // High-throughput double-buffered BF16 Tensor Core GEMM (BM=64, BN=128, BK=32, 256 threads = 8 warps).
 // Cuts DRAM traffic 4x vs 16x32 tile for large-M Vision ViT/Aligner & LLM BF16 projections!
@@ -742,12 +1028,20 @@ __global__ void bf16_tc_gemm_64x128x32_kernel(
 
 void launch_tc_batched_gemm_bf16(const __nv_bfloat16* x, const void* w, const uint8_t* ws,
                                  __nv_bfloat16* y, int M, int N, int K, int mode, bool accumulate, cudaStream_t stream) {
-    if (mode == 0 && M >= 32 && (K % 32 == 0) &&
+    if (mode == 0 && (K % 32 == 0) &&
         (((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(w)) & 15u) == 0)) {
-        dim3 grid((N + 127) / 128, (M + 63) / 64);
-        launch_pdl(bf16_tc_gemm_64x128x32_kernel<__nv_bfloat16>, grid, dim3(256), 0, stream,
-                   x, static_cast<const __nv_bfloat16*>(w), y, M, N, K, accumulate);
-        return;
+        if (M >= 32 || (M > 16 && N >= 4096)) {
+            dim3 grid((N + 127) / 128, (M + 63) / 64);
+            launch_pdl(bf16_tc_gemm_64x128x32_kernel<__nv_bfloat16>, grid, dim3(256), 0, stream,
+                       x, static_cast<const __nv_bfloat16*>(w), y, M, N, K, accumulate);
+            return;
+        }
+        if (M >= 9) {
+            dim3 grid((N + 63) / 64, (M + 15) / 16);
+            launch_pdl(bf16_tc_gemm_16x64x32_kernel<__nv_bfloat16>, grid, dim3(256), 0, stream,
+                       x, static_cast<const __nv_bfloat16*>(w), y, M, N, K, accumulate);
+            return;
+        }
     }
     dim3 grid((N + 31) / 32, (M + 15) / 16);
     if (mode == 0) {
@@ -761,12 +1055,20 @@ void launch_tc_batched_gemm_bf16(const __nv_bfloat16* x, const void* w, const ui
 
 void launch_tc_batched_gemm_f32(const __nv_bfloat16* x, const void* w, const uint8_t* ws,
                                 float* y, int M, int N, int K, int mode, bool accumulate, cudaStream_t stream) {
-    if (mode == 0 && M >= 32 && (K % 32 == 0) &&
+    if (mode == 0 && (K % 32 == 0) &&
         (((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(w)) & 15u) == 0)) {
-        dim3 grid((N + 127) / 128, (M + 63) / 64);
-        launch_pdl(bf16_tc_gemm_64x128x32_kernel<float>, grid, dim3(256), 0, stream,
-                   x, static_cast<const __nv_bfloat16*>(w), y, M, N, K, accumulate);
-        return;
+        if (M >= 32 || (M > 16 && N >= 4096)) {
+            dim3 grid((N + 127) / 128, (M + 63) / 64);
+            launch_pdl(bf16_tc_gemm_64x128x32_kernel<float>, grid, dim3(256), 0, stream,
+                       x, static_cast<const __nv_bfloat16*>(w), y, M, N, K, accumulate);
+            return;
+        }
+        if (M >= 9) {
+            dim3 grid((N + 63) / 64, (M + 15) / 16);
+            launch_pdl(bf16_tc_gemm_16x64x32_kernel<float>, grid, dim3(256), 0, stream,
+                       x, static_cast<const __nv_bfloat16*>(w), y, M, N, K, accumulate);
+            return;
+        }
     }
     dim3 grid((N + 31) / 32, (M + 15) / 16);
     if (mode == 0) {
@@ -792,7 +1094,11 @@ void launch_mxfp8_grouped_wo_a_tc(const __nv_bfloat16* o, const uint8_t* wd, con
                                   __nv_bfloat16* out, int M, int n_local_groups, int o_lora_rank, int group_in_dim,
                                   cudaStream_t stream) {
     const int total = n_local_groups * o_lora_rank;
-    if (M <= 32) {
+    if (M <= 16) {
+        dim3 grid((total + 63) / 64, (M + 15) / 16);
+        launch_pdl(mxfp8_hw_tc_gemm_16x64x64_kernel<__nv_bfloat16, true>, grid, dim3(256), 0, stream,
+            o, wd, ws, out, M, total, group_in_dim, n_local_groups, o_lora_rank, false);
+    } else if (M <= 32) {
         dim3 grid((total + 63) / 64, (M + 31) / 32);
         launch_pdl(mxfp8_fp8_tc_gemm_kernel<__nv_bfloat16, 32, 64, 2, 4, true>, grid, dim3(256), 0, stream,
             o, wd, ws, out, M, total, group_in_dim, n_local_groups, o_lora_rank, false);
