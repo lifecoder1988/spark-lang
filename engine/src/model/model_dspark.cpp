@@ -84,9 +84,9 @@ std::vector<int32_t> DeepSeekV41Model::run_dspark_draft_dev(int32_t last_tok,
     const int hc = cfg_.hc_mult;
     const int win = cfg_.sliding_window;
     const int in_d = static_cast<int>(cfg_.dspark_target_layer_ids.size()) * D;
-    const bool tp_attn = (weights_->parallel_mode() == ParallelMode::TP_EP_2X && comm_->world_size() > 1);
-    const int n_local_heads = tp_attn ? (cfg_.num_attention_heads / comm_->world_size()) : cfg_.num_attention_heads;
-    const int n_local_groups = tp_attn ? (cfg_.o_groups / comm_->world_size()) : cfg_.o_groups;
+    const bool tp_attn = tp_attn_;
+    const int n_local_heads = n_local_heads_;
+    const int n_local_groups = n_local_groups_;
 
     // 1. Project main_x only if not already seeded into mtp_window_kv_ (saves 78 MB main_proj + 3x wkv!)
     __nv_bfloat16* mx_norm = nullptr;
@@ -338,13 +338,36 @@ std::vector<int32_t> DeepSeekV41Model::run_dspark_draft_dev(int32_t last_tok,
                 kernels::launch_linear_f32_out(cat_dev, *conf_proj, c_out, 1, 1, D + mr, false, stream_);
                 SPARK_CUDA_CHECK(cudaMemcpyAsync(&clogit, c_out, 4, cudaMemcpyDeviceToHost, stream_));
             }
-            // Single stream sync via distributed_argmax_f32 (also completes clogit D2H copy!)
-            int32_t tok = distributed_argmax_f32(row_local, 1, local_v, hs)[0];
-            if (has_conf && comm_->world_size() > 1) {
-                // Guarantee identical stopping decision across all ranks (prevents collective deadlock on 1-ULP drift).
-                std::vector<float> all_c(static_cast<size_t>(comm_->world_size()), 0.0f);
-                comm_->all_gather_bytes_host(&clogit, all_c.data(), sizeof(float));
-                clogit = all_c[0];
+            // Fuse GPU argmax + clogit sync into ONE single 12-byte inline RDMA all_gather (halves draft RTTs!)
+            if (argmax_vals_dev_.bytes() < sizeof(float)) {
+                argmax_vals_dev_.allocate(sizeof(float));
+                argmax_idxs_dev_.allocate(sizeof(int32_t));
+            }
+            kernels::launch_argmax_f32(row_local, argmax_vals_dev_.as<float>(), argmax_idxs_dev_.as<int32_t>(),
+                                       1, local_v, hs, stream_);
+            float local_val = 0.0f;
+            int32_t tok = 0;
+            SPARK_CUDA_CHECK(cudaMemcpyAsync(&local_val, argmax_vals_dev_.data(), sizeof(float), cudaMemcpyDeviceToHost, stream_));
+            SPARK_CUDA_CHECK(cudaMemcpyAsync(&tok, argmax_idxs_dev_.data(), sizeof(int32_t), cudaMemcpyDeviceToHost, stream_));
+            SPARK_CUDA_CHECK(cudaStreamSynchronize(stream_));
+            if (comm_->world_size() > 1 && (local_v < cfg_.vocab_size || has_conf)) {
+                struct DraftArgConf { float val; int32_t idx; float clogit; };
+                DraftArgConf my_ac{local_val, tok, clogit};
+                std::vector<DraftArgConf> all_ac(static_cast<size_t>(comm_->world_size()));
+                comm_->all_gather_bytes_host(&my_ac, all_ac.data(), sizeof(DraftArgConf));
+                if (local_v < cfg_.vocab_size) {
+                    float bv = all_ac[0].val;
+                    int32_t bi = all_ac[0].idx;
+                    for (int w = 1; w < comm_->world_size(); ++w) {
+                        const auto& cand = all_ac[static_cast<size_t>(w)];
+                        if (cand.val > bv || (cand.val == bv && cand.idx < bi)) {
+                            bv = cand.val;
+                            bi = cand.idx;
+                        }
+                    }
+                    tok = bi;
+                }
+                if (has_conf) clogit = all_ac[0].clogit;
             }
             float conf_prob = has_conf ? (1.0f / (1.0f + std::exp(-clogit))) : 1.0f;
             if (out_conf) out_conf->push_back(conf_prob);
@@ -520,9 +543,9 @@ bool DeepSeekV41Model::run_dspark_draft_batch_dev(const std::vector<DraftSlotReq
     const int hc = cfg_.hc_mult;
     const int win = cfg_.sliding_window;
     const int M_d = C * B;
-    const bool tp_attn = (weights_->parallel_mode() == ParallelMode::TP_EP_2X && comm_->world_size() > 1);
-    const int n_local_heads = tp_attn ? (cfg_.num_attention_heads / comm_->world_size()) : cfg_.num_attention_heads;
-    const int n_local_groups = tp_attn ? (cfg_.o_groups / comm_->world_size()) : cfg_.o_groups;
+    const bool tp_attn = tp_attn_;
+    const int n_local_heads = n_local_heads_;
+    const int n_local_groups = n_local_groups_;
 
     int v_start = 0, v_count = 0;
     ModelConfig::shard_range(cfg_.vocab_size, comm_->rank(), comm_->world_size(), v_start, v_count);

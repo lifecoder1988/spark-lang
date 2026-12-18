@@ -314,6 +314,9 @@ private:
     bool use_bf16_rdma_ = true;
     bool profile_enabled_ = false;
     float expert_topp_ = 1.0f;
+    bool tp_attn_ = false;
+    int n_local_heads_ = 0;
+    int n_local_groups_ = 0;
 
     // Auto-detected per-layer routed MoE partition: supports EP=2/3 and TP=2 seamlessly!
     struct MoEPartition {

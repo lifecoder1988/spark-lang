@@ -404,7 +404,11 @@ void launch_moe_decode_w2_reduce_mxfp4(
     int hidden_size,
     int inter_dim,
     cudaStream_t stream,
-    int M = 1);
+    int M = 1,
+    bool reuse_groups = false,
+    const float* shared_out_f32 = nullptr,
+    __nv_bfloat16* y_out_bf16 = nullptr,
+    cudaEvent_t wait_ev_before_reduce = nullptr);
 
 void launch_add_f32_to_bf16(
     __nv_bfloat16* dst,

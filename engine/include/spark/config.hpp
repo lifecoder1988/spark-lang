@@ -125,6 +125,37 @@ struct ModelConfig {
         count = base + (rank < rem ? 1 : 0);
     }
 
+    // Group-aligned attention sharding for TP=2 (4/4 groups = 32/32 heads) and
+    // uneven TP=3 (3/3/2 groups = 24/24/16 heads) with exact 32-element MXFP8 alignment.
+    // Optional small_rank (in [0, world_size)) places the smaller group shard on a specific rank
+    // (e.g. a busier node running background services) so all ranks finish Attention simultaneously.
+    static void attn_group_shard(int total_groups, int total_heads, int rank, int world_size,
+                                 int& g_start, int& g_count, int& h_start, int& h_count,
+                                 int small_rank = -1) {
+        if (world_size <= 0 || rank < 0 || rank >= world_size || total_groups <= 0 ||
+            total_heads <= 0 || (total_heads % total_groups) != 0) {
+            g_start = 0;
+            g_count = 0;
+            h_start = 0;
+            h_count = 0;
+            return;
+        }
+        const int base = total_groups / world_size;
+        const int rem  = total_groups % world_size;
+        if (rem > 0 && rem == world_size - 1 && small_rank >= 0 && small_rank < world_size) {
+            // Exactly one rank gets `base` groups (small_rank) and all other ranks get `base + 1`.
+            int off = 0;
+            for (int r = 0; r < rank; ++r) off += (r == small_rank) ? base : (base + 1);
+            g_start = off;
+            g_count = (rank == small_rank) ? base : (base + 1);
+        } else {
+            shard_range(total_groups, rank, world_size, g_start, g_count);
+        }
+        int heads_per_group = total_heads / total_groups;
+        h_start = g_start * heads_per_group;
+        h_count = g_count * heads_per_group;
+    }
+
     static ModelConfig from_json_string(const std::string& json);
     static ModelConfig from_json_file(const std::string& path);
     std::string to_json_string() const;

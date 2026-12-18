@@ -92,7 +92,10 @@ RuntimeConfig RuntimeConfig::from_env() {
     }
 
     c.keep_full_engram_wkv   = parse_bool_env("SPARK_KEEP_FULL_ENGRAM_WKV", false);
+    c.keep_full_attn         = parse_bool_env("SPARK_KEEP_FULL_ATTN", false);
+    c.attn_small_rank        = static_cast<int>(parse_long_env("SPARK_ATTN_SMALL_RANK", -1, -1, 15));
     c.keep_bf16_head         = parse_bool_env("SPARK_KEEP_BF16_HEAD", false);
+    c.mxfp8_head             = parse_bool_env("SPARK_MXFP8_HEAD", false);
     c.disable_decode_graph   = parse_bool_env("SPARK_DISABLE_DECODE_GRAPH", false);
     c.disable_pdl            = parse_bool_env("SPARK_DISABLE_PDL", false);
     c.disable_radix_cache    = parse_bool_env("SPARK_DISABLE_RADIX_CACHE", false);
@@ -163,7 +166,10 @@ bool RuntimeConfig::pdl_enabled_fast() {
 uint64_t RuntimeConfig::cluster_consistency_hash() const {
     uint64_t h = 14695981039346656037ULL;
     fnv1a_val(h, static_cast<uint8_t>(keep_full_engram_wkv));
+    fnv1a_val(h, static_cast<uint8_t>(keep_full_attn));
+    fnv1a_val(h, static_cast<int32_t>(attn_small_rank));
     fnv1a_val(h, static_cast<uint8_t>(keep_bf16_head));
+    fnv1a_val(h, static_cast<uint8_t>(mxfp8_head));
     fnv1a_val(h, static_cast<uint8_t>(disable_decode_graph));
     fnv1a_val(h, static_cast<uint8_t>(disable_pdl));
     fnv1a_val(h, static_cast<uint8_t>(disable_radix_cache));

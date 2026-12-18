@@ -231,12 +231,43 @@ void DeepSeekV41Model::init_buffers() {
                   << " (local_experts=" << mp.exp_count << ", local_inter=" << mp.inter_dim << ")\n";
     }
 
+    // Auto-detect Attention sharding (supports TP=2 4/4 groups, uneven TP=3 3/3/2 groups, or replicated!)
+    n_local_heads_ = cfg_.num_attention_heads;
+    n_local_groups_ = cfg_.o_groups;
+    tp_attn_ = false;
+    if (comm_->world_size() > 1) {
+        const auto* wqb0 = weights_->find("layers.0.attn.wq_b.weight");
+        const auto* woa0 = weights_->find("layers.0.attn.wo_a.weight");
+        if (wqb0 && woa0 && cfg_.head_dim > 0 && cfg_.o_lora_rank > 0 &&
+            (wqb0->shape[0] % cfg_.head_dim) == 0 &&
+            (woa0->shape[0] % cfg_.o_lora_rank) == 0) {
+            int lh = static_cast<int>(wqb0->shape[0] / cfg_.head_dim);
+            int lg = static_cast<int>(woa0->shape[0] / cfg_.o_lora_rank);
+            if (lh > 0 && lh < cfg_.num_attention_heads && lg > 0 && lg < cfg_.o_groups) {
+                n_local_heads_ = lh;
+                n_local_groups_ = lg;
+                tp_attn_ = true;
+            }
+        } else if (weights_->parallel_mode() == ParallelMode::TP_EP_2X) {
+            int gs = 0, gc = 0, hs = 0, hc = 0;
+            ModelConfig::attn_group_shard(cfg_.o_groups, cfg_.num_attention_heads,
+                                          comm_->rank(), comm_->world_size(), gs, gc, hs, hc);
+            n_local_heads_ = hc;
+            n_local_groups_ = gc;
+            tp_attn_ = true;
+        }
+        if (comm_->rank() == 0) {
+            std::cout << "[spark-infer] Attention mode: " << (tp_attn_ ? "TP" : "Replicated")
+                      << " (local_heads=" << n_local_heads_ << "/" << cfg_.num_attention_heads
+                      << ", local_groups=" << n_local_groups_ << "/" << cfg_.o_groups << ")\n";
+        }
+    }
+
     // Preallocate reusable activation buffers & scratch arena (zero per-step cudaMalloc).
-    // On EP=3 / single-node (!tp_attn, 64 local heads), cap prefill chunk at 2048 so
+    // On single-node / replicated attention (64 local heads), cap prefill chunk at 2048 so
     // q + attn_o + h_next + idx_sc stay comfortably inside the 768 MiB ScratchArena & 112 GiB RSS budget.
-    const bool tp_attn = (weights_->parallel_mode() == ParallelMode::TP_EP_2X && comm_->world_size() > 1);
     int max_chunk = std::min(RuntimeConfig::global().prefill_chunk, max_seq);
-    if (!tp_attn && cfg_.num_attention_heads >= 64) {
+    if (!tp_attn_ && cfg_.num_attention_heads >= 64) {
         max_chunk = std::min(max_chunk, 2048);
     }
     max_prefill_chunk_ = max_chunk;
@@ -259,7 +290,7 @@ void DeepSeekV41Model::init_buffers() {
     }
 
     // Scratch arena sized generously for chunked prefill (up to max_chunk=2048/4096) & decode
-    size_t scratch_bytes = (max_chunk > 2048 || (!tp_attn && cfg_.num_attention_heads >= 64 && max_chunk > 1024))
+    size_t scratch_bytes = (max_chunk > 2048 || (!tp_attn_ && cfg_.num_attention_heads >= 64 && max_chunk > 1024))
                                ? (768ULL * 1024 * 1024)
                                : (512ULL * 1024 * 1024);
     if (cfg_.hidden_size <= 1024) scratch_bytes = 32ULL * 1024 * 1024;
@@ -295,11 +326,11 @@ void DeepSeekV41Model::init_buffers() {
     shared_act_buf_.allocate(sh_pre_m * inter * sizeof(__nv_bfloat16));
     seg_qr_.allocate(gm * cfg_.q_lora_rank * sizeof(__nv_bfloat16));
     seg_qr_norm_.allocate(gm * cfg_.q_lora_rank * sizeof(__nv_bfloat16));
-    seg_q_.allocate(gm * cfg_.num_attention_heads * cfg_.head_dim * sizeof(__nv_bfloat16));
+    seg_q_.allocate(gm * n_local_heads_ * cfg_.head_dim * sizeof(__nv_bfloat16));
     seg_kv_.allocate(gm * cfg_.head_dim * sizeof(__nv_bfloat16));
     seg_kv_norm_.allocate(gm * cfg_.head_dim * sizeof(__nv_bfloat16));
-    seg_attn_o_.allocate(gm * cfg_.num_attention_heads * cfg_.head_dim * sizeof(__nv_bfloat16));
-    seg_wo_mid_.allocate(gm * cfg_.o_groups * cfg_.o_lora_rank * sizeof(__nv_bfloat16));
+    seg_attn_o_.allocate(gm * n_local_heads_ * cfg_.head_dim * sizeof(__nv_bfloat16));
+    seg_wo_mid_.allocate(gm * n_local_groups_ * cfg_.o_lora_rank * sizeof(__nv_bfloat16));
     shared_out_f32_.allocate(sh_pre_m * D * sizeof(float));
     noise_emb_dev_.allocate(static_cast<size_t>(D) * sizeof(__nv_bfloat16));
     noise_emb_ready_ = false;
@@ -372,10 +403,11 @@ void DeepSeekV41Model::attach_engram_tables(const std::vector<std::string>& spke
         auto tbl = std::make_unique<EngramTableNVMe>();
         tbl->open(spke_paths[i], engram_max_rows);
         engram_tables_.push_back(std::move(tbl));
-        if (i < cfg_.engram_layer_ids.size() && comm_->world_size() == 2 && (full_cols % 2) == 0) {
+        if (i < cfg_.engram_layer_ids.size() && comm_->world_size() >= 2 &&
+            (full_cols % comm_->world_size()) == 0) {
             std::string nm = "layers." + std::to_string(cfg_.engram_layer_ids[i]) + ".engram.wkv.weight";
             const auto* wkv = weights_->find(nm);
-            if (wkv && static_cast<int>(wkv->shape[1]) == full_in / 2) {
+            if (wkv && static_cast<int>(wkv->shape[1]) == full_in / comm_->world_size()) {
                 engram_wkv_sharded_[i] = 1;
             }
         }

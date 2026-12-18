@@ -139,7 +139,7 @@ std::vector<float> DeepSeekV41Model::forward_batch_tokens(const std::vector<Batc
                     if (!engram_tables_[ei] || !engram_tables_[ei]->is_open()) continue;
                     try {
                         const bool wkv_sharded = (ei < engram_wkv_sharded_.size() && engram_wkv_sharded_[ei] != 0);
-                        const int local_cols = wkv_sharded ? (ncols / 2) : ncols;
+                        const int local_cols = wkv_sharded ? (ncols / comm_->world_size()) : ncols;
                         const int col_start = wkv_sharded ? (comm_->rank() * local_cols) : 0;
                         std::vector<int64_t> all_ids(static_cast<size_t>(M) * local_cols);
                         int dst_row = 0;
@@ -172,9 +172,9 @@ std::vector<float> DeepSeekV41Model::forward_batch_tokens(const std::vector<Batc
 
     const int D = cfg_.hidden_size;
     const int hc = cfg_.hc_mult;
-    const bool tp_attn = (weights_->parallel_mode() == ParallelMode::TP_EP_2X && comm_->world_size() > 1);
-    const int n_local_heads = tp_attn ? (cfg_.num_attention_heads / comm_->world_size()) : cfg_.num_attention_heads;
-    const int n_local_groups = tp_attn ? (cfg_.o_groups / comm_->world_size()) : cfg_.o_groups;
+    const bool tp_attn = tp_attn_;
+    const int n_local_heads = n_local_heads_;
+    const int n_local_groups = n_local_groups_;
 
     if (h_buf_.bytes() < static_cast<size_t>(M) * hc * D * sizeof(__nv_bfloat16) ||
         pre_mix_buf_.bytes() < static_cast<size_t>(M) * hc * sizeof(float)) {
@@ -235,7 +235,7 @@ std::vector<float> DeepSeekV41Model::forward_batch_tokens(const std::vector<Batc
         if (eng_idx >= 0 && eng_idx < static_cast<int>(engram_prefetch.size()) && engram_prefetch[eng_idx].valid()) {
             const int ncols = engram_hasher_.n_hash_cols();
             const bool wkv_sharded = (eng_idx < static_cast<int>(engram_wkv_sharded_.size()) && engram_wkv_sharded_[eng_idx] != 0);
-            const int local_cols = wkv_sharded ? (ncols / 2) : ncols;
+            const int local_cols = wkv_sharded ? (ncols / comm_->world_size()) : ncols;
             std::vector<uint16_t> rows_bf16 = engram_prefetch[eng_idx].get();
             const auto& wkv_t = weights_->get(lp + "engram.wkv.weight");
             const int out_dim = (hc + 1) * D;

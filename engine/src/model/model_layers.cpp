@@ -32,7 +32,6 @@ void DeepSeekV41Model::run_attention_kv_slice(int layer_id,
                                               int start_pos,
                                               int n_local_heads) {
     const std::string pfx = "layers." + std::to_string(layer_id) + ".attn.";
-    const bool tp_attn = (weights_->parallel_mode() == ParallelMode::TP_EP_2X && comm_->world_size() > 1);
     const int ratio = cfg_.compress_ratio(layer_id);
     const float* cos_tbl = (ratio > 0) ? rope_cos_comp_.as<float>() : rope_cos_sw_.as<float>();
     const float* sin_tbl = (ratio > 0) ? rope_sin_comp_.as<float>() : rope_sin_sw_.as<float>();
@@ -305,7 +304,7 @@ void DeepSeekV41Model::run_attention_kv_slice(int layer_id,
                     kernels::launch_csa2_indexer_scores(
                         idx_q, src_kc.index_k.as<__nv_bfloat16>(), idx_w, idx_sc,
                         seqlen, comp_len, n_idx_local_h, cfg_.index_head_dim, hw_scale, stream_);
-                    if (tp_attn && n_idx_local_h < cfg_.index_n_heads) {
+                    if (tp_attn_ && n_idx_local_h < cfg_.index_n_heads) {
                         comm_->all_reduce_sum_f32(idx_sc, static_cast<size_t>(seqlen) * comp_len, stream_);
                     }
 
@@ -433,9 +432,9 @@ void DeepSeekV41Model::run_attention(int layer_id,
                                      bool use_seg_post_graph,
                                      __nv_bfloat16* out_tp_partial_bf16) {
     const std::string pfx = "layers." + std::to_string(layer_id) + ".attn.";
-    const bool tp_attn = (weights_->parallel_mode() == ParallelMode::TP_EP_2X && comm_->world_size() > 1);
-    const int n_local_heads = tp_attn ? (cfg_.num_attention_heads / comm_->world_size()) : cfg_.num_attention_heads;
-    const int n_local_groups = tp_attn ? (cfg_.o_groups / comm_->world_size()) : cfg_.o_groups;
+    const bool tp_attn = tp_attn_;
+    const int n_local_heads = n_local_heads_;
+    const int n_local_groups = n_local_groups_;
     const int ratio = cfg_.compress_ratio(layer_id);
 
     auto* qr = precomputed_qkv ? seg_qr_.as<__nv_bfloat16>() : scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(seqlen) * cfg_.q_lora_rank);
@@ -607,10 +606,11 @@ void DeepSeekV41Model::run_moe(int layer_id,
     const auto& sh_w3 = weights_->get(pfx + "shared_experts.w3.weight");
     const auto& sh_w2 = weights_->get(pfx + "shared_experts.w2.weight");
     const int sh_inter = static_cast<int>(sh_w1.shape[0]);
-    const bool eager_overlap_sh = (use_fused_moe && is_uniform_exl3 &&
+    const bool eager_overlap_sh = (use_fused_moe && (is_uniform_exl3 || is_pure_mxfp4) &&
                                    sh_inter < cfg_.moe_intermediate_size && comm_->world_size() > 1 &&
-                                   seqlen >= 2 && seqlen * topk <= 256 &&
-                                   (cfg_.hidden_size % 128 == 0) && (local_inter % 128 == 0));
+                                   seqlen >= 1 && seqlen * topk <= 256 &&
+                                   (cfg_.hidden_size % 128 == 0) &&
+                                   (is_pure_mxfp4 || (local_inter % 128 == 0)));
     bool eager_fused_shared_done = false;
     bool tc_shared_pre_done = false;
     if (eager_overlap_sh) {
@@ -631,6 +631,9 @@ void DeepSeekV41Model::run_moe(int layer_id,
                                        nullptr, shared_act_buf_.as<__nv_bfloat16>(), seqlen, sh_inter, cfg_.swiglu_limit, shared_stream_);
         kernels::launch_linear_f32_out(shared_act_buf_.as<__nv_bfloat16>(), sh_w2, shared_out_f32_.as<float>(), seqlen, cfg_.hidden_size, sh_inter, false, shared_stream_);
         SPARK_CUDA_CHECK(cudaEventRecord(ev_shared_done_, shared_stream_));
+        if (is_pure_mxfp4 && !(seqlen == 1 && topk <= 16)) {
+            SPARK_CUDA_CHECK(cudaMemsetAsync(y_acc_f32, 0, static_cast<size_t>(seqlen) * cfg_.hidden_size * sizeof(float), stream_));
+        }
     } else if (use_tc_prefill && sh_inter < cfg_.moe_intermediate_size && comm_->world_size() > 1) {
         // Compute sharded shared_experts FIRST while x_norm (20-40 MiB) is still L2-hot, overwriting y_acc_f32
         // directly (accumulate=false) to skip cudaMemsetAsync (40-80 MiB) and the RMW read after routed MoE!
@@ -663,6 +666,9 @@ void DeepSeekV41Model::run_moe(int layer_id,
     if (!tc_prefill_done && use_fused_moe) {
         auto* act_buf = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(seqlen) * topk * local_inter);
         if (is_pure_mxfp4) {
+            const float* sh_ptr = eager_overlap_sh ? shared_out_f32_.as<float>() : nullptr;
+            __nv_bfloat16* bf16_ptr = (eager_overlap_sh && use_bf16_rdma_) ? moe_out : nullptr;
+            cudaEvent_t wait_ev = eager_overlap_sh ? ev_shared_done_ : nullptr;
             kernels::launch_moe_decode_w13_swiglu_mxfp4(
                 x_norm, desc_buf.as<kernels::ExpertWeightDesc>(),
                 topk_i, topk_w, act_buf,
@@ -672,7 +678,8 @@ void DeepSeekV41Model::run_moe(int layer_id,
                 act_buf, desc_buf.as<kernels::ExpertWeightDesc>(),
                 topk_i, y_acc_f32,
                 exp_start, exp_count, topk, cfg_.hidden_size, local_inter,
-                stream_, seqlen);
+                stream_, seqlen, /*reuse_groups=*/true, sh_ptr, bf16_ptr, wait_ev);
+            eager_fused_shared_done = eager_overlap_sh;
         } else {
             const float* sh_ptr = eager_overlap_sh ? shared_out_f32_.as<float>() : nullptr;
             __nv_bfloat16* bf16_ptr = (eager_overlap_sh && use_bf16_rdma_) ? moe_out : nullptr;
@@ -989,12 +996,13 @@ bool DeepSeekV41Model::try_run_layer_segmented(int layer_id,
     const int D = cfg_.hidden_size;
     const int hc = cfg_.hc_mult;
     const std::string lp = "layers." + std::to_string(layer_id) + ".";
-    const bool tp_attn = (weights_->parallel_mode() == ParallelMode::TP_EP_2X && comm_->world_size() > 1);
+    const bool tp_attn = tp_attn_;
     const std::string ffx = lp + "ffn.";
     const auto* sh_w1_chk = weights_->find(ffx + "shared_experts.w1.weight");
     const bool sharded_shared = (sh_w1_chk != nullptr &&
                                  static_cast<int>(sh_w1_chk->shape[0]) < cfg_.moe_intermediate_size);
-    const bool can_seg_graph = (use_decode_graph_ && !profile_enabled_ && tp_attn && sharded_shared &&
+    const bool can_seg_graph = (use_decode_graph_ && !profile_enabled_ &&
+                                comm_->world_size() > 1 && sharded_shared &&
                                 seqlen >= 1 && seqlen <= kMaxGraphM &&
                                 layer_expert_descs_[layer_id].bytes() > 0 &&
                                 h_stream == h_buf_.as<__nv_bfloat16>() &&
@@ -1002,8 +1010,8 @@ bool DeepSeekV41Model::try_run_layer_segmented(int layer_id,
     if (!can_seg_graph) return false;
 
     const std::string ap = lp + "attn.";
-    const int n_local_heads = cfg_.num_attention_heads / comm_->world_size();
-    const int n_local_groups = cfg_.o_groups / comm_->world_size();
+    const int n_local_heads = n_local_heads_;
+    const int n_local_groups = n_local_groups_;
     const int gidx = layer_id * kMaxGraphM + (seqlen - 1);
     const int ratio = cfg_.compress_ratio(layer_id);
     const float* cos_tbl = (ratio > 0) ? rope_cos_comp_.as<float>() : rope_cos_sw_.as<float>();
@@ -1138,14 +1146,30 @@ bool DeepSeekV41Model::try_run_layer_segmented(int layer_id,
         }
     }
 
-    // Segment A2: inv-RoPE + FP8 quant + grouped wo_a + wo_b (CUDA Graph) + TP AllReduce
-    run_seg_attn_post_and_allreduce(layer_id, seqlen, attn_o, pos_dev, cos_tbl, sin_tbl,
-                                    n_local_heads, n_local_groups, y_acc_f32,
-                                    use_bf16_rdma_ ? sub_out : nullptr);
+    // Segment A2 (TP Attn only): inv-RoPE + FP8 quant + grouped wo_a + wo_b (CUDA Graph) + TP AllReduce.
+    // On EP_3X / Native-TP3 (!tp_attn), Attention has NO RDMA AllReduce, so inv-RoPE + wo_a + wo_b are
+    // folded DIRECTLY into Segment B (seg_ffn_graphs_) -> only 2 CUDA Graph launches per layer!
+    if (tp_attn) {
+        run_seg_attn_post_and_allreduce(layer_id, seqlen, attn_o, pos_dev, cos_tbl, sin_tbl,
+                                        n_local_heads, n_local_groups, y_acc_f32,
+                                        use_bf16_rdma_ ? sub_out : nullptr);
+    }
 
-    // Segment B: Fused attn hc_post + FFN mHC + hc_pre_rmsnorm + gate + deterministic 3-stream MoE + 4th-stream shared (incl. w2!)
+    // Segment B: [optional folded !tp_attn inv-RoPE + wo_a + wo_b] + attn hc_post + FFN mHC +
+    //            hc_pre_rmsnorm + gate + concurrent shared_stream_ + EXL3/MXFP4 routed MoE!
     run_or_capture(seg_ffn_graphs_, seg_ffn_warmed_, [&]() {
-        if (use_bf16_rdma_) {
+        if (!tp_attn) {
+            const int group_in_dim = (n_local_heads * cfg_.head_dim) / n_local_groups;
+            const auto& wo_a = weights_->get(ap + "wo_a.weight");
+            const auto& wo_b = weights_->get(ap + "wo_b.weight");
+            auto* wo_mid = seg_wo_mid_.as<__nv_bfloat16>();
+            kernels::launch_apply_rope_tail(attn_o, cos_tbl, sin_tbl, pos_dev, seqlen, n_local_heads, cfg_.head_dim, cfg_.qk_rope_head_dim, true, stream_);
+            kernels::launch_act_quant_fp8_inplace(attn_o, seqlen * n_local_heads, cfg_.head_dim, stream_);
+            kernels::launch_grouped_wo_a_tensor(attn_o, wo_a, wo_mid, seqlen, n_local_groups, cfg_.o_lora_rank, group_in_dim, stream_);
+            kernels::launch_linear(wo_mid, wo_b, sub_out, seqlen, D, n_local_groups * cfg_.o_lora_rank, false, stream_);
+            kernels::launch_hc_post_bf16_update(
+                sub_out, h_stream, attn_post, attn_comb, h_next, nullptr, nullptr, seqlen, D, hc, stream_);
+        } else if (use_bf16_rdma_) {
             kernels::launch_hc_post_bf16_update(
                 sub_out, h_stream, attn_post, attn_comb, h_next, nullptr, nullptr, seqlen, D, hc, stream_);
         } else {
@@ -1179,10 +1203,12 @@ bool DeepSeekV41Model::try_run_layer_segmented(int layer_id,
         const bool is_exl3_det = (!is_pure_mxfp4 && (ubpw == 250 || ubpw == 275 || ubpw == 300) &&
                                   (D % 128 == 0) && (local_inter % 128 == 0) &&
                                   seqlen * cfg_.num_experts_per_tok <= 256);
+        const bool is_mxfp4_fused = (is_pure_mxfp4 && seqlen * cfg_.num_experts_per_tok <= 256);
+        const bool is_mxfp4_det_m1 = (is_pure_mxfp4 && seqlen == 1 && cfg_.num_experts_per_tok <= 16);
         const bool overlap_shared = (seqlen >= 1 &&
                                      shared_act_buf_.bytes() >= static_cast<size_t>(seqlen) * sh_inter * sizeof(__nv_bfloat16) &&
                                      shared_out_f32_.bytes() >= static_cast<size_t>(seqlen) * D * sizeof(float));
-        const bool overlap_shared_w2 = (overlap_shared && is_exl3_det);
+        const bool overlap_shared_w2 = (overlap_shared && (is_exl3_det || is_mxfp4_fused));
 
         if (overlap_shared) {
             SPARK_CUDA_CHECK(cudaEventRecord(ev_xnorm_ready_, stream_));
@@ -1207,10 +1233,13 @@ bool DeepSeekV41Model::try_run_layer_segmented(int layer_id,
                                  cfg_.norm_topk_prob, cfg_.routed_scaling_factor, stream_, expert_topp_);
 
         bool fused_done = false;
-        if (!is_exl3_det) {
+        if (!is_exl3_det && !is_mxfp4_det_m1) {
             SPARK_CUDA_CHECK(cudaMemsetAsync(y_acc_f32, 0, static_cast<size_t>(seqlen) * D * sizeof(float), stream_));
         }
         if (is_pure_mxfp4) {
+            const float* sh_ptr = overlap_shared_w2 ? shared_out_f32_.as<float>() : nullptr;
+            __nv_bfloat16* bf16_ptr = (overlap_shared_w2 && use_bf16_rdma_) ? sub_out : nullptr;
+            cudaEvent_t wait_ev = overlap_shared_w2 ? ev_shared_done_ : nullptr;
             kernels::launch_moe_decode_w13_swiglu_mxfp4(
                 x_norm, layer_expert_descs_[layer_id].as<kernels::ExpertWeightDesc>(),
                 ti, tw, decode_act_buf_.as<__nv_bfloat16>(),
@@ -1219,7 +1248,8 @@ bool DeepSeekV41Model::try_run_layer_segmented(int layer_id,
             kernels::launch_moe_decode_w2_reduce_mxfp4(
                 decode_act_buf_.as<__nv_bfloat16>(), layer_expert_descs_[layer_id].as<kernels::ExpertWeightDesc>(),
                 ti, y_acc_f32, exp_start, exp_count, cfg_.num_experts_per_tok, D, local_inter,
-                stream_, seqlen);
+                stream_, seqlen, /*reuse_groups=*/true, sh_ptr, bf16_ptr, wait_ev);
+            fused_done = overlap_shared_w2;
         } else {
             const float* sh_ptr = overlap_shared_w2 ? shared_out_f32_.as<float>() : nullptr;
             __nv_bfloat16* bf16_ptr = (overlap_shared_w2 && use_bf16_rdma_) ? sub_out : nullptr;
@@ -1305,7 +1335,7 @@ void DeepSeekV41Model::run_layer(int layer_id,
     if (eng_idx >= 0 && eng_idx < static_cast<int>(engram_tables_.size()) && engram_tables_[eng_idx]->is_open()) {
         const int ncols = engram_hasher_.n_hash_cols();
         const bool wkv_sharded = (eng_idx < static_cast<int>(engram_wkv_sharded_.size()) && engram_wkv_sharded_[eng_idx] != 0);
-        const int local_cols = wkv_sharded ? (ncols / 2) : ncols;
+        const int local_cols = wkv_sharded ? (ncols / comm_->world_size()) : ncols;
         const int col_start = wkv_sharded ? (comm_->rank() * local_cols) : 0;
         std::vector<uint16_t> rows_bf16;
         if (engram_prefetch && eng_idx < static_cast<int>(engram_prefetch->size()) && (*engram_prefetch)[eng_idx].valid()) {
@@ -1571,7 +1601,7 @@ std::vector<float> DeepSeekV41Model::forward_internal(const std::vector<int32_t>
                         std::vector<uint16_t> rows_bf16;
                         if (wkv_sharded) {
                             const int ncols = engram_hasher_.n_hash_cols();
-                            const int local_cols = ncols / 2;
+                            const int local_cols = ncols / comm_->world_size();
                             const int col_start = comm_->rank() * local_cols;
                             std::vector<int64_t> local_ids(static_cast<size_t>(seqlen) * local_cols);
                             for (int s = 0; s < seqlen; ++s) {

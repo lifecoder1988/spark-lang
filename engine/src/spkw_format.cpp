@@ -225,33 +225,122 @@ void WeightStore::load_spkw(const std::string& path, bool cuda_register) {
                                   header_.parallel_mode == static_cast<uint32_t>(ParallelMode::TP_EP_2X) &&
                                   header_.world_size == 2);
     const auto& rcfg = RuntimeConfig::global();
-    const bool shard_engram_wkv = (shard_shared_2x && !rcfg.keep_full_engram_wkv);
-    auto shared_slice_kind = [&](const SpkwTensorEntry& e) -> int {
-        // 1 = row-shard (w1/w3), 2 = col-shard (w2, engram.wkv), 0 = untouched
-        if (!shard_shared_2x || e.dtype != static_cast<uint32_t>(TensorDType::MXFP8_UE8M0) || e.ndims != 2) return 0;
-        if ((e.shape[0] % 64) != 0 || (e.shape[1] % 64) != 0) return 0;
+    const bool shard_engram_wkv = (cuda_register && header_.world_size >= 2 && !rcfg.keep_full_engram_wkv);
+    const bool shard_attn_3x = (cuda_register &&
+                                header_.parallel_mode == static_cast<uint32_t>(ParallelMode::EP_3X) &&
+                                header_.world_size >= 2 &&
+                                !rcfg.keep_full_attn &&
+                                config_.o_groups >= static_cast<int>(header_.world_size) &&
+                                config_.num_attention_heads > 0 &&
+                                (config_.num_attention_heads % config_.o_groups) == 0);
+    int attn_g_start = 0, attn_g_count = 0, attn_h_start = 0, attn_h_count = 0;
+    if (shard_attn_3x) {
+        ModelConfig::attn_group_shard(config_.o_groups, config_.num_attention_heads,
+                                      static_cast<int>(header_.rank),
+                                      static_cast<int>(header_.world_size),
+                                      attn_g_start, attn_g_count, attn_h_start, attn_h_count,
+                                      rcfg.attn_small_rank);
+    }
+
+    struct SliceSpec {
+        int kind = 0;         // 0=untouched, 1=2D row-slice, 2=2D col-slice, 3=1D elem-slice
+        uint64_t start = 0;
+        uint64_t count = 0;
+        size_t elem_bytes = 1;
+    };
+    const int64_t engram_full_cols = static_cast<int64_t>(std::max(0, config_.engram_max_ngram_size - 1)) *
+                                     static_cast<int64_t>(config_.engram_n_heads);
+    const int64_t engram_full_in = engram_full_cols * static_cast<int64_t>(config_.engram_head_dim);
+
+    auto classify_slice = [&](const SpkwTensorEntry& e) -> SliceSpec {
+        const auto dt = static_cast<TensorDType>(e.dtype);
+        const bool is_mxfp8 = (dt == TensorDType::MXFP8_UE8M0);
+        const bool is_bf16 = (dt == TensorDType::BF16);
         std::string nm(e.name, strnlen(e.name, sizeof(e.name)));
-        if (nm.ends_with("shared_experts.w1.weight") || nm.ends_with("shared_experts.w3.weight")) return 1;
-        if (nm.ends_with("shared_experts.w2.weight")) return 2;
-        if (shard_engram_wkv && nm.ends_with("engram.wkv.weight")) return 2;
-        return 0;
+
+        // 1. TP_EP_2X shared_experts load-time sharding (2x Spark)
+        if (shard_shared_2x && is_mxfp8 && e.ndims == 2 &&
+            (e.shape[0] % 64) == 0 && (e.shape[1] % 64) == 0) {
+            if (nm.ends_with("shared_experts.w1.weight") || nm.ends_with("shared_experts.w3.weight")) {
+                uint64_t half_r = static_cast<uint64_t>(e.shape[0] / 2);
+                return SliceSpec{1, header_.rank == 1 ? half_r : 0, half_r, 1};
+            }
+            if (nm.ends_with("shared_experts.w2.weight")) {
+                uint64_t half_c = static_cast<uint64_t>(e.shape[1] / 2);
+                return SliceSpec{2, header_.rank == 1 ? half_c : 0, half_c, 1};
+            }
+        }
+
+        // 2. Engram wkv column sharding across world_size >= 2 (exact 32-col alignment, e.g. 6144 -> 3072 or 2048)
+        if (shard_engram_wkv && is_mxfp8 && e.ndims == 2 && nm.ends_with("engram.wkv.weight") &&
+            engram_full_cols > 0 && e.shape[1] == engram_full_in &&
+            (engram_full_cols % static_cast<int64_t>(header_.world_size)) == 0 &&
+            (e.shape[0] % 32) == 0) {
+            uint64_t c_cnt = static_cast<uint64_t>(e.shape[1]) / static_cast<uint64_t>(header_.world_size);
+            if ((c_cnt % 32) == 0) {
+                return SliceSpec{2, c_cnt * static_cast<uint64_t>(header_.rank), c_cnt, 1};
+            }
+        }
+
+        // 3. EP_3X load-time uneven group-aligned TP=3 Attention sharding (3/3/2 groups = 24/24/16 heads).
+        //    Matches strict ".attn." suffix so indexer.wq_b.weight is never touched, and checks full shape
+        //    so pre-sharded checkpoints are never double-sliced.
+        if (shard_attn_3x && attn_g_count > 0 && attn_h_count > 0) {
+            if ((is_mxfp8 || is_bf16) && e.ndims == 2) {
+                const size_t eb = is_mxfp8 ? 1u : 2u;
+                if (nm.ends_with(".attn.wq_b.weight") &&
+                    e.shape[0] == static_cast<int64_t>(config_.num_attention_heads) * config_.head_dim) {
+                    uint64_t r0 = static_cast<uint64_t>(attn_h_start) * static_cast<uint64_t>(config_.head_dim);
+                    uint64_t rc = static_cast<uint64_t>(attn_h_count) * static_cast<uint64_t>(config_.head_dim);
+                    if (!is_mxfp8 || ((r0 % 32) == 0 && (rc % 32) == 0 && (e.shape[0] % 32) == 0 && (e.shape[1] % 32) == 0)) {
+                        return SliceSpec{1, r0, rc, eb};
+                    }
+                }
+                if (nm.ends_with(".attn.wo_a.weight") &&
+                    e.shape[0] == static_cast<int64_t>(config_.o_groups) * config_.o_lora_rank) {
+                    uint64_t r0 = static_cast<uint64_t>(attn_g_start) * static_cast<uint64_t>(config_.o_lora_rank);
+                    uint64_t rc = static_cast<uint64_t>(attn_g_count) * static_cast<uint64_t>(config_.o_lora_rank);
+                    if (!is_mxfp8 || ((r0 % 32) == 0 && (rc % 32) == 0 && (e.shape[0] % 32) == 0 && (e.shape[1] % 32) == 0)) {
+                        return SliceSpec{1, r0, rc, eb};
+                    }
+                }
+                if (nm.ends_with(".attn.wo_b.weight") &&
+                    e.shape[1] == static_cast<int64_t>(config_.o_groups) * config_.o_lora_rank) {
+                    uint64_t c0 = static_cast<uint64_t>(attn_g_start) * static_cast<uint64_t>(config_.o_lora_rank);
+                    uint64_t cc = static_cast<uint64_t>(attn_g_count) * static_cast<uint64_t>(config_.o_lora_rank);
+                    if (!is_mxfp8 || ((c0 % 32) == 0 && (cc % 32) == 0 && (e.shape[0] % 32) == 0 && (e.shape[1] % 32) == 0)) {
+                        return SliceSpec{2, c0, cc, eb};
+                    }
+                }
+            } else if (e.ndims == 1 && dt == TensorDType::FP32 &&
+                       nm.ends_with(".attn.attn_sink") &&
+                       e.shape[0] == config_.num_attention_heads) {
+                return SliceSpec{3, static_cast<uint64_t>(attn_h_start), static_cast<uint64_t>(attn_h_count), sizeof(float)};
+            }
+        }
+        return SliceSpec{};
     };
 
-    // Enforce quantizer/rules.md: native-3x (EP_3X) must preserve official weights with zero lossy requantization!
+    // Enforce quantizer/rules.md: native-3x (EP_3X) preserves official BF16 head by default;
+    // explicit opt-in SPARK_MXFP8_HEAD=1 allows on-the-fly MXFP8 head for max decode throughput.
     const bool mxfp8_head = (cuda_register &&
-                             header_.parallel_mode == static_cast<uint32_t>(ParallelMode::TP_EP_2X) &&
                              header_.world_size >= 2 &&
-                             !rcfg.keep_bf16_head);
+                             !rcfg.keep_bf16_head &&
+                             (header_.parallel_mode == static_cast<uint32_t>(ParallelMode::TP_EP_2X) ||
+                              rcfg.mxfp8_head));
     auto is_mxfp8_head = [&](const SpkwTensorEntry& e) -> bool {
         if (!mxfp8_head || e.dtype != static_cast<uint32_t>(TensorDType::BF16) || e.ndims != 2) return false;
         if (e.shape[0] <= 0 || e.shape[1] <= 0) return false;
-        if ((e.shape[0] % 32) != 0 || (e.shape[1] % 32) != 0 || e.data_offset == 0) return false;
+        if ((e.shape[1] % 32) != 0 || e.data_offset == 0) return false;
         uint64_t expected_bf16 = checked_mul_u64(
             checked_mul_u64(static_cast<uint64_t>(e.shape[0]), static_cast<uint64_t>(e.shape[1]), "head elems"),
             2ULL, "head bf16 bytes");
         if (e.data_bytes < expected_bf16) return false;
         std::string nm(e.name, strnlen(e.name, sizeof(e.name)));
-        return nm == "head.weight" || nm.ends_with("markov_head.head.weight");
+        // Keep tiny 22 MB markov_head in exact BF16 on EP_3X so DSpark draft acceptance stays at ~90%!
+        if (nm == "head.weight") return true;
+        return (header_.parallel_mode == static_cast<uint32_t>(ParallelMode::TP_EP_2X)) &&
+               nm.ends_with("markov_head.head.weight");
     };
 
     uint8_t* gpu_slab = nullptr;
@@ -261,28 +350,55 @@ void WeightStore::load_spkw(const std::string& path, bool cuda_register) {
     if (cuda_register) {
         for (uint32_t i = 0; i < header_.n_tensors; ++i) {
             const SpkwTensorEntry& e = entries[i];
-            int sk = shared_slice_kind(e);
+            SliceSpec sp = classify_slice(e);
             uint64_t db = e.data_bytes;
             uint64_t sb = e.scale_bytes;
-            if (sk == 1) {
-                db = checked_mul_u64(static_cast<uint64_t>(e.shape[0] / 2), static_cast<uint64_t>(e.shape[1]), "row-shard db");
-                sb = checked_mul_u64(static_cast<uint64_t>(e.shape[0] / 64), static_cast<uint64_t>(e.shape[1] / 32), "row-shard sb");
-                if (e.data_bytes < checked_mul_u64(db, 2ULL, "row-shard db2") ||
-                    e.scale_bytes < checked_mul_u64(sb, 2ULL, "row-shard sb2") ||
-                    e.data_offset == 0 || e.scale_offset == 0) {
+            if (sp.kind == 1) {
+                uint64_t full_r = static_cast<uint64_t>(e.shape[0]);
+                uint64_t full_c = static_cast<uint64_t>(e.shape[1]);
+                uint64_t full_db = checked_mul_u64(checked_mul_u64(full_r, full_c, "row-shard full elems"), sp.elem_bytes, "row-shard full db");
+                db = checked_mul_u64(checked_mul_u64(sp.count, full_c, "row-shard elems"), sp.elem_bytes, "row-shard db");
+                if (e.data_bytes < full_db || e.data_offset == 0 || sp.start + sp.count > full_r) {
                     throw std::runtime_error("Invalid row-shard tensor byte sizes/offsets in .spkw");
                 }
-            } else if (sk == 2) {
-                db = checked_mul_u64(static_cast<uint64_t>(e.shape[0]), static_cast<uint64_t>(e.shape[1] / 2), "col-shard db");
-                sb = checked_mul_u64(static_cast<uint64_t>(e.shape[0] / 32), static_cast<uint64_t>(e.shape[1] / 64), "col-shard sb");
-                if (e.data_bytes < checked_mul_u64(db, 2ULL, "col-shard db2") ||
-                    e.scale_bytes < checked_mul_u64(sb, 2ULL, "col-shard sb2") ||
-                    e.data_offset == 0 || e.scale_offset == 0) {
-                    throw std::runtime_error("Invalid col-shard tensor byte sizes in .spkw");
+                if (static_cast<TensorDType>(e.dtype) == TensorDType::MXFP8_UE8M0) {
+                    uint64_t full_sb = checked_mul_u64(full_r / 32, full_c / 32, "row-shard full sb");
+                    sb = checked_mul_u64(sp.count / 32, full_c / 32, "row-shard sb");
+                    if (e.scale_bytes < full_sb || e.scale_offset == 0) {
+                        throw std::runtime_error("Invalid row-shard MXFP8 scale sizes/offsets in .spkw");
+                    }
+                } else {
+                    sb = 0;
+                }
+            } else if (sp.kind == 2) {
+                uint64_t full_r = static_cast<uint64_t>(e.shape[0]);
+                uint64_t full_c = static_cast<uint64_t>(e.shape[1]);
+                uint64_t full_db = checked_mul_u64(checked_mul_u64(full_r, full_c, "col-shard full elems"), sp.elem_bytes, "col-shard full db");
+                db = checked_mul_u64(checked_mul_u64(full_r, sp.count, "col-shard elems"), sp.elem_bytes, "col-shard db");
+                if (e.data_bytes < full_db || e.data_offset == 0 || sp.start + sp.count > full_c) {
+                    throw std::runtime_error("Invalid col-shard tensor byte sizes/offsets in .spkw");
+                }
+                if (static_cast<TensorDType>(e.dtype) == TensorDType::MXFP8_UE8M0) {
+                    uint64_t full_sb = checked_mul_u64(full_r / 32, full_c / 32, "col-shard full sb");
+                    sb = checked_mul_u64(full_r / 32, sp.count / 32, "col-shard sb");
+                    if (e.scale_bytes < full_sb || e.scale_offset == 0) {
+                        throw std::runtime_error("Invalid col-shard MXFP8 scale sizes/offsets in .spkw");
+                    }
+                } else {
+                    sb = 0;
+                }
+            } else if (sp.kind == 3) {
+                uint64_t full_n = static_cast<uint64_t>(e.shape[0]);
+                uint64_t full_db = checked_mul_u64(full_n, sp.elem_bytes, "1d-shard full db");
+                db = checked_mul_u64(sp.count, sp.elem_bytes, "1d-shard db");
+                sb = 0;
+                if (e.data_bytes < full_db || e.data_offset == 0 || sp.start + sp.count > full_n) {
+                    throw std::runtime_error("Invalid 1d-shard tensor byte sizes/offsets in .spkw");
                 }
             } else if (is_mxfp8_head(e)) {
                 db = checked_mul_u64(static_cast<uint64_t>(e.shape[0]), static_cast<uint64_t>(e.shape[1]), "mxfp8 head db");
-                sb = checked_mul_u64(static_cast<uint64_t>(e.shape[0] / 32), static_cast<uint64_t>(e.shape[1] / 32), "mxfp8 head sb");
+                sb = checked_mul_u64((static_cast<uint64_t>(e.shape[0]) + 31ULL) / 32ULL,
+                                     static_cast<uint64_t>(e.shape[1] / 32), "mxfp8 head sb");
             }
             if (db > 0 && e.data_offset > 0) {
                 total_gpu_bytes = checked_add_u64(total_gpu_bytes, checked_align256(db), "total_gpu_bytes");
@@ -338,26 +454,36 @@ void WeightStore::load_spkw(const std::string& path, bool cuda_register) {
         return dst_ptr;
     };
 
-    auto get_col_half_dev_ptr = [&](uint64_t off, uint64_t rows, uint64_t full_cols, uint32_t rank) -> const void* {
-        uint64_t half_cols = full_cols / 2;
-        uint64_t half_bytes = rows * half_cols;
-        check_file_range(off, rows * full_cols, file_size_, "col_half tensor");
-        uint8_t* dst_ptr = alloc_from_slab(half_bytes);
-        uint64_t col_off = (rank == 1) ? half_cols : 0;
-        // Stream in <= 16 MiB strips to keep transient host RAM tiny during 157 MB engram.wkv sharding
+    auto get_col_slice_dev_ptr = [&](uint64_t off, uint64_t rows, uint64_t full_cols,
+                                     uint64_t col_start, uint64_t col_count, size_t elem_bytes) -> const void* {
+        uint64_t full_row_b = full_cols * static_cast<uint64_t>(elem_bytes);
+        uint64_t slice_off_b = col_start * static_cast<uint64_t>(elem_bytes);
+        uint64_t slice_row_b = col_count * static_cast<uint64_t>(elem_bytes);
+        uint64_t slice_bytes = rows * slice_row_b;
+        uint64_t full_bytes = rows * full_row_b;
+        check_file_range(off, full_bytes, file_size_, "col_slice tensor");
+        uint8_t* dst_ptr = alloc_from_slab(slice_bytes);
+        // Stream in <= 16 MiB strips to keep transient host RAM tiny during wo_b / engram.wkv sharding
         constexpr uint64_t STRIP_BYTES = 16ULL * 1024 * 1024;
-        uint64_t strip_rows = std::max<uint64_t>(1, std::min<uint64_t>(rows, STRIP_BYTES / std::max<uint64_t>(1, full_cols)));
-        std::vector<uint8_t> full_buf(strip_rows * full_cols);
-        std::vector<uint8_t> half_buf(strip_rows * half_cols);
+        uint64_t strip_rows = std::max<uint64_t>(1, std::min<uint64_t>(rows, STRIP_BYTES / std::max<uint64_t>(1, full_row_b)));
+        std::vector<uint8_t> full_buf(strip_rows * full_row_b);
+        std::vector<uint8_t> slice_buf(strip_rows * slice_row_b);
         for (uint64_t r0 = 0; r0 < rows; r0 += strip_rows) {
             uint64_t nr = std::min(strip_rows, rows - r0);
-            read_file_exact(off + r0 * full_cols, full_buf.data(), nr * full_cols);
+            read_file_exact(off + r0 * full_row_b, full_buf.data(), nr * full_row_b);
             for (uint64_t r = 0; r < nr; ++r) {
-                std::memcpy(half_buf.data() + r * half_cols,
-                            full_buf.data() + r * full_cols + col_off,
-                            half_cols);
+                std::memcpy(slice_buf.data() + r * slice_row_b,
+                            full_buf.data() + r * full_row_b + slice_off_b,
+                            slice_row_b);
             }
-            SPARK_CUDA_CHECK(cudaMemcpy(dst_ptr + r0 * half_cols, half_buf.data(), nr * half_cols, cudaMemcpyHostToDevice));
+            SPARK_CUDA_CHECK(cudaMemcpy(dst_ptr + r0 * slice_row_b, slice_buf.data(), nr * slice_row_b, cudaMemcpyHostToDevice));
+        }
+        if (off + full_bytes > fadvise_done + (256ULL * 1024 * 1024)) {
+#if defined(POSIX_FADV_DONTNEED)
+            ::posix_fadvise(fd_, static_cast<off_t>(fadvise_done),
+                            static_cast<off_t>((off + full_bytes) - fadvise_done), POSIX_FADV_DONTNEED);
+#endif
+            fadvise_done = off + full_bytes;
         }
         return dst_ptr;
     };
@@ -372,37 +498,60 @@ void WeightStore::load_spkw(const std::string& path, bool cuda_register) {
         t.bpw_x100 = e.bpw_x100;
         t.flags = e.flags;
 
-        int sk = shared_slice_kind(e);
-        if (sk == 1) {
-            // Row-shard shared_experts.{w1,w3} across 2x Spark (halves VRAM & bandwidth!)
-            uint64_t db = e.data_bytes / 2;
-            uint64_t sb = e.scale_bytes / 2;
-            uint64_t doff = e.data_offset + (header_.rank == 1 ? db : 0);
-            uint64_t soff = e.scale_offset + (header_.rank == 1 ? sb : 0);
-            t.shape[0] = e.shape[0] / 2;
+        SliceSpec sp = classify_slice(e);
+        if (sp.kind == 1) {
+            // Row-shard 2D weight (shared_experts.{w1,w3} on 2x, attn.{wq_b,wo_a} on 3x)
+            uint64_t full_c = static_cast<uint64_t>(e.shape[1]);
+            uint64_t db = sp.count * full_c * static_cast<uint64_t>(sp.elem_bytes);
+            uint64_t doff = e.data_offset + sp.start * full_c * static_cast<uint64_t>(sp.elem_bytes);
+            t.shape[0] = static_cast<int64_t>(sp.count);
             t.data_bytes = db;
-            t.scale_bytes = sb;
             t.aux_bytes = 0;
             t.data = get_dev_ptr(doff, db);
-            t.scale = get_dev_ptr(soff, sb);
             t.aux = nullptr;
-        } else if (sk == 2) {
-            // Col-shard shared_experts.w2 across 2x Spark (fuses into ONE MoE AllReduce!)
-            t.shape[1] = e.shape[1] / 2;
-            t.data_bytes = e.data_bytes / 2;
-            t.scale_bytes = e.scale_bytes / 2;
+            if (t.dtype == TensorDType::MXFP8_UE8M0) {
+                uint64_t sb = (sp.count / 32) * (full_c / 32);
+                uint64_t soff = e.scale_offset + (sp.start / 32) * (full_c / 32);
+                t.scale_bytes = sb;
+                t.scale = get_dev_ptr(soff, sb);
+            } else {
+                t.scale_bytes = 0;
+                t.scale = nullptr;
+            }
+        } else if (sp.kind == 2) {
+            // Col-shard 2D weight (shared_experts.w2 on 2x, engram.wkv on 2x/3x, attn.wo_b on 3x)
+            uint64_t full_r = static_cast<uint64_t>(e.shape[0]);
+            uint64_t full_c = static_cast<uint64_t>(e.shape[1]);
+            t.shape[1] = static_cast<int64_t>(sp.count);
+            t.data_bytes = full_r * sp.count * static_cast<uint64_t>(sp.elem_bytes);
             t.aux_bytes = 0;
-            t.data = get_col_half_dev_ptr(e.data_offset, static_cast<uint64_t>(e.shape[0]),
-                                          static_cast<uint64_t>(e.shape[1]), header_.rank);
-            t.scale = get_col_half_dev_ptr(e.scale_offset, static_cast<uint64_t>(e.shape[0] / 32),
-                                           static_cast<uint64_t>(e.shape[1] / 32), header_.rank);
+            t.data = get_col_slice_dev_ptr(e.data_offset, full_r, full_c, sp.start, sp.count, sp.elem_bytes);
+            t.aux = nullptr;
+            if (t.dtype == TensorDType::MXFP8_UE8M0) {
+                t.scale_bytes = (full_r / 32) * (sp.count / 32);
+                t.scale = get_col_slice_dev_ptr(e.scale_offset, full_r / 32, full_c / 32,
+                                                sp.start / 32, sp.count / 32, 1);
+            } else {
+                t.scale_bytes = 0;
+                t.scale = nullptr;
+            }
+        } else if (sp.kind == 3) {
+            // 1D slice (attn.attn_sink FP32 on 3x)
+            uint64_t db = sp.count * static_cast<uint64_t>(sp.elem_bytes);
+            uint64_t doff = e.data_offset + sp.start * static_cast<uint64_t>(sp.elem_bytes);
+            t.shape[0] = static_cast<int64_t>(sp.count);
+            t.data_bytes = db;
+            t.scale_bytes = 0;
+            t.aux_bytes = 0;
+            t.data = get_dev_ptr(doff, db);
+            t.scale = nullptr;
             t.aux = nullptr;
         } else if (is_mxfp8_head(e)) {
             // On-the-fly MXFP8 E4M3FN + UE8M0 (32x32) quantization of head.weight:
             // Halves 662 MB -> 331 MB VRAM & doubles both lm_head and DSpark draft head bandwidth!
             uint64_t rows = static_cast<uint64_t>(e.shape[0]);
             uint64_t cols = static_cast<uint64_t>(e.shape[1]);
-            uint64_t rblk = rows / 32;
+            uint64_t rblk = (rows + 31ULL) / 32ULL;
             uint64_t cblk = cols / 32;
             uint64_t db = rows * cols;
             uint64_t sb = rblk * cblk;
@@ -414,12 +563,14 @@ void WeightStore::load_spkw(const std::string& path, bool cuda_register) {
             std::vector<uint8_t> q_strip(STRIP_BLKS * 32 * cols);
             for (uint64_t rb0 = 0; rb0 < rblk; rb0 += STRIP_BLKS) {
                 uint64_t cur_rb = std::min(STRIP_BLKS, rblk - rb0);
-                uint64_t cur_rows = cur_rb * 32;
-                read_file_exact(e.data_offset + rb0 * 32 * cols * 2, bf_strip.data(), cur_rows * cols * 2);
+                uint64_t row_off = rb0 * 32;
+                uint64_t cur_rows = std::min<uint64_t>(cur_rb * 32, rows - row_off);
+                read_file_exact(e.data_offset + row_off * cols * 2, bf_strip.data(), cur_rows * cols * 2);
                 for (uint64_t lr = 0; lr < cur_rb; ++lr) {
+                    uint64_t dr_lim = std::min<uint64_t>(32, cur_rows - lr * 32);
                     for (uint64_t cb = 0; cb < cblk; ++cb) {
                         float amax = 0.0f;
-                        for (uint64_t dr = 0; dr < 32; ++dr) {
+                        for (uint64_t dr = 0; dr < dr_lim; ++dr) {
                             const uint16_t* rp = bf_strip.data() + (lr * 32 + dr) * cols + cb * 32;
                             for (uint64_t dc = 0; dc < 32; ++dc) {
                                 uint32_t u = static_cast<uint32_t>(rp[dc]) << 16;
@@ -440,7 +591,7 @@ void WeightStore::load_spkw(const std::string& path, bool cuda_register) {
                             inv_sc = 1.0f / sc_f;
                         }
                         s_host[(rb0 + lr) * cblk + cb] = sc_u8;
-                        for (uint64_t dr = 0; dr < 32; ++dr) {
+                        for (uint64_t dr = 0; dr < dr_lim; ++dr) {
                             const uint16_t* rp = bf_strip.data() + (lr * 32 + dr) * cols + cb * 32;
                             uint8_t* qp = q_strip.data() + (lr * 32 + dr) * cols + cb * 32;
                             for (uint64_t dc = 0; dc < 32; ++dc) {
@@ -453,7 +604,7 @@ void WeightStore::load_spkw(const std::string& path, bool cuda_register) {
                         }
                     }
                 }
-                SPARK_CUDA_CHECK(cudaMemcpy(d_dst + rb0 * 32 * cols, q_strip.data(), cur_rows * cols, cudaMemcpyHostToDevice));
+                SPARK_CUDA_CHECK(cudaMemcpy(d_dst + row_off * cols, q_strip.data(), cur_rows * cols, cudaMemcpyHostToDevice));
             }
             SPARK_CUDA_CHECK(cudaMemcpy(s_dst, s_host.data(), sb, cudaMemcpyHostToDevice));
             t.dtype = TensorDType::MXFP8_UE8M0;
@@ -647,10 +798,23 @@ void WeightStore::apply_overlay(const std::string& spko_path, bool cuda_register
                 throw std::runtime_error("Invalid overlay slice dimensions for: " + name);
             }
             int col_start = 0, col_count = 0;
-            ModelConfig::shard_range(static_cast<int>(full_cols),
-                                     static_cast<int>(header_.rank),
-                                     static_cast<int>(header_.world_size),
-                                     col_start, col_count);
+            if (name.ends_with(".attn.wo_b.weight") &&
+                config_.o_groups > 0 && config_.o_lora_rank > 0 &&
+                full_cols == static_cast<int64_t>(config_.o_groups) * config_.o_lora_rank) {
+                int gs = 0, gc = 0, hs = 0, hc = 0;
+                ModelConfig::attn_group_shard(config_.o_groups, config_.num_attention_heads,
+                                              static_cast<int>(header_.rank),
+                                              static_cast<int>(header_.world_size),
+                                              gs, gc, hs, hc,
+                                              RuntimeConfig::global().attn_small_rank);
+                col_start = gs * config_.o_lora_rank;
+                col_count = gc * config_.o_lora_rank;
+            } else {
+                ModelConfig::shard_range(static_cast<int>(full_cols),
+                                         static_cast<int>(header_.rank),
+                                         static_cast<int>(header_.world_size),
+                                         col_start, col_count);
+            }
             if (col_count != dst.shape[1]) {
                 throw std::runtime_error("Overlay column slice width mismatch for: " + name);
             }

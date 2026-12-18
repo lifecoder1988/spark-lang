@@ -149,22 +149,41 @@ void EngramTableNVMe::open(const std::string& spke_path, size_t max_cache_rows) 
     block_size_ = hdr.block_size;
     row_stride_ = hdr.row_stride;
     data_offset_ = hdr.data_offset;
+    direct_limit_ = fsz & ~4095ULL;
     buffered_bytes_since_fadvise_.store(0, std::memory_order_relaxed);
     io_errors_.store(0, std::memory_order_relaxed);
-    // O_DIRECT uses an 8 KiB aligned bounce buffer and requires 4096B-aligned EOF for safe tail-page reads;
-    // fall back cleanly to buffered pread + fadvise if row_stride_ > 4096 or EOF is unpadded.
-    if (use_direct_ && (row_stride_ > 4096 || (fsz % 4096ULL) != 0ULL)) {
-        if ((fsz % 4096ULL) != 0ULL) {
-            SPARK_LOG_WARN("Engram .spke EOF not 4096B-aligned (" << fsz << " B) in " << spke_path
-                           << "; falling back to buffered pread to avoid O_DIRECT tail-page EINVAL");
-        }
+    // O_DIRECT uses an 8 KiB aligned bounce buffer. When EOF is not 4096B-aligned, keep O_DIRECT
+    // active for all aligned reads within [0, direct_limit_) (99.99999% of rows) and open a
+    // buffered tail_fd_ solely for the final partial 4 KiB page to avoid EINVAL without losing
+    // O_DIRECT random IOPS performance!
+    if (use_direct_ && row_stride_ > 4096) {
         ::close(fd_);
         use_direct_ = false;
+        direct_limit_ = 0;
         fd_ = ::open(spke_path.c_str(), O_RDONLY);
         if (fd_ < 0) throw std::runtime_error("Failed to reopen Engram .spke file: " + spke_path);
 #if defined(POSIX_FADV_RANDOM)
         ::posix_fadvise(fd_, 0, 0, POSIX_FADV_RANDOM);
 #endif
+    } else if (use_direct_ && (fsz % 4096ULL) != 0ULL) {
+        tail_fd_ = ::open(spke_path.c_str(), O_RDONLY);
+        if (tail_fd_ < 0) {
+            // Fall back cleanly if opening secondary buffered fd fails
+            ::close(fd_);
+            use_direct_ = false;
+            direct_limit_ = 0;
+            fd_ = ::open(spke_path.c_str(), O_RDONLY);
+            if (fd_ < 0) throw std::runtime_error("Failed to reopen Engram .spke file: " + spke_path);
+#if defined(POSIX_FADV_RANDOM)
+            ::posix_fadvise(fd_, 0, 0, POSIX_FADV_RANDOM);
+#endif
+        } else {
+#if defined(POSIX_FADV_RANDOM)
+            ::posix_fadvise(tail_fd_, 0, 0, POSIX_FADV_RANDOM);
+#endif
+            SPARK_LOG_INFO("Engram .spke O_DIRECT enabled with buffered tail-page fallback ("
+                           << (fsz - direct_limit_) << " B tail) for " << spke_path);
+        }
     }
     if (!use_direct_ && num_embeddings_ > 1000000ULL) {
         std::cerr << "[spark-engram] WARNING: O_DIRECT unavailable for " << spke_path
@@ -237,17 +256,33 @@ void EngramTableNVMe::start_pool(size_t n_workers) {
                             uint64_t aoff = off & ~4095ULL;
                             size_t in = static_cast<size_t>(off - aoff);
                             size_t len = (in + row_stride_ <= 4096) ? 4096 : 8192;
-                            ssize_t n = pread_retry(fd_, dbuf, len, static_cast<off_t>(aoff), true);
-                            if (n >= static_cast<ssize_t>(in + row_stride_)) {
-                                std::memcpy(dst, dbuf + in, row_stride_);
-                                row_ok = true;
+                            if (aoff + len <= direct_limit_) {
+                                ssize_t n = pread_retry(fd_, dbuf, len, static_cast<off_t>(aoff), true);
+                                if (n >= static_cast<ssize_t>(in + row_stride_)) {
+                                    std::memcpy(dst, dbuf + in, row_stride_);
+                                    row_ok = true;
+                                } else {
+                                    std::memset(dst, 0, row_stride_);
+                                    uint64_t ec = io_errors_.fetch_add(1, std::memory_order_relaxed) + 1;
+                                    if (ec <= 5 || (ec & (ec - 1)) == 0) {
+                                        SPARK_LOG_WARN("Engram O_DIRECT pread failed (row=" << idx << ", ret=" << n
+                                                       << ", errno=" << errno << ", total_errors=" << ec << ")");
+                                    }
+                                }
+                            } else if (tail_fd_ >= 0) {
+                                ssize_t n = pread_retry(tail_fd_, dst, row_stride_, static_cast<off_t>(off), false);
+                                if (n == static_cast<ssize_t>(row_stride_)) {
+                                    row_ok = true;
+                                } else {
+                                    std::memset(dst, 0, row_stride_);
+                                    uint64_t ec = io_errors_.fetch_add(1, std::memory_order_relaxed) + 1;
+                                    if (ec <= 5 || (ec & (ec - 1)) == 0) {
+                                        SPARK_LOG_WARN("Engram tail-page buffered pread failed (row=" << idx << ", ret=" << n
+                                                       << ", errno=" << errno << ", total_errors=" << ec << ")");
+                                    }
+                                }
                             } else {
                                 std::memset(dst, 0, row_stride_);
-                                uint64_t ec = io_errors_.fetch_add(1, std::memory_order_relaxed) + 1;
-                                if (ec <= 5 || (ec & (ec - 1)) == 0) {
-                                    SPARK_LOG_WARN("Engram O_DIRECT pread failed (row=" << idx << ", ret=" << n
-                                                   << ", errno=" << errno << ", total_errors=" << ec << ")");
-                                }
                             }
                         } else {
                             ssize_t n = pread_retry(fd_, dst, row_stride_, static_cast<off_t>(off), false);
@@ -306,7 +341,15 @@ void EngramTableNVMe::close() {
         ::close(fd_);
         fd_ = -1;
     }
+    if (tail_fd_ >= 0) {
+#if defined(POSIX_FADV_DONTNEED)
+        ::posix_fadvise(tail_fd_, 0, 0, POSIX_FADV_DONTNEED);
+#endif
+        ::close(tail_fd_);
+        tail_fd_ = -1;
+    }
     use_direct_ = false;
+    direct_limit_ = 0;
     std::lock_guard<std::mutex> lk(cache_mu_);
     max_cache_rows_ = 0;
     cache_index_.clear();

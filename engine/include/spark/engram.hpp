@@ -46,7 +46,9 @@ private:
     void lookup_raw_batch(const int64_t* indices, size_t n_rows, std::vector<uint8_t>& out_raw);
 
     int fd_ = -1;
+    int tail_fd_ = -1;
     bool use_direct_ = false;
+    uint64_t direct_limit_ = 0;
     uint64_t num_embeddings_ = 0;
     uint32_t head_dim_ = 256;
     uint32_t block_size_ = 32;
@@ -65,9 +67,10 @@ private:
     std::unordered_map<int64_t, uint32_t> cache_index_;
 
     // Two-tier persistent worker pool for concurrent NVMe pread() (zero per-step std::thread spawn!):
-    // - Small batches (<= 96 misses, Decode/Verify): wakes only 24 fast workers (no wake overhead).
-    // - Large batches (> 96 misses, Prefill): wakes all 128 workers (~526K 4KB random IOPS vs ~82K at QD=24!).
-    static constexpr size_t kFastPoolWorkers = 24;
+    // - Small batches (<= 96 misses, Decode/Verify): wakes 48 fast workers so M=6 (6*8=48 misses) completes
+    //   in ONE single NVMe wave (fully hidden behind Layer 0!).
+    // - Large batches (> 96 misses, Prefill): wakes all 128 workers (~526K 4KB random IOPS!).
+    static constexpr size_t kFastPoolWorkers = 48;
     static constexpr size_t kFullPoolWorkers = 128;
     std::mutex dispatch_mu_;
     std::mutex pool_mu_;

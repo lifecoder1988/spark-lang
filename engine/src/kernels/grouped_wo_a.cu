@@ -222,69 +222,85 @@ __global__ void grouped_wo_a_tc_mxfp8_kernel(
     pdl_trigger_next();
 }
 
-template <int M_TILE>
+template <int M_TILE, bool EXACT_M = false>
 __global__ void grouped_wo_a_batched_mxfp8_kernel(
     const __nv_bfloat16* __restrict__ o,
     const uint8_t* __restrict__ wo_a,
     const uint8_t* __restrict__ wo_a_scale,
     __nv_bfloat16* __restrict__ out,
     int M, int G, int R, int D_in) {
-    int warp_id = threadIdx.x >> 5;
-    int lane    = threadIdx.x & 31;
-    int gr      = blockIdx.x * 4 + warp_id;  // 1 row/warp -> ~44 regs, 2x occupancy!
-    int m_base  = blockIdx.y * M_TILE;
+    const int warp_id = threadIdx.x >> 5;
+    const int lane    = threadIdx.x & 31;
+    const int gr      = blockIdx.x * 8 + warp_id;  // 8 warps/block + 2-stage software prefetch!
+    const int m_base  = blockIdx.y * M_TILE;
     if (gr >= G * R || m_base >= M) return;
-    int m_cnt = min(M_TILE, M - m_base);
+    const int m_cnt = EXACT_M ? M_TILE : min(M_TILE, M - m_base);
 
-    int g = gr / R;
+    const int g = gr / R;
     const int k_blocks = (D_in + 31) >> 5;
     const uint8_t* srow = wo_a_scale + static_cast<size_t>(gr >> 5) * k_blocks;
     const int n_chunks16 = D_in >> 4;
     const uint4* w_ptr = reinterpret_cast<const uint4*>(wo_a + static_cast<size_t>(gr) * D_in);
 
+    const uint4* o_ptrs[M_TILE];
     float acc[M_TILE];
     #pragma unroll
-    for (int m = 0; m < M_TILE; ++m) acc[m] = 0.0f;
+    for (int m = 0; m < M_TILE; ++m) {
+        int gm = (EXACT_M || m < m_cnt) ? (m_base + m) : m_base;
+        o_ptrs[m] = reinterpret_cast<const uint4*>(o + (static_cast<size_t>(gm) * G + g) * D_in);
+        acc[m] = 0.0f;
+    }
 
     pdl_wait_producer();
-    for (int ci = lane; ci < n_chunks16; ci += 32) {
-        uint4 wv = qg_ld_cs_u4(w_ptr + ci);
-        float sc = ue8m0_decode(__ldg(srow + (ci >> 1)));
-
-        const uint16_t* p = reinterpret_cast<const uint16_t*>(&wv);
-        float2 wf[8];
-        #pragma unroll
-        for (int j = 0; j < 8; ++j) wf[j] = hw_e4m3x2_to_f32x2(p[j]);
-
-        #pragma unroll
-        for (int m = 0; m < M_TILE; ++m) {
-            if (m < m_cnt) {
-                const uint4* o8 = reinterpret_cast<const uint4*>(o + (static_cast<size_t>(m_base + m) * G + g) * D_in);
-                uint4 ov0 = __ldg(o8 + ci * 2);
-                uint4 ov1 = __ldg(o8 + ci * 2 + 1);
-                const __nv_bfloat162* o2a = reinterpret_cast<const __nv_bfloat162*>(&ov0);
-                const __nv_bfloat162* o2b = reinterpret_cast<const __nv_bfloat162*>(&ov1);
-                float blk = 0.0f;
-                #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    float2 oa = __bfloat1622float2(o2a[j]);
-                    blk = fmaf(oa.x, wf[j].x, blk);
-                    blk = fmaf(oa.y, wf[j].y, blk);
-                }
-                #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    float2 ob = __bfloat1622float2(o2b[j]);
-                    blk = fmaf(ob.x, wf[4 + j].x, blk);
-                    blk = fmaf(ob.y, wf[4 + j].y, blk);
-                }
-                acc[m] = fmaf(blk, sc, acc[m]);
+    if (lane < n_chunks16) {
+        uint4 wv = qg_ld_cs_u4(w_ptr + lane);
+        uint8_t sc_b = __ldg(srow + (lane >> 1));
+        for (int ci = lane; ci < n_chunks16; ci += 32) {
+            const int next_ci = ci + 32;
+            uint4 wv_next = make_uint4(0, 0, 0, 0);
+            uint8_t sc_next = 0;
+            if (next_ci < n_chunks16) {
+                wv_next = qg_ld_cs_u4(w_ptr + next_ci);
+                sc_next = __ldg(srow + (next_ci >> 1));
             }
+            float sc = ue8m0_decode(sc_b);
+            const uint16_t* p = reinterpret_cast<const uint16_t*>(&wv);
+            float2 wf[8];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) wf[j] = hw_e4m3x2_to_f32x2(p[j]);
+
+            #pragma unroll
+            for (int m = 0; m < M_TILE; ++m) {
+                if (EXACT_M || m < m_cnt) {
+                    const uint4* o8 = o_ptrs[m];
+                    uint4 ov0 = __ldg(o8 + ci * 2);
+                    uint4 ov1 = __ldg(o8 + ci * 2 + 1);
+                    const __nv_bfloat162* o2a = reinterpret_cast<const __nv_bfloat162*>(&ov0);
+                    const __nv_bfloat162* o2b = reinterpret_cast<const __nv_bfloat162*>(&ov1);
+                    float blk = 0.0f;
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        float2 oa = __bfloat1622float2(o2a[j]);
+                        blk = fmaf(oa.x, wf[j].x, blk);
+                        blk = fmaf(oa.y, wf[j].y, blk);
+                    }
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        float2 ob = __bfloat1622float2(o2b[j]);
+                        blk = fmaf(ob.x, wf[4 + j].x, blk);
+                        blk = fmaf(ob.y, wf[4 + j].y, blk);
+                    }
+                    acc[m] = fmaf(blk, sc, acc[m]);
+                }
+            }
+            wv = wv_next;
+            sc_b = sc_next;
         }
     }
 
     #pragma unroll
     for (int m = 0; m < M_TILE; ++m) {
-        if (m < m_cnt) {
+        if (EXACT_M || m < m_cnt) {
             float v = warp_sum(acc[m]);
             if (lane == 0) out[static_cast<size_t>(m_base + m) * (G * R) + gr] = __float2bfloat16(v);
         }
@@ -321,19 +337,20 @@ void launch_grouped_wo_a_tensor(
     if (wo_a.dtype == TensorDType::MXFP8_UE8M0) {
         int total = n_local_groups * o_lora_rank;
         if (M >= 2 && M <= 16 && (o_lora_rank % 32 == 0) && (group_in_dim % 32 == 0)) {
-            auto run_woa_b = [&](auto m_tag) {
+            auto run_woa_b = [&](auto m_tag, auto exact_tag) {
                 constexpr int MT = decltype(m_tag)::value;
-                dim3 grid((total + 3) / 4, (M + MT - 1) / MT);
-                launch_pdl(grouped_wo_a_batched_mxfp8_kernel<MT>, grid, dim3(128), 0, stream,
+                constexpr bool EX = decltype(exact_tag)::value;
+                dim3 grid((total + 7) / 8, (M + MT - 1) / MT);
+                launch_pdl(grouped_wo_a_batched_mxfp8_kernel<MT, EX>, grid, dim3(256), 0, stream,
                     o, static_cast<const uint8_t*>(wo_a.data),
                     static_cast<const uint8_t*>(wo_a.scale), out, M, n_local_groups, o_lora_rank, group_in_dim);
             };
-            if (M == 2) run_woa_b(std::integral_constant<int, 2>{});
-            else if (M == 3) run_woa_b(std::integral_constant<int, 3>{});
-            else if (M == 4) run_woa_b(std::integral_constant<int, 4>{});
-            else if (M == 5) run_woa_b(std::integral_constant<int, 5>{});
-            else if (M == 6) run_woa_b(std::integral_constant<int, 6>{});
-            else run_woa_b(std::integral_constant<int, 8>{});
+            if (M == 2) run_woa_b(std::integral_constant<int, 2>{}, std::true_type{});
+            else if (M == 3) run_woa_b(std::integral_constant<int, 3>{}, std::true_type{});
+            else if (M == 4) run_woa_b(std::integral_constant<int, 4>{}, std::true_type{});
+            else if (M == 5) run_woa_b(std::integral_constant<int, 5>{}, std::true_type{});
+            else if (M == 6) run_woa_b(std::integral_constant<int, 6>{}, std::true_type{});
+            else run_woa_b(std::integral_constant<int, 8>{}, std::false_type{});
         } else if (M > 16 && (o_lora_rank % 64 == 0) && (group_in_dim % 32 == 0)) {
             detail::launch_mxfp8_grouped_wo_a_tc(
                 o, static_cast<const uint8_t*>(wo_a.data), static_cast<const uint8_t*>(wo_a.scale),

@@ -17,7 +17,10 @@ struct RuntimeConfig {
 
     // Weight loading (.spkw)
     bool keep_full_engram_wkv = false;   // SPARK_KEEP_FULL_ENGRAM_WKV
+    bool keep_full_attn = false;         // SPARK_KEEP_FULL_ATTN
+    int attn_small_rank = -1;            // SPARK_ATTN_SMALL_RANK (-1 = default last rank)
     bool keep_bf16_head = false;         // SPARK_KEEP_BF16_HEAD
+    bool mxfp8_head = false;             // SPARK_MXFP8_HEAD (opt-in MXFP8 head on EP_3X)
 
     // Execution, caching & speculative decoding
     bool disable_decode_graph = false;   // SPARK_DISABLE_DECODE_GRAPH

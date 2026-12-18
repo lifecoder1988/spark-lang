@@ -32,7 +32,8 @@ namespace spark {
 namespace {
 
 constexpr size_t RDMA_STAGE_BYTES = 8 * 1024 * 1024;  // 8 MiB persistent MR per peer per rail
-constexpr int MAX_RDMA_RAILS = 2;
+constexpr int MAX_RDMA_RAILS = 4;                     // Up to 4 ConnectX-7 HCAs per DGX Spark (2x dual-rail per edge in 3-node mesh)
+constexpr int MAX_PEER_RAILS = 2;                     // Up to 2 parallel rails per peer edge (400GbE)
 
 inline size_t dual_rail_threshold_bytes() {
     return RuntimeConfig::global().rdma_dual_kb * 1024ULL;
@@ -233,7 +234,7 @@ struct PeerRailQp {
 struct PeerConn {
     int ctrl_fd = -1;
     int n_rails = 0;
-    PeerRailQp rails[MAX_RDMA_RAILS];
+    PeerRailQp rails[MAX_PEER_RAILS];
 };
 
 // Native Dual-Rail ConnectX-7 RoCE v2 RC-QP Communicator supporting N=2 & N=3 DGX Spark clusters:
@@ -342,7 +343,7 @@ public:
 
     void cleanup() noexcept {
         for (auto& pc : peers_) {
-            for (int r = 0; r < MAX_RDMA_RAILS; ++r) {
+            for (int r = 0; r < MAX_PEER_RAILS; ++r) {
                 auto& pq = pc.rails[r];
                 if (pq.recv_slot_ev[0]) { cudaEventDestroy(pq.recv_slot_ev[0]); pq.recv_slot_ev[0] = nullptr; }
                 if (pq.recv_slot_ev[1]) { cudaEventDestroy(pq.recv_slot_ev[1]); pq.recv_slot_ev[1] = nullptr; }
@@ -645,6 +646,160 @@ public:
         return slot_off;
     }
 
+    // Parallel 2-peer exchange for 3-node switchless triangle (both peers in 1 single RTT!).
+    // Caller must have populated q_lo.send_buf and q_hi.send_buf with `bytes`.
+    void rdma_exchange_two_peers_inplace(
+        int p_lo, PeerRailQp& q_lo,
+        int p_hi, PeerRailQp& q_hi,
+        size_t bytes,
+        uint32_t& out_slot_lo, size_t& out_off_lo,
+        uint32_t& out_slot_hi, size_t& out_off_hi) {
+        if (bytes > RDMA_STAGE_BYTES) {
+            throw std::runtime_error("3-node RDMA exchange exceeds persistent MR size");
+        }
+        out_slot_lo = q_lo.recv_slot;
+        out_slot_hi = q_hi.recv_slot;
+        ensure_slot_idle(q_lo, out_slot_lo);
+        ensure_slot_idle(q_hi, out_slot_hi);
+        out_off_lo = static_cast<size_t>(out_slot_lo) * RDMA_STAGE_BYTES;
+        out_off_hi = static_cast<size_t>(out_slot_hi) * RDMA_STAGE_BYTES;
+
+        auto post_one = [&](int peer, PeerRailQp& pq, uint32_t slot, uint64_t wr_base) {
+            ibv_recv_wr rwr{}; ibv_recv_wr* bad_r = nullptr;
+            rwr.wr_id = wr_base + 1;
+            if (ibv_post_recv(pq.qp, &rwr, &bad_r) != 0) {
+                throw std::runtime_error("3-node ibv_post_recv failed for peer " + std::to_string(peer));
+            }
+            ibv_sge sge{};
+            sge.addr = reinterpret_cast<uintptr_t>(pq.send_buf);
+            sge.length = static_cast<uint32_t>(bytes);
+            sge.lkey = pq.send_mr->lkey;
+            ibv_send_wr swr{}; ibv_send_wr* bad_s = nullptr;
+            swr.wr_id = wr_base;
+            swr.sg_list = &sge;
+            swr.num_sge = 1;
+            swr.opcode = IBV_WR_RDMA_WRITE_WITH_IMM;
+            swr.send_flags = IBV_SEND_SIGNALED | ((bytes <= pq.max_inline_data) ? IBV_SEND_INLINE : 0);
+            swr.imm_data = htonl(static_cast<uint32_t>(bytes));
+            swr.wr.rdma.remote_addr = pq.remote_vaddr + static_cast<uint64_t>(slot) * RDMA_STAGE_BYTES;
+            swr.wr.rdma.rkey = pq.remote_rkey;
+            if (ibv_post_send(pq.qp, &swr, &bad_s) != 0) {
+                throw std::runtime_error("3-node ibv_post_send failed for peer " + std::to_string(peer));
+            }
+        };
+        post_one(p_lo, q_lo, out_slot_lo, static_cast<uint64_t>(p_lo) * 16 + 0);
+        post_one(p_hi, q_hi, out_slot_hi, static_cast<uint64_t>(p_hi) * 16 + 0);
+
+        bool slo = false, rlo = false, shi = false, rhi = false;
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+        auto poll_send = [](ibv_cq* cq, bool& flag) {
+            if (flag) return;
+            ibv_wc wc{};
+            int n = ibv_poll_cq(cq, 1, &wc);
+            if (n < 0) throw std::runtime_error("3-node ibv_poll_cq(send) error");
+            if (n == 1) {
+                if (wc.status != IBV_WC_SUCCESS) throw std::runtime_error("3-node RDMA send WC error");
+                flag = true;
+            }
+        };
+        auto poll_recv = [&](ibv_cq* cq, bool& flag, int peer) {
+            if (flag) return;
+            ibv_wc wc{};
+            int n = ibv_poll_cq(cq, 1, &wc);
+            if (n < 0) throw std::runtime_error("3-node ibv_poll_cq(recv) error");
+            if (n == 1) {
+                if (wc.status != IBV_WC_SUCCESS) throw std::runtime_error("3-node RDMA recv WC error");
+                uint32_t peer_bytes = ntohl(wc.imm_data);
+                if (peer_bytes != static_cast<uint32_t>(bytes)) {
+                    throw std::runtime_error("3-node RDMA size mismatch with peer " + std::to_string(peer));
+                }
+                flag = true;
+            }
+        };
+        uint32_t spins = 0;
+        while (!slo || !rlo || !shi || !rhi) {
+            poll_send(q_lo.send_cq, slo);
+            poll_recv(q_lo.recv_cq, rlo, p_lo);
+            poll_send(q_hi.send_cq, shi);
+            poll_recv(q_hi.recv_cq, rhi, p_hi);
+            if ((!slo || !rlo || !shi || !rhi) && ((++spins & 4095u) == 0u) &&
+                std::chrono::steady_clock::now() > deadline) {
+                throw std::runtime_error("3-node parallel RDMA exchange timeout");
+            }
+        }
+        q_lo.recv_slot ^= 1u;
+        q_hi.recv_slot ^= 1u;
+    }
+
+    // 4-rail simultaneous dual-striped exchange for 3-node switchless triangle (both peers x 2 CX7 rails = 800GbE!).
+    void rdma_exchange_two_peers_dual_rail_inplace(
+        int p_lo, PeerConn& pc_lo,
+        int p_hi, PeerConn& pc_hi,
+        size_t b0, size_t b1,
+        uint32_t& s_lo0, size_t& o_lo0, uint32_t& s_lo1, size_t& o_lo1,
+        uint32_t& s_hi0, size_t& o_hi0, uint32_t& s_hi1, size_t& o_hi1) {
+        PeerRailQp& lo0 = pc_lo.rails[0]; PeerRailQp& lo1 = pc_lo.rails[1];
+        PeerRailQp& hi0 = pc_hi.rails[0]; PeerRailQp& hi1 = pc_hi.rails[1];
+        s_lo0 = lo0.recv_slot; s_lo1 = lo1.recv_slot;
+        s_hi0 = hi0.recv_slot; s_hi1 = hi1.recv_slot;
+        ensure_slot_idle(lo0, s_lo0); ensure_slot_idle(lo1, s_lo1);
+        ensure_slot_idle(hi0, s_hi0); ensure_slot_idle(hi1, s_hi1);
+        o_lo0 = static_cast<size_t>(s_lo0) * RDMA_STAGE_BYTES;
+        o_lo1 = static_cast<size_t>(s_lo1) * RDMA_STAGE_BYTES;
+        o_hi0 = static_cast<size_t>(s_hi0) * RDMA_STAGE_BYTES;
+        o_hi1 = static_cast<size_t>(s_hi1) * RDMA_STAGE_BYTES;
+
+        auto post_one = [](PeerRailQp& pq, uint32_t slot, size_t len, uint64_t wr_base) {
+            ibv_recv_wr rwr{}; ibv_recv_wr* bad_r = nullptr;
+            rwr.wr_id = wr_base + 1;
+            if (ibv_post_recv(pq.qp, &rwr, &bad_r) != 0) throw std::runtime_error("4-rail ibv_post_recv failed");
+            ibv_sge sge{};
+            sge.addr = reinterpret_cast<uintptr_t>(pq.send_buf);
+            sge.length = static_cast<uint32_t>(len);
+            sge.lkey = pq.send_mr->lkey;
+            ibv_send_wr swr{}; ibv_send_wr* bad_s = nullptr;
+            swr.wr_id = wr_base;
+            swr.sg_list = &sge; swr.num_sge = 1;
+            swr.opcode = IBV_WR_RDMA_WRITE_WITH_IMM;
+            swr.send_flags = IBV_SEND_SIGNALED;
+            swr.imm_data = htonl(static_cast<uint32_t>(len));
+            swr.wr.rdma.remote_addr = pq.remote_vaddr + static_cast<uint64_t>(slot) * RDMA_STAGE_BYTES;
+            swr.wr.rdma.rkey = pq.remote_rkey;
+            if (ibv_post_send(pq.qp, &swr, &bad_s) != 0) throw std::runtime_error("4-rail ibv_post_send failed");
+        };
+        post_one(lo0, s_lo0, b0, static_cast<uint64_t>(p_lo) * 16 + 0);
+        post_one(lo1, s_lo1, b1, static_cast<uint64_t>(p_lo) * 16 + 4);
+        post_one(hi0, s_hi0, b0, static_cast<uint64_t>(p_hi) * 16 + 0);
+        post_one(hi1, s_hi1, b1, static_cast<uint64_t>(p_hi) * 16 + 4);
+
+        bool done[8] = {};
+        ibv_cq* cqs[8] = {
+            lo0.send_cq, lo0.recv_cq, lo1.send_cq, lo1.recv_cq,
+            hi0.send_cq, hi0.recv_cq, hi1.send_cq, hi1.recv_cq
+        };
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+        uint32_t spins = 0;
+        int rem = 8;
+        while (rem > 0) {
+            for (int k = 0; k < 8; ++k) {
+                if (done[k]) continue;
+                ibv_wc wc{};
+                int n = ibv_poll_cq(cqs[k], 1, &wc);
+                if (n < 0) throw std::runtime_error("4-rail ibv_poll_cq error");
+                if (n == 1) {
+                    if (wc.status != IBV_WC_SUCCESS) throw std::runtime_error("4-rail RDMA WC error");
+                    done[k] = true;
+                    --rem;
+                }
+            }
+            if (rem > 0 && ((++spins & 4095u) == 0u) && std::chrono::steady_clock::now() > deadline) {
+                throw std::runtime_error("4-rail 3-node RDMA exchange timeout");
+            }
+        }
+        lo0.recv_slot ^= 1u; lo1.recv_slot ^= 1u;
+        hi0.recv_slot ^= 1u; hi1.recv_slot ^= 1u;
+    }
+
     void all_reduce_sum_f32(float* buf, size_t count, cudaStream_t stream) override {
         if (count == 0) return;
         const size_t max_elems = RDMA_STAGE_BYTES / sizeof(float);
@@ -759,6 +914,81 @@ public:
                 SPARK_CUDA_CHECK(cudaMemcpyAsync(buf, pq.send_buf, bytes, cudaMemcpyHostToDevice, stream));
                 mark_send_busy(pq, stream);
             }
+            return;
+        }
+
+        // Fast zero-bounce parallel triangle path for 3-Spark Decode, Verify & Prefill (1 RTT + fused GPU add3!)
+        if (world_size_ == 3 && bytes <= RDMA_STAGE_BYTES) {
+            const int p_lo = (rank_ == 0) ? 1 : 0;
+            const int p_hi = (rank_ == 2) ? 1 : 2;
+            PeerConn& pc_lo = peers_[p_lo];
+            PeerConn& pc_hi = peers_[p_hi];
+            if (pc_lo.n_rails >= 2 && pc_hi.n_rails >= 2 && bytes >= dual_rail_threshold_bytes()) {
+                size_t b0 = (bytes / 2) & ~static_cast<size_t>(63);
+                size_t b1 = bytes - b0;
+                PeerRailQp& lo0 = pc_lo.rails[0]; PeerRailQp& lo1 = pc_lo.rails[1];
+                PeerRailQp& hi0 = pc_hi.rails[0]; PeerRailQp& hi1 = pc_hi.rails[1];
+                ensure_send_idle(lo0); ensure_send_idle(lo1);
+                ensure_send_idle(hi0); ensure_send_idle(hi1);
+                SPARK_CUDA_CHECK(cudaMemcpyAsync(lo0.send_buf, buf, b0, cudaMemcpyDeviceToHost, stream));
+                SPARK_CUDA_CHECK(cudaMemcpyAsync(lo1.send_buf, reinterpret_cast<const uint8_t*>(buf) + b0, b1, cudaMemcpyDeviceToHost, stream));
+                SPARK_CUDA_CHECK(cudaStreamSynchronize(stream));
+                std::memcpy(hi0.send_buf, lo0.send_buf, b0);
+                std::memcpy(hi1.send_buf, lo1.send_buf, b1);
+
+                uint32_t s_lo0, s_lo1, s_hi0, s_hi1;
+                size_t o_lo0, o_lo1, o_hi0, o_hi1;
+                rdma_exchange_two_peers_dual_rail_inplace(
+                    p_lo, pc_lo, p_hi, pc_hi, b0, b1,
+                    s_lo0, o_lo0, s_lo1, o_lo1, s_hi0, o_hi0, s_hi1, o_hi1);
+                const size_t c0 = b0 / sizeof(float);
+                const size_t c1 = b1 / sizeof(float);
+                if (lo0.recv_dev && lo1.recv_dev && hi0.recv_dev && hi1.recv_dev) {
+                    kernels::launch_add3_f32_inplace(
+                        buf,
+                        reinterpret_cast<const float*>(static_cast<const uint8_t*>(lo0.recv_dev) + o_lo0),
+                        reinterpret_cast<const float*>(static_cast<const uint8_t*>(hi0.recv_dev) + o_hi0),
+                        c0, rank_, stream);
+                    kernels::launch_add3_f32_inplace(
+                        buf + c0,
+                        reinterpret_cast<const float*>(static_cast<const uint8_t*>(lo1.recv_dev) + o_lo1),
+                        reinterpret_cast<const float*>(static_cast<const uint8_t*>(hi1.recv_dev) + o_hi1),
+                        c1, rank_, stream);
+                    mark_slot_busy(lo0, s_lo0, stream); mark_slot_busy(lo1, s_lo1, stream);
+                    mark_slot_busy(hi0, s_hi0, stream); mark_slot_busy(hi1, s_hi1, stream);
+                    return;
+                }
+            }
+            PeerRailQp& q_lo = pc_lo.rails[0];
+            PeerRailQp& q_hi = pc_hi.rails[0];
+            ensure_send_idle(q_lo);
+            ensure_send_idle(q_hi);
+            SPARK_CUDA_CHECK(cudaMemcpyAsync(q_lo.send_buf, buf, bytes, cudaMemcpyDeviceToHost, stream));
+            SPARK_CUDA_CHECK(cudaStreamSynchronize(stream));
+            std::memcpy(q_hi.send_buf, q_lo.send_buf, bytes);
+            uint32_t s_lo = 0, s_hi = 0;
+            size_t o_lo = 0, o_hi = 0;
+            rdma_exchange_two_peers_inplace(p_lo, q_lo, p_hi, q_hi, bytes, s_lo, o_lo, s_hi, o_hi);
+            if (q_lo.recv_dev && q_hi.recv_dev) {
+                kernels::launch_add3_f32_inplace(
+                    buf,
+                    reinterpret_cast<const float*>(static_cast<const uint8_t*>(q_lo.recv_dev) + o_lo),
+                    reinterpret_cast<const float*>(static_cast<const uint8_t*>(q_hi.recv_dev) + o_hi),
+                    count, rank_, stream);
+                mark_slot_busy(q_lo, s_lo, stream);
+                mark_slot_busy(q_hi, s_hi, stream);
+                return;
+            }
+            float* __restrict__ d = reinterpret_cast<float*>(q_lo.send_buf);
+            const float* __restrict__ a = reinterpret_cast<const float*>(q_lo.recv_buf + o_lo);
+            const float* __restrict__ b = reinterpret_cast<const float*>(q_hi.recv_buf + o_hi);
+            for (size_t i = 0; i < count; ++i) {
+                if (rank_ == 0) d[i] = (d[i] + a[i]) + b[i];
+                else if (rank_ == 1) d[i] = (a[i] + d[i]) + b[i];
+                else d[i] = (a[i] + b[i]) + d[i];
+            }
+            SPARK_CUDA_CHECK(cudaMemcpyAsync(buf, q_lo.send_buf, bytes, cudaMemcpyHostToDevice, stream));
+            mark_send_busy(q_lo, stream);
             return;
         }
 
@@ -901,6 +1131,81 @@ public:
             }
             return;
         }
+
+        // Fast zero-bounce parallel triangle BF16 AllReduce for 3-Spark (1 RTT + deterministic GPU add3!)
+        if (world_size_ == 3 && bytes <= RDMA_STAGE_BYTES) {
+            const int p_lo = (rank_ == 0) ? 1 : 0;
+            const int p_hi = (rank_ == 2) ? 1 : 2;
+            PeerConn& pc_lo = peers_[p_lo];
+            PeerConn& pc_hi = peers_[p_hi];
+            if (pc_lo.n_rails >= 2 && pc_hi.n_rails >= 2 && bytes >= dual_rail_threshold_bytes()) {
+                size_t b0 = (bytes / 2) & ~static_cast<size_t>(63);
+                size_t b1 = bytes - b0;
+                PeerRailQp& lo0 = pc_lo.rails[0]; PeerRailQp& lo1 = pc_lo.rails[1];
+                PeerRailQp& hi0 = pc_hi.rails[0]; PeerRailQp& hi1 = pc_hi.rails[1];
+                ensure_send_idle(lo0); ensure_send_idle(lo1);
+                ensure_send_idle(hi0); ensure_send_idle(hi1);
+                SPARK_CUDA_CHECK(cudaMemcpyAsync(lo0.send_buf, buf, b0, cudaMemcpyDeviceToHost, stream));
+                SPARK_CUDA_CHECK(cudaMemcpyAsync(lo1.send_buf, reinterpret_cast<const uint8_t*>(buf) + b0, b1, cudaMemcpyDeviceToHost, stream));
+                SPARK_CUDA_CHECK(cudaStreamSynchronize(stream));
+                std::memcpy(hi0.send_buf, lo0.send_buf, b0);
+                std::memcpy(hi1.send_buf, lo1.send_buf, b1);
+
+                uint32_t s_lo0, s_lo1, s_hi0, s_hi1;
+                size_t o_lo0, o_lo1, o_hi0, o_hi1;
+                rdma_exchange_two_peers_dual_rail_inplace(
+                    p_lo, pc_lo, p_hi, pc_hi, b0, b1,
+                    s_lo0, o_lo0, s_lo1, o_lo1, s_hi0, o_hi0, s_hi1, o_hi1);
+                const size_t c0 = b0 / sizeof(uint16_t);
+                const size_t c1 = b1 / sizeof(uint16_t);
+                if (lo0.recv_dev && lo1.recv_dev && hi0.recv_dev && hi1.recv_dev) {
+                    kernels::launch_add3_bf16_inplace(
+                        reinterpret_cast<__nv_bfloat16*>(buf),
+                        reinterpret_cast<const __nv_bfloat16*>(static_cast<const uint8_t*>(lo0.recv_dev) + o_lo0),
+                        reinterpret_cast<const __nv_bfloat16*>(static_cast<const uint8_t*>(hi0.recv_dev) + o_hi0),
+                        c0, rank_, stream);
+                    kernels::launch_add3_bf16_inplace(
+                        reinterpret_cast<__nv_bfloat16*>(buf) + c0,
+                        reinterpret_cast<const __nv_bfloat16*>(static_cast<const uint8_t*>(lo1.recv_dev) + o_lo1),
+                        reinterpret_cast<const __nv_bfloat16*>(static_cast<const uint8_t*>(hi1.recv_dev) + o_hi1),
+                        c1, rank_, stream);
+                    mark_slot_busy(lo0, s_lo0, stream); mark_slot_busy(lo1, s_lo1, stream);
+                    mark_slot_busy(hi0, s_hi0, stream); mark_slot_busy(hi1, s_hi1, stream);
+                    return;
+                }
+            }
+            PeerRailQp& q_lo = pc_lo.rails[0];
+            PeerRailQp& q_hi = pc_hi.rails[0];
+            ensure_send_idle(q_lo);
+            ensure_send_idle(q_hi);
+            SPARK_CUDA_CHECK(cudaMemcpyAsync(q_lo.send_buf, buf, bytes, cudaMemcpyDeviceToHost, stream));
+            SPARK_CUDA_CHECK(cudaStreamSynchronize(stream));
+            std::memcpy(q_hi.send_buf, q_lo.send_buf, bytes);
+            uint32_t s_lo = 0, s_hi = 0;
+            size_t o_lo = 0, o_hi = 0;
+            rdma_exchange_two_peers_inplace(p_lo, q_lo, p_hi, q_hi, bytes, s_lo, o_lo, s_hi, o_hi);
+            if (q_lo.recv_dev && q_hi.recv_dev) {
+                kernels::launch_add3_bf16_inplace(
+                    reinterpret_cast<__nv_bfloat16*>(buf),
+                    reinterpret_cast<const __nv_bfloat16*>(static_cast<const uint8_t*>(q_lo.recv_dev) + o_lo),
+                    reinterpret_cast<const __nv_bfloat16*>(static_cast<const uint8_t*>(q_hi.recv_dev) + o_hi),
+                    count, rank_, stream);
+                mark_slot_busy(q_lo, s_lo, stream);
+                mark_slot_busy(q_hi, s_hi, stream);
+                return;
+            }
+            uint16_t* __restrict__ d = reinterpret_cast<uint16_t*>(q_lo.send_buf);
+            const uint16_t* __restrict__ a = reinterpret_cast<const uint16_t*>(q_lo.recv_buf + o_lo);
+            const uint16_t* __restrict__ b = reinterpret_cast<const uint16_t*>(q_hi.recv_buf + o_hi);
+            for (size_t i = 0; i < count; ++i) {
+                float fd = bf16_to_f32(d[i]), fa = bf16_to_f32(a[i]), fb = bf16_to_f32(b[i]);
+                float sum = (rank_ == 0) ? ((fd + fa) + fb) : ((rank_ == 1) ? ((fa + fd) + fb) : ((fa + fb) + fd));
+                d[i] = f32_to_bf16(sum);
+            }
+            SPARK_CUDA_CHECK(cudaMemcpyAsync(buf, q_lo.send_buf, bytes, cudaMemcpyHostToDevice, stream));
+            mark_send_busy(q_lo, stream);
+            return;
+        }
         std::vector<uint16_t> local(count);
         SPARK_CUDA_CHECK(cudaMemcpyAsync(local.data(), buf, bytes, cudaMemcpyDeviceToHost, stream));
         SPARK_CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -923,22 +1228,56 @@ public:
     }
 
     void all_gather_f32(const float* sendbuf, float* recvbuf, size_t local_count, cudaStream_t stream) override {
-        if (local_count == 0) return;
-        const size_t max_elems = RDMA_STAGE_BYTES / sizeof(float);
-        std::vector<float> local(local_count);
-        SPARK_CUDA_CHECK(cudaMemcpyAsync(local.data(), sendbuf, local_count * sizeof(float), cudaMemcpyDeviceToHost, stream));
-        SPARK_CUDA_CHECK(cudaStreamSynchronize(stream));
+        const uint64_t my_cnt = static_cast<uint64_t>(local_count);
+        std::vector<uint64_t> counts(static_cast<size_t>(world_size_), 0);
+        all_gather_bytes_host(&my_cnt, counts.data(), sizeof(uint64_t));
 
-        std::vector<float> out(local_count * world_size_);
-        std::memcpy(out.data() + rank_ * local_count, local.data(), local_count * sizeof(float));
+        std::vector<size_t> offsets(static_cast<size_t>(world_size_), 0);
+        size_t total = 0;
+        size_t max_cnt = 0;
+        for (int r = 0; r < world_size_; ++r) {
+            offsets[static_cast<size_t>(r)] = total;
+            const size_t c = static_cast<size_t>(counts[static_cast<size_t>(r)]);
+            total += c;
+            if (c > max_cnt) max_cnt = c;
+        }
+        if (total == 0) return;
+
+        const size_t max_elems = RDMA_STAGE_BYTES / sizeof(float);
+        std::vector<float> local(max_cnt, 0.0f);
+        if (local_count > 0) {
+            SPARK_CUDA_CHECK(cudaMemcpyAsync(local.data(), sendbuf, local_count * sizeof(float), cudaMemcpyDeviceToHost, stream));
+            SPARK_CUDA_CHECK(cudaStreamSynchronize(stream));
+        }
+
+        std::vector<float> out(total, 0.0f);
+        if (local_count > 0) {
+            std::memcpy(out.data() + offsets[static_cast<size_t>(rank_)], local.data(), local_count * sizeof(float));
+        }
+        std::vector<float> peer_tmp;
         for (int p = 0; p < world_size_; ++p) {
             if (p == rank_) continue;
-            for (size_t off = 0; off < local_count; off += max_elems) {
-                size_t chunk = std::min(max_elems, local_count - off);
-                rdma_exchange(p, local.data() + off, out.data() + p * local_count + off, chunk * sizeof(float));
+            const size_t peer_cnt = static_cast<size_t>(counts[static_cast<size_t>(p)]);
+            const size_t xfer_cnt = std::max(local_count, peer_cnt);
+            if (xfer_cnt == 0) continue;
+            if (peer_cnt == xfer_cnt) {
+                for (size_t off = 0; off < xfer_cnt; off += max_elems) {
+                    size_t chunk = std::min(max_elems, xfer_cnt - off);
+                    rdma_exchange(p, local.data() + off, out.data() + offsets[static_cast<size_t>(p)] + off,
+                                  chunk * sizeof(float));
+                }
+            } else {
+                peer_tmp.resize(xfer_cnt);
+                for (size_t off = 0; off < xfer_cnt; off += max_elems) {
+                    size_t chunk = std::min(max_elems, xfer_cnt - off);
+                    rdma_exchange(p, local.data() + off, peer_tmp.data() + off, chunk * sizeof(float));
+                }
+                if (peer_cnt > 0) {
+                    std::memcpy(out.data() + offsets[static_cast<size_t>(p)], peer_tmp.data(), peer_cnt * sizeof(float));
+                }
             }
         }
-        SPARK_CUDA_CHECK(cudaMemcpyAsync(recvbuf, out.data(), out.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
+        SPARK_CUDA_CHECK(cudaMemcpyAsync(recvbuf, out.data(), total * sizeof(float), cudaMemcpyHostToDevice, stream));
         SPARK_CUDA_CHECK(cudaStreamSynchronize(stream));
     }
 
@@ -947,6 +1286,22 @@ public:
         const uint8_t* src = static_cast<const uint8_t*>(sendbuf);
         uint8_t* dst_base = static_cast<uint8_t*>(recvbuf);
         std::memcpy(dst_base + static_cast<size_t>(rank_) * local_bytes, src, local_bytes);
+        if (world_size_ == 3 && local_bytes <= RDMA_STAGE_BYTES) {
+            const int p_lo = (rank_ == 0) ? 1 : 0;
+            const int p_hi = (rank_ == 2) ? 1 : 2;
+            PeerRailQp& q_lo = peers_[p_lo].rails[0];
+            PeerRailQp& q_hi = peers_[p_hi].rails[0];
+            ensure_send_idle(q_lo);
+            ensure_send_idle(q_hi);
+            std::memcpy(q_lo.send_buf, src, local_bytes);
+            std::memcpy(q_hi.send_buf, src, local_bytes);
+            uint32_t s_lo = 0, s_hi = 0;
+            size_t o_lo = 0, o_hi = 0;
+            rdma_exchange_two_peers_inplace(p_lo, q_lo, p_hi, q_hi, local_bytes, s_lo, o_lo, s_hi, o_hi);
+            std::memcpy(dst_base + static_cast<size_t>(p_lo) * local_bytes, q_lo.recv_buf + o_lo, local_bytes);
+            std::memcpy(dst_base + static_cast<size_t>(p_hi) * local_bytes, q_hi.recv_buf + o_hi, local_bytes);
+            return;
+        }
         for (int p = 0; p < world_size_; ++p) {
             if (p == rank_) continue;
             for (size_t off = 0; off < local_bytes; off += RDMA_STAGE_BYTES) {
@@ -1044,17 +1399,28 @@ private:
         if (rank_ > 0) {
             ath = std::thread([&]() {
                 try {
-                    for (int i = 0; i < rank_; ++i) {
+                    int accepted = 0;
+                    while (accepted < rank_) {
                         int c = ::accept(lfd, nullptr, nullptr);
-                        if (c < 0) throw std::runtime_error("RDMA bootstrap TCP accept failed");
+                        if (c < 0) {
+                            if (errno == EINTR) continue;
+                            throw std::runtime_error("RDMA bootstrap TCP accept failed");
+                        }
                         set_ctrl_sock_opts(c);
                         int32_t pr = -1;
-                        recv_exact(c, &pr, sizeof(pr));
+                        try {
+                            recv_exact(c, &pr, sizeof(pr));
+                        } catch (const std::exception&) {
+                            // Ignore stray/empty port-probe connections without aborting bootstrap
+                            ::close(c);
+                            continue;
+                        }
                         if (pr < 0 || pr >= rank_ || peers_[pr].ctrl_fd >= 0) {
                             ::close(c);
-                            throw std::runtime_error("RDMA bootstrap invalid/duplicate peer rank");
+                            continue;
                         }
                         peers_[pr].ctrl_fd = c;
+                        ++accepted;
                     }
                 } catch (...) {
                     accept_err = std::current_exception();
@@ -1138,12 +1504,12 @@ private:
         std::vector<int> local_rail_indices;
         if (!matched.empty()) {
             for (const auto& mp : matched) {
-                if (static_cast<int>(local_rail_indices.size()) < MAX_RDMA_RAILS) {
+                if (static_cast<int>(local_rail_indices.size()) < MAX_PEER_RAILS) {
                     local_rail_indices.push_back(mp.local_idx);
                 }
             }
         } else {
-            int fallback_n = static_cast<int>(std::min(my_msg.n_rails, peer_n));
+            int fallback_n = static_cast<int>(std::min<uint32_t>(std::min(my_msg.n_rails, peer_n), MAX_PEER_RAILS));
             for (int r = 0; r < fallback_n; ++r) local_rail_indices.push_back(r);
         }
 

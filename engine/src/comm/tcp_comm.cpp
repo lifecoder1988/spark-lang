@@ -335,26 +335,42 @@ public:
     }
 
     void all_gather_f32(const float* sendbuf, float* recvbuf, size_t local_count, cudaStream_t stream) override {
-        if (local_count == 0) return;
-        std::vector<float> local(local_count);
-        SPARK_CUDA_CHECK(cudaMemcpyAsync(local.data(), sendbuf, local_count * sizeof(float), cudaMemcpyDeviceToHost, stream));
-        SPARK_CUDA_CHECK(cudaStreamSynchronize(stream));
+        const uint64_t my_cnt = static_cast<uint64_t>(local_count);
+        std::vector<uint64_t> counts(static_cast<size_t>(world_size_), 0);
+        all_gather_bytes_host(&my_cnt, counts.data(), sizeof(uint64_t));
 
-        std::vector<float> gathered(local_count * world_size_);
-        std::memcpy(gathered.data() + rank_ * local_count, local.data(), local_count * sizeof(float));
+        std::vector<size_t> offsets(static_cast<size_t>(world_size_), 0);
+        size_t total = 0;
+        for (int r = 0; r < world_size_; ++r) {
+            offsets[static_cast<size_t>(r)] = total;
+            total += static_cast<size_t>(counts[static_cast<size_t>(r)]);
+        }
+        if (total == 0) return;
+
+        std::vector<float> local(local_count);
+        if (local_count > 0) {
+            SPARK_CUDA_CHECK(cudaMemcpyAsync(local.data(), sendbuf, local_count * sizeof(float), cudaMemcpyDeviceToHost, stream));
+            SPARK_CUDA_CHECK(cudaStreamSynchronize(stream));
+        }
+
+        std::vector<float> gathered(total, 0.0f);
+        if (local_count > 0) {
+            std::memcpy(gathered.data() + offsets[static_cast<size_t>(rank_)], local.data(), local_count * sizeof(float));
+        }
 
         for (int p = 0; p < world_size_; ++p) {
             if (p == rank_) continue;
-            float* dst = gathered.data() + p * local_count;
+            const size_t peer_cnt = static_cast<size_t>(counts[static_cast<size_t>(p)]);
+            float* dst = gathered.data() + offsets[static_cast<size_t>(p)];
             if (rank_ < p) {
-                send_all(peer_fds_[p], local.data(), local_count * sizeof(float));
-                recv_all(peer_fds_[p], dst, local_count * sizeof(float));
+                if (local_count > 0) send_all(peer_fds_[p], local.data(), local_count * sizeof(float));
+                if (peer_cnt > 0) recv_all(peer_fds_[p], dst, peer_cnt * sizeof(float));
             } else {
-                recv_all(peer_fds_[p], dst, local_count * sizeof(float));
-                send_all(peer_fds_[p], local.data(), local_count * sizeof(float));
+                if (peer_cnt > 0) recv_all(peer_fds_[p], dst, peer_cnt * sizeof(float));
+                if (local_count > 0) send_all(peer_fds_[p], local.data(), local_count * sizeof(float));
             }
         }
-        SPARK_CUDA_CHECK(cudaMemcpyAsync(recvbuf, gathered.data(), gathered.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
+        SPARK_CUDA_CHECK(cudaMemcpyAsync(recvbuf, gathered.data(), total * sizeof(float), cudaMemcpyHostToDevice, stream));
         SPARK_CUDA_CHECK(cudaStreamSynchronize(stream));
     }
 

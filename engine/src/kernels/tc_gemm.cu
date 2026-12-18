@@ -550,8 +550,10 @@ __global__ void tc_batched_gemm_kernel(
                     const uint8_t* wr = static_cast<const uint8_t*>(w_data) + static_cast<size_t>(w_row) * (K >> 1);
                     uint8_t pk0 = __ldg(wr + (c0 >> 1));
                     uint8_t pk1 = __ldg(wr + (c1 >> 1));
-                    b0 = pack_f32x2_to_bf16x2(__ldg(&kFP4Table[pk0 & 0x0Fu]) * sc, __ldg(&kFP4Table[(pk0 >> 4) & 0x0Fu]) * sc);
-                    b1 = pack_f32x2_to_bf16x2(__ldg(&kFP4Table[pk1 & 0x0Fu]) * sc, __ldg(&kFP4Table[(pk1 >> 4) & 0x0Fu]) * sc);
+                    float2 w0 = hw_e2m1x2_to_f32x2(pk0);
+                    float2 w1 = hw_e2m1x2_to_f32x2(pk1);
+                    b0 = pack_f32x2_to_bf16x2(w0.x * sc, w0.y * sc);
+                    b1 = pack_f32x2_to_bf16x2(w1.x * sc, w1.y * sc);
                 }
             }
             mma_m16n8k16_bf16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);

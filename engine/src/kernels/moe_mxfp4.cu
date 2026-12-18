@@ -5,6 +5,9 @@ namespace kernels {
 using namespace detail;
 
 namespace {
+
+// Warp-parallel expert slot grouping (32 threads initialize e2g[512] in 16 parallel cycles;
+// run ONCE per layer and reused by w2 via reuse_groups=true).
 __global__ void moe_group_slots_kernel(
     const int32_t* __restrict__ topk_indices,
     int exp_start,
@@ -16,13 +19,16 @@ __global__ void moe_group_slots_kernel(
     int32_t* __restrict__ out_group_cnt,
     int32_t* __restrict__ out_group_slots,
     int32_t* __restrict__ out_group_toks) {
-    if (threadIdx.x != 0 || blockIdx.x != 0) return;
-    int ng = 0;
-    int16_t e2g[512];
-    bool use_lut = (n_local_experts <= 512);
+    __shared__ int16_t e2g[512];
+    const int tid = threadIdx.x;
+    const bool use_lut = (n_local_experts <= 512);
     if (use_lut) {
-        for (int e = 0; e < n_local_experts; ++e) e2g[e] = -1;
+        for (int e = tid; e < n_local_experts; e += blockDim.x) e2g[e] = -1;
     }
+    __syncthreads();
+    if (tid != 0) return;
+
+    int ng = 0;
     for (int slot = 0; slot < n_slots; ++slot) {
         int raw_idx = topk_indices[slot];
         if (raw_idx < 0) continue;
@@ -84,28 +90,45 @@ __global__ void moe_grouped_w13_swiglu_mxfp4_kernel(
     const int32_t* slots = d_group_slots + g * MAX_G;
     const int32_t* toks  = d_group_toks + g * MAX_G;
     const ExpertWeightDesc& ed = local_experts[local_idx];
+    const uint8_t* w1p = static_cast<const uint8_t*>(ed.w1_data);
+    const uint8_t* w1s = static_cast<const uint8_t*>(ed.w1_scale);
+    const uint8_t* w3p = static_cast<const uint8_t*>(ed.w3_data);
+    const uint8_t* w3s = static_cast<const uint8_t*>(ed.w3_scale);
 
     float gv[MAX_G], uv[MAX_G];
-    warp_mxfp4_row_grouped<MAX_G>(x, toks, cnt, static_cast<const uint8_t*>(ed.w1_data),
-                                  static_cast<const uint8_t*>(ed.w1_scale), row_i, hidden_size, lane, gv);
-    warp_mxfp4_row_grouped<MAX_G>(x, toks, cnt, static_cast<const uint8_t*>(ed.w3_data),
-                                  static_cast<const uint8_t*>(ed.w3_scale), row_i, hidden_size, lane, uv);
+    if (cnt == 1) {
+        warp_mxfp4_row_w13(x + static_cast<size_t>(toks[0]) * hidden_size,
+                           w1p, w1s, w3p, w3s, row_i, hidden_size, lane, gv[0], uv[0]);
+    } else if (cnt == 2) {
+        warp_mxfp4_row_w13_grouped_exact<2>(x, toks, w1p, w1s, w3p, w3s, row_i, hidden_size, lane, gv, uv);
+    } else if (cnt == 3) {
+        warp_mxfp4_row_w13_grouped_exact<3>(x, toks, w1p, w1s, w3p, w3s, row_i, hidden_size, lane, gv, uv);
+    } else if (cnt == 4) {
+        warp_mxfp4_row_w13_grouped_exact<4>(x, toks, w1p, w1s, w3p, w3s, row_i, hidden_size, lane, gv, uv);
+    } else {
+        warp_mxfp4_row_grouped<MAX_G, 32>(x, toks, cnt, w1p, w1s, row_i, hidden_size, lane, gv);
+        warp_mxfp4_row_grouped<MAX_G, 32>(x, toks, cnt, w3p, w3s, row_i, hidden_size, lane, uv);
+    }
+
     if (lane == 0) {
-        #pragma unroll
-        for (int j = 0; j < MAX_G; ++j) {
-            if (j < cnt) {
-                float gval = gv[j], uval = uv[j];
-                if (swiglu_limit > 0.0f) { uval = fminf(fmaxf(uval, -swiglu_limit), swiglu_limit); gval = fminf(gval, swiglu_limit); }
-                int slot = slots[j];
-                inter_act_out[static_cast<size_t>(slot) * inter_dim + row_i] =
-                    __float2bfloat16((gval / (1.0f + expf(-gval))) * uval * topk_weights[slot]);
+        for (int j = 0; j < cnt; ++j) {
+            float gval = gv[j], uval = uv[j];
+            if (swiglu_limit > 0.0f) {
+                uval = fminf(fmaxf(uval, -swiglu_limit), swiglu_limit);
+                gval = fminf(gval, swiglu_limit);
             }
+            int slot = slots[j];
+            inter_act_out[static_cast<size_t>(slot) * inter_dim + row_i] =
+                __float2bfloat16((gval / (1.0f + expf(-gval))) * uval * topk_weights[slot]);
         }
     }
     pdl_trigger_next();
 }
 
-template <int MAX_G>
+// Grouped MXFP4 w2 kernel:
+//   - STRIDE=16 (half-warp/row -> 8 rows/block!) when k_blocks <= 32 (e.g. TP=3 inter_dim=768 -> k_blocks=24)
+//   - STRIDE=32 (1 warp/row -> 4 rows/block) when k_blocks > 32
+template <int MAX_G, int STRIDE>
 __global__ void moe_grouped_w2_reduce_mxfp4_kernel(
     const __nv_bfloat16* __restrict__ inter_act,
     const ExpertWeightDesc* __restrict__ local_experts,
@@ -121,9 +144,10 @@ __global__ void moe_grouped_w2_reduce_mxfp4_kernel(
     pdl_wait_producer();
     if (g >= d_n_groups[0]) return;
 
-    int warp_id = threadIdx.x >> 5;
-    int lane = threadIdx.x & 31;
-    int row_d = blockIdx.x * 4 + warp_id;
+    const int lane = threadIdx.x & 31;
+    const int row_in_blk = (STRIDE == 16) ? (threadIdx.x >> 4) : (threadIdx.x >> 5);
+    constexpr int ROWS_PER_BLK = (STRIDE == 16) ? 8 : 4;
+    const int row_d = blockIdx.x * ROWS_PER_BLK + row_in_blk;
     if (row_d >= hidden_size) return;
 
     int local_idx = d_group_local_e[g];
@@ -133,20 +157,18 @@ __global__ void moe_grouped_w2_reduce_mxfp4_kernel(
     const ExpertWeightDesc& ed = local_experts[local_idx];
 
     float yv[MAX_G];
-    warp_mxfp4_row_grouped<MAX_G>(inter_act, slots, cnt, static_cast<const uint8_t*>(ed.w2_data),
-                                  static_cast<const uint8_t*>(ed.w2_scale), row_d, inter_dim, lane, yv);
-    if (lane == 0) {
-        #pragma unroll
-        for (int j = 0; j < MAX_G; ++j) {
-            if (j < cnt) atomicAdd(&y_acc_f32[static_cast<size_t>(toks[j]) * hidden_size + row_d], yv[j]);
+    warp_mxfp4_row_grouped<MAX_G, STRIDE>(inter_act, slots, cnt, static_cast<const uint8_t*>(ed.w2_data),
+                                          static_cast<const uint8_t*>(ed.w2_scale), row_d, inter_dim, lane, yv);
+    const bool is_leader = (STRIDE == 16) ? ((lane & 15) == 0) : (lane == 0);
+    if (is_leader) {
+        for (int j = 0; j < cnt; ++j) {
+            atomicAdd(&y_acc_f32[static_cast<size_t>(toks[j]) * hidden_size + row_d], yv[j]);
         }
     }
     pdl_trigger_next();
 }
 
-// High-occupancy Fused Stage 1:
-// - For MXFP4: 1 warp per 1 output row -> Grid = (ceil(inter_dim / 4), topk) -> 576 blocks * 2..3 experts = 1152+ blocks!
-// - For EXL3:  1 warp per 16 output rows (all 32 lanes active!) -> Grid = (ceil(inter_dim / 64), topk)
+// Single-pass fused w1 + w3 MXFP4 M=1 Decode kernel (reads x_tok ONCE for both w1 and w3!).
 __global__ void moe_decode_w13_swiglu_mxfp4_kernel(
     const __nv_bfloat16* __restrict__ x,
     const ExpertWeightDesc* __restrict__ local_experts,
@@ -173,10 +195,11 @@ __global__ void moe_decode_w13_swiglu_mxfp4_kernel(
 
     const __nv_bfloat16* x_tok = x + static_cast<size_t>(tok) * hidden_size;
     const ExpertWeightDesc& ed = local_experts[local_idx];
-    float g = warp_mxfp4_row(x_tok, static_cast<const uint8_t*>(ed.w1_data),
-                             static_cast<const uint8_t*>(ed.w1_scale), row_i, hidden_size, lane);
-    float u = warp_mxfp4_row(x_tok, static_cast<const uint8_t*>(ed.w3_data),
-                             static_cast<const uint8_t*>(ed.w3_scale), row_i, hidden_size, lane);
+    float g = 0.0f, u = 0.0f;
+    warp_mxfp4_row_w13(x_tok,
+                       static_cast<const uint8_t*>(ed.w1_data), static_cast<const uint8_t*>(ed.w1_scale),
+                       static_cast<const uint8_t*>(ed.w3_data), static_cast<const uint8_t*>(ed.w3_scale),
+                       row_i, hidden_size, lane, g, u);
     if (lane == 0) {
         if (swiglu_limit > 0.0f) {
             u = fminf(fmaxf(u, -swiglu_limit), swiglu_limit);
@@ -184,6 +207,75 @@ __global__ void moe_decode_w13_swiglu_mxfp4_kernel(
         }
         float act = (g / (1.0f + expf(-g))) * u * topk_weights[slot];
         inter_act_out[static_cast<size_t>(slot) * inter_dim + row_i] = __float2bfloat16(act);
+    }
+    pdl_trigger_next();
+}
+
+// 100%-Active-Warp, ZERO-Atomic, Deterministic + Shared-Expert-Fused MXFP4 w2 kernel for M=1 Decode!
+// Flattens all (active_local_expert, kb) pairs into one warp loop:
+//   - On TP=3 (8 experts x 24 k_blocks = 192 blocks): 192 / 32 lanes = 6 EXACT full warp iterations (0% idle lanes!)
+//   - Zero atomicAdd contention, zero y_acc_f32 memset, optionally fuses shared_out_f32 & direct BF16 store!
+__global__ void moe_decode_w2_det_mxfp4_kernel(
+    const __nv_bfloat16* __restrict__ inter_act,
+    const ExpertWeightDesc* __restrict__ local_experts,
+    const int32_t* __restrict__ topk_indices,
+    const float* __restrict__ shared_out_f32,
+    float* __restrict__ y_acc_f32,
+    __nv_bfloat16* __restrict__ y_out_bf16,
+    int exp_start,
+    int n_local_experts,
+    int topk,
+    int hidden_size,
+    int inter_dim) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row_d = blockIdx.x * 4 + warp_id;
+    if (row_d >= hidden_size) return;
+
+    pdl_wait_producer();
+    int active_local[16];
+    int active_slot[16];
+    int n_active = 0;
+    for (int k = 0; k < topk; ++k) {
+        int local_idx = topk_indices[k] - exp_start;
+        if (local_idx >= 0 && local_idx < n_local_experts) {
+            active_local[n_active] = local_idx;
+            active_slot[n_active] = k;
+            ++n_active;
+        }
+    }
+
+    const int k_blocks = inter_dim >> 5;
+    const int total_blks = n_active * k_blocks;
+    const size_t w_row_off = static_cast<size_t>(row_d) * (inter_dim >> 1);
+    const size_t s_row_off = static_cast<size_t>(row_d) * k_blocks;
+
+    float acc = 0.0f;
+    for (int idx = lane; idx < total_blks; idx += 32) {
+        const int a_i = idx / k_blocks;
+        const int kb  = idx - a_i * k_blocks;
+        const ExpertWeightDesc& ed = local_experts[active_local[a_i]];
+        const uint4* wn16 = reinterpret_cast<const uint4*>(static_cast<const uint8_t*>(ed.w2_data) + w_row_off);
+        const uint8_t* srow = static_cast<const uint8_t*>(ed.w2_scale) + s_row_off;
+        const uint4* xm8 = reinterpret_cast<const uint4*>(
+            inter_act + static_cast<size_t>(active_slot[a_i]) * inter_dim);
+
+        uint4 pk = moe_ld_cs_u4(wn16 + kb);
+        float sc = moe_ue8m0_decode(__ldg(srow + kb));
+        uint4 xv[4];
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) xv[g] = __ldg(xm8 + kb * 4 + g);
+        acc += mxfp4_dot_block32(xv, pk, sc);
+    }
+
+    float sum = moe_warp_sum(acc);
+    if (lane == 0) {
+        if (shared_out_f32) sum += shared_out_f32[row_d];
+        if (y_out_bf16) {
+            y_out_bf16[row_d] = __float2bfloat16_rn(sum);
+        } else {
+            y_acc_f32[row_d] = sum;
+        }
     }
     pdl_trigger_next();
 }
@@ -218,6 +310,22 @@ __global__ void moe_decode_w2_reduce_mxfp4_kernel(
     pdl_trigger_next();
 }
 
+// Vectorized epilogue: y_out_bf16[i] = bf16(y_acc_f32[i] + shared_out_f32[i]) or in-place y_acc_f32 += shared
+__global__ void moe_fuse_shared_epilogue_kernel(
+    float* __restrict__ y_acc_f32,
+    const float* __restrict__ shared_out_f32,
+    __nv_bfloat16* __restrict__ y_out_bf16,
+    size_t n) {
+    size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) {
+        float v = y_acc_f32[i] + (shared_out_f32 ? shared_out_f32[i] : 0.0f);
+        if (y_out_bf16) {
+            y_out_bf16[i] = __float2bfloat16_rn(v);
+        } else {
+            y_acc_f32[i] = v;
+        }
+    }
+}
 
 }  // namespace
 
@@ -238,7 +346,7 @@ void launch_moe_decode_w13_swiglu_mxfp4(
     int n_slots = M * topk;
     if (M >= 2 && n_slots <= MoeGroupScratch::MAX_SLOTS) {
         moe_group_scratch().ensure(stream);
-        moe_group_slots_kernel<<<1, 1, 0, stream>>>(
+        moe_group_slots_kernel<<<1, 32, 0, stream>>>(
             topk_indices, exp_start, n_local_experts, topk, n_slots,
             moe_group_scratch().d_n_groups, moe_group_scratch().d_group_local_e,
             moe_group_scratch().d_group_cnt, moe_group_scratch().d_group_slots,
@@ -268,26 +376,62 @@ void launch_moe_decode_w2_reduce_mxfp4(
     int hidden_size,
     int inter_dim,
     cudaStream_t stream,
-    int M) {
+    int M,
+    bool reuse_groups,
+    const float* shared_out_f32,
+    __nv_bfloat16* y_out_bf16,
+    cudaEvent_t wait_ev_before_reduce) {
+    // M=1 deterministic zero-atomic 100%-active-warp fast path (also fuses shared_out + BF16 store!)
+    if (M == 1 && topk <= 16) {
+        if (wait_ev_before_reduce) {
+            SPARK_CUDA_CHECK(cudaStreamWaitEvent(stream, wait_ev_before_reduce, 0));
+        }
+        dim3 grid((hidden_size + 3) / 4, 1);
+        launch_pdl(moe_decode_w2_det_mxfp4_kernel, grid, dim3(128), 0, stream,
+            inter_act, local_experts, topk_indices, shared_out_f32, y_acc_f32, y_out_bf16,
+            exp_start, n_local_experts, topk, hidden_size, inter_dim);
+        return;
+    }
+
     int n_slots = M * topk;
     if (M >= 2 && n_slots <= MoeGroupScratch::MAX_SLOTS) {
         moe_group_scratch().ensure(stream);
-        moe_group_slots_kernel<<<1, 1, 0, stream>>>(
-            topk_indices, exp_start, n_local_experts, topk, n_slots,
-            moe_group_scratch().d_n_groups, moe_group_scratch().d_group_local_e,
-            moe_group_scratch().d_group_cnt, moe_group_scratch().d_group_slots,
-            moe_group_scratch().d_group_toks);
+        if (!reuse_groups) {
+            moe_group_slots_kernel<<<1, 32, 0, stream>>>(
+                topk_indices, exp_start, n_local_experts, topk, n_slots,
+                moe_group_scratch().d_n_groups, moe_group_scratch().d_group_local_e,
+                moe_group_scratch().d_group_cnt, moe_group_scratch().d_group_slots,
+                moe_group_scratch().d_group_toks);
+        }
+        if ((inter_dim >> 5) <= 32) {
+            dim3 grid((hidden_size + 7) / 8, n_slots);
+            launch_pdl(moe_grouped_w2_reduce_mxfp4_kernel<MoeGroupScratch::MAX_G, 16>, grid, dim3(128), 0, stream,
+                inter_act, local_experts, moe_group_scratch().d_n_groups, moe_group_scratch().d_group_local_e,
+                moe_group_scratch().d_group_cnt, moe_group_scratch().d_group_slots,
+                moe_group_scratch().d_group_toks, y_acc_f32, hidden_size, inter_dim);
+        } else {
+            dim3 grid((hidden_size + 3) / 4, n_slots);
+            launch_pdl(moe_grouped_w2_reduce_mxfp4_kernel<MoeGroupScratch::MAX_G, 32>, grid, dim3(128), 0, stream,
+                inter_act, local_experts, moe_group_scratch().d_n_groups, moe_group_scratch().d_group_local_e,
+                moe_group_scratch().d_group_cnt, moe_group_scratch().d_group_slots,
+                moe_group_scratch().d_group_toks, y_acc_f32, hidden_size, inter_dim);
+        }
+    } else {
         dim3 grid((hidden_size + 3) / 4, n_slots);
-        launch_pdl(moe_grouped_w2_reduce_mxfp4_kernel<MoeGroupScratch::MAX_G>, grid, dim3(128), 0, stream,
-            inter_act, local_experts, moe_group_scratch().d_n_groups, moe_group_scratch().d_group_local_e,
-            moe_group_scratch().d_group_cnt, moe_group_scratch().d_group_slots,
-            moe_group_scratch().d_group_toks, y_acc_f32, hidden_size, inter_dim);
-        return;
+        launch_pdl(moe_decode_w2_reduce_mxfp4_kernel, grid, dim3(128), 0, stream,
+            inter_act, local_experts, topk_indices, y_acc_f32,
+            exp_start, n_local_experts, topk, hidden_size, inter_dim);
     }
-    dim3 grid((hidden_size + 3) / 4, n_slots);
-    launch_pdl(moe_decode_w2_reduce_mxfp4_kernel, grid, dim3(128), 0, stream,
-        inter_act, local_experts, topk_indices, y_acc_f32,
-        exp_start, n_local_experts, topk, hidden_size, inter_dim);
+
+    if (shared_out_f32 || y_out_bf16) {
+        if (wait_ev_before_reduce) {
+            SPARK_CUDA_CHECK(cudaStreamWaitEvent(stream, wait_ev_before_reduce, 0));
+        }
+        size_t total = static_cast<size_t>(M) * hidden_size;
+        int blocks = static_cast<int>((total + 255) / 256);
+        moe_fuse_shared_epilogue_kernel<<<blocks, 256, 0, stream>>>(
+            y_acc_f32, shared_out_f32, y_out_bf16, total);
+    }
 }
 
 }  // namespace kernels

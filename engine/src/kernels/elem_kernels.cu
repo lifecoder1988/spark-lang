@@ -72,6 +72,100 @@ __global__ void add_f32_inplace_scalar_kernel(
     if (i < n) dst[i] += src[i];
 }
 
+__device__ __forceinline__ float sum3_ordered(float d, float a, float b, int pos) {
+    if (pos == 0) return (d + a) + b;
+    if (pos == 1) return (a + d) + b;
+    return (a + b) + d;
+}
+
+__global__ void add3_bf16_inplace_vec_kernel(
+    __nv_bfloat16* __restrict__ dst,
+    const __nv_bfloat16* __restrict__ p0,
+    const __nv_bfloat16* __restrict__ p1,
+    size_t n,
+    int dst_rank_pos) {
+    size_t n8 = n >> 3;
+    size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n8) {
+        uint4* d8 = reinterpret_cast<uint4*>(dst);
+        const uint4* a8 = reinterpret_cast<const uint4*>(p0);
+        const uint4* b8 = reinterpret_cast<const uint4*>(p1);
+        uint4 dv = d8[i];
+        uint4 av = a8[i];
+        uint4 bv = b8[i];
+        __nv_bfloat162* d2 = reinterpret_cast<__nv_bfloat162*>(&dv);
+        const __nv_bfloat162* a2 = reinterpret_cast<const __nv_bfloat162*>(&av);
+        const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&bv);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 df = __bfloat1622float2(d2[j]);
+            float2 af = __bfloat1622float2(a2[j]);
+            float2 bf = __bfloat1622float2(b2[j]);
+            d2[j] = __float22bfloat162_rn(make_float2(
+                sum3_ordered(df.x, af.x, bf.x, dst_rank_pos),
+                sum3_ordered(df.y, af.y, bf.y, dst_rank_pos)));
+        }
+        d8[i] = dv;
+    } else if (i == n8) {
+        for (size_t k = n8 << 3; k < n; ++k) {
+            dst[k] = __float2bfloat16_rn(sum3_ordered(
+                __bfloat162float(dst[k]), __bfloat162float(p0[k]), __bfloat162float(p1[k]), dst_rank_pos));
+        }
+    }
+}
+
+__global__ void add3_bf16_inplace_scalar_kernel(
+    __nv_bfloat16* __restrict__ dst,
+    const __nv_bfloat16* __restrict__ p0,
+    const __nv_bfloat16* __restrict__ p1,
+    size_t n,
+    int dst_rank_pos) {
+    size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) {
+        dst[i] = __float2bfloat16_rn(sum3_ordered(
+            __bfloat162float(dst[i]), __bfloat162float(p0[i]), __bfloat162float(p1[i]), dst_rank_pos));
+    }
+}
+
+__global__ void add3_f32_inplace_vec_kernel(
+    float* __restrict__ dst,
+    const float* __restrict__ p0,
+    const float* __restrict__ p1,
+    size_t n,
+    int dst_rank_pos) {
+    size_t n4 = n >> 2;
+    size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n4) {
+        float4* d4 = reinterpret_cast<float4*>(dst);
+        const float4* a4 = reinterpret_cast<const float4*>(p0);
+        const float4* b4 = reinterpret_cast<const float4*>(p1);
+        float4 dv = d4[i];
+        float4 av = a4[i];
+        float4 bv = b4[i];
+        dv.x = sum3_ordered(dv.x, av.x, bv.x, dst_rank_pos);
+        dv.y = sum3_ordered(dv.y, av.y, bv.y, dst_rank_pos);
+        dv.z = sum3_ordered(dv.z, av.z, bv.z, dst_rank_pos);
+        dv.w = sum3_ordered(dv.w, av.w, bv.w, dst_rank_pos);
+        d4[i] = dv;
+    } else if (i == n4) {
+        for (size_t k = n4 << 2; k < n; ++k) {
+            dst[k] = sum3_ordered(dst[k], p0[k], p1[k], dst_rank_pos);
+        }
+    }
+}
+
+__global__ void add3_f32_inplace_scalar_kernel(
+    float* __restrict__ dst,
+    const float* __restrict__ p0,
+    const float* __restrict__ p1,
+    size_t n,
+    int dst_rank_pos) {
+    size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) {
+        dst[i] = sum3_ordered(dst[i], p0[i], p1[i], dst_rank_pos);
+    }
+}
+
 }  // namespace
 
 void launch_add_bf16_inplace(
@@ -107,6 +201,52 @@ void launch_add_f32_inplace(
     } else {
         int blocks = static_cast<int>((n + threads - 1) / threads);
         add_f32_inplace_scalar_kernel<<<blocks, threads, 0, stream>>>(dst, src, n);
+    }
+}
+
+void launch_add3_bf16_inplace(
+    __nv_bfloat16* dst,
+    const __nv_bfloat16* p0,
+    const __nv_bfloat16* p1,
+    size_t n,
+    int dst_rank_pos,
+    cudaStream_t stream) {
+    if (n == 0) return;
+    constexpr int threads = 256;
+    uintptr_t align_or = reinterpret_cast<uintptr_t>(dst) |
+                         reinterpret_cast<uintptr_t>(p0) |
+                         reinterpret_cast<uintptr_t>(p1);
+    if ((align_or & 15u) == 0u) {
+        size_t n8 = n >> 3;
+        size_t work = n8 + ((n & 7u) ? 1u : 0u);
+        int blocks = static_cast<int>((work + threads - 1) / threads);
+        add3_bf16_inplace_vec_kernel<<<blocks, threads, 0, stream>>>(dst, p0, p1, n, dst_rank_pos);
+    } else {
+        int blocks = static_cast<int>((n + threads - 1) / threads);
+        add3_bf16_inplace_scalar_kernel<<<blocks, threads, 0, stream>>>(dst, p0, p1, n, dst_rank_pos);
+    }
+}
+
+void launch_add3_f32_inplace(
+    float* dst,
+    const float* p0,
+    const float* p1,
+    size_t n,
+    int dst_rank_pos,
+    cudaStream_t stream) {
+    if (n == 0) return;
+    constexpr int threads = 256;
+    uintptr_t align_or = reinterpret_cast<uintptr_t>(dst) |
+                         reinterpret_cast<uintptr_t>(p0) |
+                         reinterpret_cast<uintptr_t>(p1);
+    if ((align_or & 15u) == 0u) {
+        size_t n4 = n >> 2;
+        size_t work = n4 + ((n & 3u) ? 1u : 0u);
+        int blocks = static_cast<int>((work + threads - 1) / threads);
+        add3_f32_inplace_vec_kernel<<<blocks, threads, 0, stream>>>(dst, p0, p1, n, dst_rank_pos);
+    } else {
+        int blocks = static_cast<int>((n + threads - 1) / threads);
+        add3_f32_inplace_scalar_kernel<<<blocks, threads, 0, stream>>>(dst, p0, p1, n, dst_rank_pos);
     }
 }
 

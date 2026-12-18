@@ -1448,6 +1448,191 @@ int test_sprint_a_regressions() {
     return 0;
 }
 
+int test_tp3_mxfp4_and_add3() {
+    std::mt19937 rng(3030);
+    std::normal_distribution<float> nd(0.0f, 0.5f);
+
+    // 1. Deterministic rank-ordered 3-way add3 (BF16 & F32): all 3 rank positions must be BIT-EXACT!
+    {
+        const size_t N = 5120 * 3 + 7;  // tests vec + scalar tail
+        std::vector<float> r0(N), r1(N), r2(N);
+        std::vector<uint16_t> b0(N), b1(N), b2(N);
+        for (size_t i = 0; i < N; ++i) {
+            r0[i] = nd(rng) * 3.0f; r1[i] = nd(rng) * 3.0f; r2[i] = nd(rng) * 3.0f;
+            b0[i] = f32_to_bf16(r0[i]); b1[i] = f32_to_bf16(r1[i]); b2[i] = f32_to_bf16(r2[i]);
+        }
+        GpuBuffer df0(N * 4), df1(N * 4), df2(N * 4);
+        GpuBuffer db0(N * 2), db1(N * 2), db2(N * 2);
+        std::vector<float> f_out[3];
+        std::vector<uint16_t> b_out[3];
+        for (int pos = 0; pos < 3; ++pos) {
+            const auto& d_f = (pos == 0) ? r0 : ((pos == 1) ? r1 : r2);
+            const auto& a_f = (pos == 0) ? r1 : r0;
+            const auto& c_f = (pos == 2) ? r1 : r2;
+            SPARK_CUDA_CHECK(cudaMemcpy(df0.data(), d_f.data(), N * 4, cudaMemcpyHostToDevice));
+            SPARK_CUDA_CHECK(cudaMemcpy(df1.data(), a_f.data(), N * 4, cudaMemcpyHostToDevice));
+            SPARK_CUDA_CHECK(cudaMemcpy(df2.data(), c_f.data(), N * 4, cudaMemcpyHostToDevice));
+            kernels::launch_add3_f32_inplace(df0.as<float>(), df1.as<float>(), df2.as<float>(), N, pos, nullptr);
+            f_out[pos].resize(N);
+            SPARK_CUDA_CHECK(cudaMemcpy(f_out[pos].data(), df0.data(), N * 4, cudaMemcpyDeviceToHost));
+
+            const auto& d_b = (pos == 0) ? b0 : ((pos == 1) ? b1 : b2);
+            const auto& a_b = (pos == 0) ? b1 : b0;
+            const auto& c_b = (pos == 2) ? b1 : b2;
+            SPARK_CUDA_CHECK(cudaMemcpy(db0.data(), d_b.data(), N * 2, cudaMemcpyHostToDevice));
+            SPARK_CUDA_CHECK(cudaMemcpy(db1.data(), a_b.data(), N * 2, cudaMemcpyHostToDevice));
+            SPARK_CUDA_CHECK(cudaMemcpy(db2.data(), c_b.data(), N * 2, cudaMemcpyHostToDevice));
+            kernels::launch_add3_bf16_inplace(db0.as<__nv_bfloat16>(), db1.as<__nv_bfloat16>(), db2.as<__nv_bfloat16>(), N, pos, nullptr);
+            b_out[pos].resize(N);
+            SPARK_CUDA_CHECK(cudaMemcpy(b_out[pos].data(), db0.data(), N * 2, cudaMemcpyDeviceToHost));
+        }
+        ASSERT_TRUE(f_out[0] == f_out[1] && f_out[0] == f_out[2], "add3_f32_inplace not bit-exact across 3 ranks");
+        ASSERT_TRUE(b_out[0] == b_out[1] && b_out[0] == b_out[2], "add3_bf16_inplace not bit-exact across 3 ranks");
+    }
+
+    // 2. TP=3 MXFP4 MoE (inter_dim=768, hidden=512, topk=8): M=1 det + shared fusion & M=5 grouped + shared fusion
+    {
+        const int E = 12, D = 512, I = 768, TOPK = 8, M_GRP = 5;
+        auto pack_mxfp4 = [&](int N, int K, std::vector<uint8_t>& packed, std::vector<uint8_t>& sc, std::vector<float>& ref) {
+            packed.assign(static_cast<size_t>(N) * (K / 2), 0);
+            sc.assign(static_cast<size_t>(N) * (K / 32), 127);
+            ref.assign(static_cast<size_t>(N) * K, 0.0f);
+            static const float tbl[16] = {0,0.5f,1,1.5f,2,3,4,6, 0,-0.5f,-1,-1.5f,-2,-3,-4,-6};
+            for (int n = 0; n < N; ++n) {
+                for (int kb = 0; kb < K / 32; ++kb) {
+                    uint8_t sv = static_cast<uint8_t>(123 + (rng() % 5));
+                    sc[n * (K / 32) + kb] = sv;
+                    uint32_t su = static_cast<uint32_t>(sv) << 23;
+                    float sf = 0.0f; std::memcpy(&sf, &su, 4);
+                    for (int j = 0; j < 16; ++j) {
+                        uint8_t lo = static_cast<uint8_t>(rng() & 15);
+                        uint8_t hi = static_cast<uint8_t>(rng() & 15);
+                        packed[n * (K / 2) + kb * 16 + j] = static_cast<uint8_t>(lo | (hi << 4));
+                        ref[n * K + kb * 32 + j * 2] = tbl[lo] * sf;
+                        ref[n * K + kb * 32 + j * 2 + 1] = tbl[hi] * sf;
+                    }
+                }
+            }
+        };
+        std::vector<GpuBuffer> bufs;
+        std::vector<std::vector<float>> w1r(E), w3r(E), w2r(E);
+        std::vector<kernels::ExpertWeightDesc> h_descs(E);
+        for (int e = 0; e < E; ++e) {
+            std::vector<uint8_t> p1, s1, p3, s3, p2, s2;
+            pack_mxfp4(I, D, p1, s1, w1r[e]);
+            pack_mxfp4(I, D, p3, s3, w3r[e]);
+            pack_mxfp4(D, I, p2, s2, w2r[e]);
+            auto put = [&](const std::vector<uint8_t>& v) -> const void* {
+                bufs.emplace_back(v.size());
+                SPARK_CUDA_CHECK(cudaMemcpy(bufs.back().data(), v.data(), v.size(), cudaMemcpyHostToDevice));
+                return bufs.back().data();
+            };
+            h_descs[e].expert_id = e;
+            h_descs[e].dtype = static_cast<uint32_t>(TensorDType::MXFP4_UE8M0);
+            h_descs[e].w1_data = put(p1); h_descs[e].w1_scale = put(s1);
+            h_descs[e].w3_data = put(p3); h_descs[e].w3_scale = put(s3);
+            h_descs[e].w2_data = put(p2); h_descs[e].w2_scale = put(s2);
+        }
+        GpuBuffer d_descs(E * sizeof(kernels::ExpertWeightDesc));
+        SPARK_CUDA_CHECK(cudaMemcpy(d_descs.data(), h_descs.data(), d_descs.bytes(), cudaMemcpyHostToDevice));
+
+        std::vector<uint16_t> hx(M_GRP * D);
+        std::vector<float> hsh(M_GRP * D);
+        for (auto& v : hx) v = f32_to_bf16(nd(rng) * 0.25f);
+        for (auto& v : hsh) v = nd(rng) * 0.5f;
+        std::vector<int32_t> hidx(M_GRP * TOPK);
+        std::vector<float> hw(M_GRP * TOPK);
+        for (int m = 0; m < M_GRP; ++m) {
+            for (int k = 0; k < TOPK; ++k) {
+                hidx[m * TOPK + k] = (m * 3 + k) % E;  // deliberate overlap across tokens for grouping cnt=2..4!
+                hw[m * TOPK + k] = 0.1f + 0.02f * k;
+            }
+        }
+        GpuBuffer dx(hx.size() * 2), dsh(hsh.size() * 4), didx(hidx.size() * 4), dw(hw.size() * 4);
+        GpuBuffer dact(M_GRP * TOPK * I * 2), dyf(M_GRP * D * 4), dyb(M_GRP * D * 2);
+        SPARK_CUDA_CHECK(cudaMemcpy(dx.data(), hx.data(), hx.size() * 2, cudaMemcpyHostToDevice));
+        SPARK_CUDA_CHECK(cudaMemcpy(dsh.data(), hsh.data(), hsh.size() * 4, cudaMemcpyHostToDevice));
+        SPARK_CUDA_CHECK(cudaMemcpy(didx.data(), hidx.data(), hidx.size() * 4, cudaMemcpyHostToDevice));
+        SPARK_CUDA_CHECK(cudaMemcpy(dw.data(), hw.data(), hw.size() * 4, cudaMemcpyHostToDevice));
+
+        auto cpu_ref = [&](int m) {
+            std::vector<float> out(D, 0.0f);
+            for (int d = 0; d < D; ++d) out[d] = hsh[m * D + d];
+            for (int k = 0; k < TOPK; ++k) {
+                int e = hidx[m * TOPK + k];
+                float rw = hw[m * TOPK + k];
+                std::vector<float> act(I, 0.0f);
+                for (int i = 0; i < I; ++i) {
+                    float g = 0.0f, u = 0.0f;
+                    for (int d = 0; d < D; ++d) {
+                        float xv = bf16_to_f32(hx[m * D + d]);
+                        g += xv * w1r[e][i * D + d];
+                        u += xv * w3r[e][i * D + d];
+                    }
+                    u = std::min(std::max(u, -10.0f), 10.0f);
+                    g = std::min(g, 10.0f);
+                    act[i] = bf16_to_f32(f32_to_bf16((g / (1.0f + std::exp(-g))) * u * rw));
+                }
+                for (int d = 0; d < D; ++d) {
+                    float s = 0.0f;
+                    for (int i = 0; i < I; ++i) s += act[i] * w2r[e][d * I + i];
+                    out[d] += s;
+                }
+            }
+            return out;
+        };
+
+        // M=1 deterministic zero-atomic + shared fusion into BF16 (no memset of dyf!)
+        kernels::launch_moe_decode_w13_swiglu_mxfp4(
+            dx.as<__nv_bfloat16>(), d_descs.as<kernels::ExpertWeightDesc>(),
+            didx.as<int32_t>(), dw.as<float>(), dact.as<__nv_bfloat16>(),
+            0, E, TOPK, D, I, 10.0f, nullptr, 1);
+        kernels::launch_moe_decode_w2_reduce_mxfp4(
+            dact.as<__nv_bfloat16>(), d_descs.as<kernels::ExpertWeightDesc>(),
+            didx.as<int32_t>(), dyf.as<float>(),
+            0, E, TOPK, D, I, nullptr, 1, true, dsh.as<float>(), dyb.as<__nv_bfloat16>(), nullptr);
+        SPARK_CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<uint16_t> g1(D);
+        SPARK_CUDA_CHECK(cudaMemcpy(g1.data(), dyb.data(), D * 2, cudaMemcpyDeviceToHost));
+        auto r1 = cpu_ref(0);
+        double dot1 = 0, na1 = 0, nb1 = 0;
+        for (int d = 0; d < D; ++d) {
+            float g = bf16_to_f32(g1[d]);
+            dot1 += (double)r1[d] * g; na1 += (double)r1[d] * r1[d]; nb1 += (double)g * g;
+        }
+        double cos1 = dot1 / (std::sqrt(na1 * nb1) + 1e-12);
+        ASSERT_TRUE(cos1 > 0.9999, "TP=3 MXFP4 M=1 det cos too low: " + std::to_string(cos1));
+
+        // M=5 grouped + reuse_groups + half-warp w2 + shared fusion into BF16
+        SPARK_CUDA_CHECK(cudaMemset(dyf.data(), 0, dyf.bytes()));
+        kernels::launch_moe_decode_w13_swiglu_mxfp4(
+            dx.as<__nv_bfloat16>(), d_descs.as<kernels::ExpertWeightDesc>(),
+            didx.as<int32_t>(), dw.as<float>(), dact.as<__nv_bfloat16>(),
+            0, E, TOPK, D, I, 10.0f, nullptr, M_GRP);
+        kernels::launch_moe_decode_w2_reduce_mxfp4(
+            dact.as<__nv_bfloat16>(), d_descs.as<kernels::ExpertWeightDesc>(),
+            didx.as<int32_t>(), dyf.as<float>(),
+            0, E, TOPK, D, I, nullptr, M_GRP, true, dsh.as<float>(), dyb.as<__nv_bfloat16>(), nullptr);
+        SPARK_CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<uint16_t> g5(M_GRP * D);
+        SPARK_CUDA_CHECK(cudaMemcpy(g5.data(), dyb.data(), g5.size() * 2, cudaMemcpyDeviceToHost));
+        double min_cos5 = 1.0;
+        for (int m = 0; m < M_GRP; ++m) {
+            auto rm = cpu_ref(m);
+            double dot = 0, na = 0, nb = 0;
+            for (int d = 0; d < D; ++d) {
+                float g = bf16_to_f32(g5[m * D + d]);
+                dot += (double)rm[d] * g; na += (double)rm[d] * rm[d]; nb += (double)g * g;
+            }
+            min_cos5 = std::min(min_cos5, dot / (std::sqrt(na * nb) + 1e-12));
+        }
+        ASSERT_TRUE(min_cos5 > 0.9999, "TP=3 MXFP4 M=5 grouped cos too low: " + std::to_string(min_cos5));
+    }
+
+    std::cout << "[PASS] test_tp3_mxfp4_and_add3 (add3 BF16/F32 3-rank bit-exact, hw-FP4 TP=3 M=1 det & M=5 grouped cos>0.9999)\n";
+    return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -1465,6 +1650,7 @@ int main() {
     rc |= test_sprint9b_prefill_kernels();
     rc |= test_sprint10a_kernels();
     rc |= test_sprint_a_regressions();
+    rc |= test_tp3_mxfp4_and_add3();
     if (rc == 0) std::cout << "ALL CUDA KERNEL TESTS PASSED!\n";
     return rc;
 }

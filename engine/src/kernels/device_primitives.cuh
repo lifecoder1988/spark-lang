@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cstdint>
 
@@ -7,11 +8,27 @@ namespace spark {
 namespace kernels {
 namespace detail {
 
-// L1D read-only (__ldg) FP4 E2M1 lookup table (avoids 16-way __constant__ serialization on random weights).
+// L1D read-only (__ldg) FP4 E2M1 lookup table (fallback for pre-Blackwell architectures).
 __device__ static const float kFP4Table[16] = {
     0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
     0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
 };
+
+// Blackwell sm_121a single-cycle hardware FP4 E2M1x2 -> FP32x2 decode (ZERO L1D LUT loads!).
+__device__ __forceinline__ float2 hw_e2m1x2_to_f32x2(uint8_t pk) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    uint32_t h2;
+    uint16_t in16 = static_cast<uint16_t>(pk);
+    asm("{\n\t"
+        ".reg .b8 b0;\n\t"
+        "cvt.u8.u16 b0, %1;\n\t"
+        "cvt.rn.f16x2.e2m1x2 %0, b0;\n\t"
+        "}" : "=r"(h2) : "h"(in16));
+    return __half22float2(*reinterpret_cast<const __half2*>(&h2));
+#else
+    return make_float2(__ldg(&kFP4Table[pk & 0x0Fu]), __ldg(&kFP4Table[(pk >> 4) & 0x0Fu]));
+#endif
+}
 
 // Streaming cache-bypassing 128-bit global load (for weight matrices that should not evict activations from L2).
 __device__ __forceinline__ uint4 ld_cs_u4(const uint4* p) {
@@ -28,6 +45,13 @@ __device__ __forceinline__ float ue8m0_decode(uint8_t u) {
 __device__ __forceinline__ float warp_sum(float v) {
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffff, v, off);
+    return v;
+}
+
+__device__ __forceinline__ float half_warp_sum(float v, int lane) {
+    const uint32_t mask = (lane & 16) ? 0xFFFF0000u : 0x0000FFFFu;
+    #pragma unroll
+    for (int off = 8; off > 0; off >>= 1) v += __shfl_down_sync(mask, v, off);
     return v;
 }
 

@@ -46,7 +46,7 @@ __global__ void bf16_linear_kernel(
             for (int r = 0; r < ROWS_PER_WARP; ++r) {
                 int rn = row_base + r;
                 if (rn < N) {
-                    wv[r] = __ldg(reinterpret_cast<const uint4*>(w + static_cast<size_t>(rn) * K) + i);
+                    wv[r] = qg_ld_cs_u4(reinterpret_cast<const uint4*>(w + static_cast<size_t>(rn) * K) + i);
                 }
             }
             #pragma unroll
@@ -480,8 +480,9 @@ __global__ void mxfp4_linear_kernel(
                     for (int j = 0; j < 4; ++j) {
                         uint8_t byte_v = pb[g * 4 + j];
                         float2 xf = __bfloat1622float2(x2[j]);
-                        blk_acc = fmaf(xf.x, __ldg(&kFP4Table[byte_v & 0x0Fu]), blk_acc);
-                        blk_acc = fmaf(xf.y, __ldg(&kFP4Table[(byte_v >> 4) & 0x0Fu]), blk_acc);
+                        float2 wf = hw_e2m1x2_to_f32x2(byte_v);
+                        blk_acc = fmaf(xf.x, wf.x, blk_acc);
+                        blk_acc = fmaf(xf.y, wf.y, blk_acc);
                     }
                 }
                 acc[r] = fmaf(blk_acc, sc[r], acc[r]);
@@ -616,7 +617,7 @@ __global__ void exl3_trellis_rht_gemm_kernel(
 // decodes FP8 via single-cycle Blackwell PTX cvt.rn.f16x2.e4m3x2, and reuses across up to 8 tokens
 // in registers (ZERO __syncthreads(), ZERO smem, ~3x faster than scattered TC for M <= 16!).
 // ============================================================================
-template <typename OutT, int M_TILE>
+template <typename OutT, int M_TILE, bool EXACT_M = false>
 __global__ void mxfp8_batched_gemv_kernel(
     const __nv_bfloat16* __restrict__ x,
     const uint8_t* __restrict__ w,
@@ -624,63 +625,79 @@ __global__ void mxfp8_batched_gemv_kernel(
     OutT* __restrict__ y,
     int M, int N, int K,
     bool accumulate) {
-    int warp_id = threadIdx.x >> 5;
-    int lane    = threadIdx.x & 31;
-    int row_n   = blockIdx.x * 4 + warp_id;  // 1 row/warp -> ~44 regs, 2x occupancy!
-    int m_base  = blockIdx.y * M_TILE;
+    const int warp_id = threadIdx.x >> 5;
+    const int lane    = threadIdx.x & 31;
+    const int row_n   = blockIdx.x * 8 + warp_id;  // 8 warps/block -> 2x in-flight LPDDR5X MLP!
+    const int m_base  = blockIdx.y * M_TILE;
     if (row_n >= N || m_base >= M) return;
-    int m_cnt = min(M_TILE, M - m_base);
+    const int m_cnt = EXACT_M ? M_TILE : min(M_TILE, M - m_base);
 
     const int k_blocks = (K + 31) >> 5;
     const uint8_t* srow = w_scale + static_cast<size_t>(row_n >> 5) * k_blocks;
     const int n_chunks16 = K >> 4;
     const uint4* w_ptr = reinterpret_cast<const uint4*>(w + static_cast<size_t>(row_n) * K);
 
+    const uint4* x_ptrs[M_TILE];
     float acc[M_TILE];
     #pragma unroll
-    for (int m = 0; m < M_TILE; ++m) acc[m] = 0.0f;
+    for (int m = 0; m < M_TILE; ++m) {
+        int gm = (EXACT_M || m < m_cnt) ? (m_base + m) : m_base;
+        x_ptrs[m] = reinterpret_cast<const uint4*>(x + static_cast<size_t>(gm) * K);
+        acc[m] = 0.0f;
+    }
 
     pdl_wait_producer();
-    for (int ci = lane; ci < n_chunks16; ci += 32) {
-        uint4 wv = qg_ld_cs_u4(w_ptr + ci);
-        float sc = ue8m0_decode(__ldg(srow + (ci >> 1)));
-
-        const uint16_t* p = reinterpret_cast<const uint16_t*>(&wv);
-        float2 wf[8];
-        #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            wf[j] = hw_e4m3x2_to_f32x2(p[j]);
-        }
-
-        #pragma unroll
-        for (int m = 0; m < M_TILE; ++m) {
-            if (m < m_cnt) {
-                const uint4* xm8 = reinterpret_cast<const uint4*>(x + static_cast<size_t>(m_base + m) * K);
-                uint4 xv0 = __ldg(xm8 + ci * 2);
-                uint4 xv1 = __ldg(xm8 + ci * 2 + 1);
-                const __nv_bfloat162* x2a = reinterpret_cast<const __nv_bfloat162*>(&xv0);
-                const __nv_bfloat162* x2b = reinterpret_cast<const __nv_bfloat162*>(&xv1);
-                float blk = 0.0f;
-                #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    float2 xa = __bfloat1622float2(x2a[j]);
-                    blk = fmaf(xa.x, wf[j].x, blk);
-                    blk = fmaf(xa.y, wf[j].y, blk);
-                }
-                #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    float2 xb = __bfloat1622float2(x2b[j]);
-                    blk = fmaf(xb.x, wf[4 + j].x, blk);
-                    blk = fmaf(xb.y, wf[4 + j].y, blk);
-                }
-                acc[m] = fmaf(blk, sc, acc[m]);
+    if (lane < n_chunks16) {
+        uint4 wv = qg_ld_cs_u4(w_ptr + lane);
+        uint8_t sc_b = __ldg(srow + (lane >> 1));
+        for (int ci = lane; ci < n_chunks16; ci += 32) {
+            const int next_ci = ci + 32;
+            uint4 wv_next = make_uint4(0, 0, 0, 0);
+            uint8_t sc_next = 0;
+            if (next_ci < n_chunks16) {
+                wv_next = qg_ld_cs_u4(w_ptr + next_ci);
+                sc_next = __ldg(srow + (next_ci >> 1));
             }
+            float sc = ue8m0_decode(sc_b);
+            const uint16_t* p = reinterpret_cast<const uint16_t*>(&wv);
+            float2 wf[8];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                wf[j] = hw_e4m3x2_to_f32x2(p[j]);
+            }
+
+            #pragma unroll
+            for (int m = 0; m < M_TILE; ++m) {
+                if (EXACT_M || m < m_cnt) {
+                    const uint4* xm8 = x_ptrs[m];
+                    uint4 xv0 = __ldg(xm8 + ci * 2);
+                    uint4 xv1 = __ldg(xm8 + ci * 2 + 1);
+                    const __nv_bfloat162* x2a = reinterpret_cast<const __nv_bfloat162*>(&xv0);
+                    const __nv_bfloat162* x2b = reinterpret_cast<const __nv_bfloat162*>(&xv1);
+                    float blk = 0.0f;
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        float2 xa = __bfloat1622float2(x2a[j]);
+                        blk = fmaf(xa.x, wf[j].x, blk);
+                        blk = fmaf(xa.y, wf[j].y, blk);
+                    }
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        float2 xb = __bfloat1622float2(x2b[j]);
+                        blk = fmaf(xb.x, wf[4 + j].x, blk);
+                        blk = fmaf(xb.y, wf[4 + j].y, blk);
+                    }
+                    acc[m] = fmaf(blk, sc, acc[m]);
+                }
+            }
+            wv = wv_next;
+            sc_b = sc_next;
         }
     }
 
     #pragma unroll
     for (int m = 0; m < M_TILE; ++m) {
-        if (m < m_cnt) {
+        if (EXACT_M || m < m_cnt) {
             float v = warp_sum(acc[m]);
             if (lane == 0) {
                 size_t i0 = static_cast<size_t>(m_base + m) * N + row_n;
@@ -696,54 +713,168 @@ __global__ void mxfp8_batched_gemv_kernel(
     pdl_trigger_next();
 }
 
-template <typename OutT, int M_TILE>
+// Half-warp (16-lane) MXFP8 GEMV for K where (K/16) % 32 != 0 && (K/16) % 16 == 0
+// (e.g. wq_b K=1280 -> 80 chunks = 5 exact 16-lane iterations with 0% idle lanes!).
+template <typename OutT, int M_TILE, bool EXACT_M = false>
+__global__ void mxfp8_batched_gemv_hw16_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const uint8_t* __restrict__ w,
+    const uint8_t* __restrict__ w_scale,
+    OutT* __restrict__ y,
+    int M, int N, int K,
+    bool accumulate) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane    = threadIdx.x & 31;
+    const int lane16  = lane & 15;
+    const int hw      = lane >> 4;
+    const int row_n   = blockIdx.x * 16 + warp_id * 2 + hw;  // 16 rows per 256-thread block!
+    const int m_base  = blockIdx.y * M_TILE;
+    if (row_n >= N || m_base >= M) return;
+    const int m_cnt = EXACT_M ? M_TILE : min(M_TILE, M - m_base);
+
+    const int k_blocks = (K + 31) >> 5;
+    const uint8_t* srow = w_scale + static_cast<size_t>(row_n >> 5) * k_blocks;
+    const int n_chunks16 = K >> 4;
+    const uint4* w_ptr = reinterpret_cast<const uint4*>(w + static_cast<size_t>(row_n) * K);
+
+    const uint4* x_ptrs[M_TILE];
+    float acc[M_TILE];
+    #pragma unroll
+    for (int m = 0; m < M_TILE; ++m) {
+        int gm = (EXACT_M || m < m_cnt) ? (m_base + m) : m_base;
+        x_ptrs[m] = reinterpret_cast<const uint4*>(x + static_cast<size_t>(gm) * K);
+        acc[m] = 0.0f;
+    }
+
+    pdl_wait_producer();
+    if (lane16 < n_chunks16) {
+        uint4 wv = qg_ld_cs_u4(w_ptr + lane16);
+        uint8_t sc_b = __ldg(srow + (lane16 >> 1));
+        for (int ci = lane16; ci < n_chunks16; ci += 16) {
+            const int next_ci = ci + 16;
+            uint4 wv_next = make_uint4(0, 0, 0, 0);
+            uint8_t sc_next = 0;
+            if (next_ci < n_chunks16) {
+                wv_next = qg_ld_cs_u4(w_ptr + next_ci);
+                sc_next = __ldg(srow + (next_ci >> 1));
+            }
+            float sc = ue8m0_decode(sc_b);
+            const uint16_t* p = reinterpret_cast<const uint16_t*>(&wv);
+            float2 wf[8];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                wf[j] = hw_e4m3x2_to_f32x2(p[j]);
+            }
+
+            #pragma unroll
+            for (int m = 0; m < M_TILE; ++m) {
+                if (EXACT_M || m < m_cnt) {
+                    const uint4* xm8 = x_ptrs[m];
+                    uint4 xv0 = __ldg(xm8 + ci * 2);
+                    uint4 xv1 = __ldg(xm8 + ci * 2 + 1);
+                    const __nv_bfloat162* x2a = reinterpret_cast<const __nv_bfloat162*>(&xv0);
+                    const __nv_bfloat162* x2b = reinterpret_cast<const __nv_bfloat162*>(&xv1);
+                    float blk = 0.0f;
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        float2 xa = __bfloat1622float2(x2a[j]);
+                        blk = fmaf(xa.x, wf[j].x, blk);
+                        blk = fmaf(xa.y, wf[j].y, blk);
+                    }
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        float2 xb = __bfloat1622float2(x2b[j]);
+                        blk = fmaf(xb.x, wf[4 + j].x, blk);
+                        blk = fmaf(xb.y, wf[4 + j].y, blk);
+                    }
+                    acc[m] = fmaf(blk, sc, acc[m]);
+                }
+            }
+            wv = wv_next;
+            sc_b = sc_next;
+        }
+    }
+
+    #pragma unroll
+    for (int m = 0; m < M_TILE; ++m) {
+        if (EXACT_M || m < m_cnt) {
+            float v = acc[m];
+            v += __shfl_xor_sync(0xffffffff, v, 8);
+            v += __shfl_xor_sync(0xffffffff, v, 4);
+            v += __shfl_xor_sync(0xffffffff, v, 2);
+            v += __shfl_xor_sync(0xffffffff, v, 1);
+            if (lane16 == 0) {
+                size_t i0 = static_cast<size_t>(m_base + m) * N + row_n;
+                if constexpr (std::is_same_v<OutT, float>) {
+                    y[i0] = accumulate ? (y[i0] + v) : v;
+                } else {
+                    float p0 = accumulate ? __bfloat162float(y[i0]) : 0.0f;
+                    y[i0] = __float2bfloat16(p0 + v);
+                }
+            }
+        }
+    }
+    pdl_trigger_next();
+}
+
+template <typename OutT, int M_TILE, bool EXACT_M = false>
 __global__ void bf16_batched_gemv_1row_kernel(
     const __nv_bfloat16* __restrict__ x,
     const __nv_bfloat16* __restrict__ w,
     OutT* __restrict__ y,
     int M, int N, int K,
     bool accumulate) {
-    int warp_id = threadIdx.x >> 5;
-    int lane    = threadIdx.x & 31;
-    int row_n   = blockIdx.x * 4 + warp_id;  // 1 row/warp for high occupancy when N <= 1024 (gate.weight!)
-    int m_base  = blockIdx.y * M_TILE;
+    const int warp_id = threadIdx.x >> 5;
+    const int lane    = threadIdx.x & 31;
+    const int row_n   = blockIdx.x * 8 + warp_id;  // 8 warps/block + streaming cs load (441MB head.weight!)
+    const int m_base  = blockIdx.y * M_TILE;
     if (row_n >= N || m_base >= M) return;
-    int m_cnt = min(M_TILE, M - m_base);
+    const int m_cnt = EXACT_M ? M_TILE : min(M_TILE, M - m_base);
 
     const int k8 = K >> 3;
     const uint4* w_ptr = reinterpret_cast<const uint4*>(w + static_cast<size_t>(row_n) * K);
 
+    const uint4* x_ptrs[M_TILE];
     float acc[M_TILE];
     #pragma unroll
-    for (int m = 0; m < M_TILE; ++m) acc[m] = 0.0f;
+    for (int m = 0; m < M_TILE; ++m) {
+        int gm = (EXACT_M || m < m_cnt) ? (m_base + m) : m_base;
+        x_ptrs[m] = reinterpret_cast<const uint4*>(x + static_cast<size_t>(gm) * K);
+        acc[m] = 0.0f;
+    }
 
-    for (int i = lane; i < k8; i += 32) {
-        uint4 wv = __ldg(w_ptr + i);
-        const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&wv);
-        float2 wf[4];
-        #pragma unroll
-        for (int j = 0; j < 4; ++j) wf[j] = __bfloat1622float2(w2[j]);
+    pdl_wait_producer();
+    if (lane < k8) {
+        uint4 wv = qg_ld_cs_u4(w_ptr + lane);
+        for (int i = lane; i < k8; i += 32) {
+            const int next_i = i + 32;
+            uint4 wv_next = (next_i < k8) ? qg_ld_cs_u4(w_ptr + next_i) : make_uint4(0, 0, 0, 0);
+            const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&wv);
+            float2 wf[4];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) wf[j] = __bfloat1622float2(w2[j]);
 
-        #pragma unroll
-        for (int m = 0; m < M_TILE; ++m) {
-            if (m < m_cnt) {
-                const uint4* xm4 = reinterpret_cast<const uint4*>(x + static_cast<size_t>(m_base + m) * K);
-                uint4 xv = __ldg(xm4 + i);
-                const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
-                float s = acc[m];
-                #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    float2 xf = __bfloat1622float2(x2[j]);
-                    s = fmaf(xf.x, wf[j].x, s);
-                    s = fmaf(xf.y, wf[j].y, s);
+            #pragma unroll
+            for (int m = 0; m < M_TILE; ++m) {
+                if (EXACT_M || m < m_cnt) {
+                    uint4 xv = __ldg(x_ptrs[m] + i);
+                    const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
+                    float s = acc[m];
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        float2 xf = __bfloat1622float2(x2[j]);
+                        s = fmaf(xf.x, wf[j].x, s);
+                        s = fmaf(xf.y, wf[j].y, s);
+                    }
+                    acc[m] = s;
                 }
-                acc[m] = s;
             }
+            wv = wv_next;
         }
     }
     #pragma unroll
     for (int m = 0; m < M_TILE; ++m) {
-        if (m < m_cnt) {
+        if (EXACT_M || m < m_cnt) {
             float v = warp_sum(acc[m]);
             if (lane == 0) {
                 size_t i0 = static_cast<size_t>(m_base + m) * N + row_n;
@@ -756,6 +887,7 @@ __global__ void bf16_batched_gemv_1row_kernel(
             }
         }
     }
+    pdl_trigger_next();
 }
 
 template <typename OutT, int M_TILE>
@@ -1079,15 +1211,19 @@ static void dispatch_linear_impl(
                 }
             }
             if (M >= 2 && M <= 16 && (K % 8 == 0)) {
-                if (N <= 1024) {
-                    dim3 grid((N + 3) / 4, (M + 7) / 8);
-                    bf16_batched_gemv_1row_kernel<OutT, 8><<<grid, 128, 0, stream>>>(
+                auto run_bf16_b = [&](auto m_tag, auto exact_tag) {
+                    constexpr int MT = decltype(m_tag)::value;
+                    constexpr bool EX = decltype(exact_tag)::value;
+                    dim3 grid((N + 7) / 8, (M + MT - 1) / MT);
+                    launch_pdl(bf16_batched_gemv_1row_kernel<OutT, MT, EX>, grid, dim3(256), 0, stream,
                         x, static_cast<const __nv_bfloat16*>(weight.data), y, M, N, K, accumulate);
-                } else {
-                    dim3 grid((N + 7) / 8, (M + 7) / 8);
-                    launch_pdl(bf16_batched_gemv_kernel<OutT, 8>, grid, dim3(128), 0, stream,
-                        x, static_cast<const __nv_bfloat16*>(weight.data), y, M, N, K, accumulate);
-                }
+                };
+                if (M == 2) run_bf16_b(std::integral_constant<int, 2>{}, std::true_type{});
+                else if (M == 3) run_bf16_b(std::integral_constant<int, 3>{}, std::true_type{});
+                else if (M == 4) run_bf16_b(std::integral_constant<int, 4>{}, std::true_type{});
+                else if (M == 5) run_bf16_b(std::integral_constant<int, 5>{}, std::true_type{});
+                else if (M == 6) run_bf16_b(std::integral_constant<int, 6>{}, std::true_type{});
+                else run_bf16_b(std::integral_constant<int, 8>{}, std::false_type{});
             } else if (M > 16 && (K % 32 == 0)) {
                 if constexpr (std::is_same_v<OutT, float>) {
                     detail::launch_tc_batched_gemm_f32(x, weight.data, nullptr, y, M, N, K, 0, accumulate, stream);
@@ -1172,20 +1308,34 @@ static void dispatch_linear_impl(
                     break;
                 }
             }
-            if (M >= 2 && M <= 16 && (K % 16 == 0)) {
-                auto run_mxfp8_b = [&](auto m_tag) {
+            const bool use_hw16 = ((K % 16) == 0) && (((K >> 4) % 32) != 0) && (((K >> 4) % 16) == 0) && (N >= 1024);
+            if (M == 1 && use_hw16) {
+                dim3 grid((N + 15) / 16, 1);
+                launch_pdl(mxfp8_batched_gemv_hw16_kernel<OutT, 1, true>, grid, dim3(256), 0, stream,
+                    x, static_cast<const uint8_t*>(weight.data),
+                    static_cast<const uint8_t*>(weight.scale), y, M, N, K, accumulate);
+            } else if (M >= 2 && M <= 16 && (K % 16 == 0)) {
+                auto run_mxfp8_b = [&](auto m_tag, auto exact_tag) {
                     constexpr int MT = decltype(m_tag)::value;
-                    dim3 grid((N + 3) / 4, (M + MT - 1) / MT);
-                    launch_pdl(mxfp8_batched_gemv_kernel<OutT, MT>, grid, dim3(128), 0, stream,
-                        x, static_cast<const uint8_t*>(weight.data),
-                        static_cast<const uint8_t*>(weight.scale), y, M, N, K, accumulate);
+                    constexpr bool EX = decltype(exact_tag)::value;
+                    if (use_hw16) {
+                        dim3 grid((N + 15) / 16, (M + MT - 1) / MT);
+                        launch_pdl(mxfp8_batched_gemv_hw16_kernel<OutT, MT, EX>, grid, dim3(256), 0, stream,
+                            x, static_cast<const uint8_t*>(weight.data),
+                            static_cast<const uint8_t*>(weight.scale), y, M, N, K, accumulate);
+                    } else {
+                        dim3 grid((N + 7) / 8, (M + MT - 1) / MT);
+                        launch_pdl(mxfp8_batched_gemv_kernel<OutT, MT, EX>, grid, dim3(256), 0, stream,
+                            x, static_cast<const uint8_t*>(weight.data),
+                            static_cast<const uint8_t*>(weight.scale), y, M, N, K, accumulate);
+                    }
                 };
-                if (M == 2) run_mxfp8_b(std::integral_constant<int, 2>{});
-                else if (M == 3) run_mxfp8_b(std::integral_constant<int, 3>{});
-                else if (M == 4) run_mxfp8_b(std::integral_constant<int, 4>{});
-                else if (M == 5) run_mxfp8_b(std::integral_constant<int, 5>{});
-                else if (M == 6) run_mxfp8_b(std::integral_constant<int, 6>{});
-                else run_mxfp8_b(std::integral_constant<int, 8>{});
+                if (M == 2) run_mxfp8_b(std::integral_constant<int, 2>{}, std::true_type{});
+                else if (M == 3) run_mxfp8_b(std::integral_constant<int, 3>{}, std::true_type{});
+                else if (M == 4) run_mxfp8_b(std::integral_constant<int, 4>{}, std::true_type{});
+                else if (M == 5) run_mxfp8_b(std::integral_constant<int, 5>{}, std::true_type{});
+                else if (M == 6) run_mxfp8_b(std::integral_constant<int, 6>{}, std::true_type{});
+                else run_mxfp8_b(std::integral_constant<int, 8>{}, std::false_type{});
             } else if (M > 16 && (K % 32 == 0)) {
                 const auto* wd = static_cast<const uint8_t*>(weight.data);
                 const auto* ws = static_cast<const uint8_t*>(weight.scale);
