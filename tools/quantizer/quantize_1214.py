@@ -123,6 +123,99 @@ def _load_ldlq_plan_for_layer(
     return plan
 
 
+def _drop_file_page_cache(path: str) -> None:
+    """Advise Linux kernel to evict read page-cache pages for a finished safetensors shard."""
+    if not (hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED")):
+        return
+    try:
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+def _write_tp_expert_mxfp4_or_bf16(
+    writers: list[StreamingSpkwWriter],
+    norm_k: str,
+    proj: str,
+    t: Any,
+    s_t: Any,
+    world_size: int,
+) -> None:
+    """Lossless zero-requantization TP-sharding of MXFP4_UE8M0 (or BF16) MoE expert along intermediate dim.
+
+    For DeepSeek-V4.1-Flash-1214 (moe_intermediate_size=2304, world_size=3):
+      - w1/w3: [2304, 5120] -> 3x [768, 5120] (row-shard; packed [768, 2560], scale [768, 160])
+      - w2:    [5120, 2304] -> 3x [5120, 768] (col-shard; packed [5120, 384], scale [5120, 24])
+    """
+    import torch
+
+    is_mxfp4 = t.dtype in (torch.int8, torch.uint8) and s_t is not None
+    if is_mxfp4:
+        n_out, half_k = t.shape
+        t_u8 = t.view(torch.uint8)
+        s_u8 = s_t.view(torch.uint8)
+        if proj in ("w1", "w3"):
+            for r in range(world_size):
+                st, cnt = shard_range(n_out, r, world_size)
+                sub_t = t_u8[st : st + cnt].contiguous()
+                sub_s = s_u8[st : st + cnt].contiguous()
+                writers[r].write_record(
+                    TensorRecord(
+                        name=norm_k,
+                        dtype=TensorDType.MXFP4_UE8M0,
+                        shape=(cnt, half_k * 2),
+                        data=sub_t.numpy().tobytes(),
+                        scale=sub_s.numpy().tobytes(),
+                        bpw_x100=425,
+                    )
+                )
+        elif proj == "w2":
+            full_inter = half_k * 2
+            for r in range(world_size):
+                st, cnt = shard_range(full_inter, r, world_size)
+                if (st % 32) != 0 or (cnt % 32) != 0:
+                    raise ValueError(
+                        f"TP MXFP4 w2 slice not 32-aligned for {norm_k}: st={st}, cnt={cnt}, full_inter={full_inter}"
+                    )
+                sub_t = t_u8[:, st // 2 : (st + cnt) // 2].contiguous()
+                sub_s = s_u8[:, st // 32 : (st + cnt) // 32].contiguous()
+                writers[r].write_record(
+                    TensorRecord(
+                        name=norm_k,
+                        dtype=TensorDType.MXFP4_UE8M0,
+                        shape=(n_out, cnt),
+                        data=sub_t.numpy().tobytes(),
+                        scale=sub_s.numpy().tobytes(),
+                        bpw_x100=425,
+                    )
+                )
+        else:
+            raise ValueError(f"Unexpected expert projection '{proj}' for {norm_k}")
+    else:
+        arr_t = t.to(torch.bfloat16).view(torch.uint16)
+        for r in range(world_size):
+            if proj in ("w1", "w3"):
+                st, cnt = shard_range(arr_t.shape[0], r, world_size)
+                sub = arr_t[st : st + cnt].contiguous()
+            elif proj == "w2":
+                st, cnt = shard_range(arr_t.shape[1], r, world_size)
+                sub = arr_t[:, st : st + cnt].contiguous()
+            else:
+                raise ValueError(f"Unexpected expert projection '{proj}' for {norm_k}")
+            writers[r].write_record(
+                TensorRecord(
+                    name=norm_k,
+                    dtype=TensorDType.BF16,
+                    shape=tuple(sub.shape),
+                    data=sub.numpy().tobytes(),
+                )
+            )
+
+
 def export_synthetic_or_hf_to_spkw(
     hf_dir: str,
     out_dir: str,
@@ -136,6 +229,7 @@ def export_synthetic_or_hf_to_spkw(
     only_cache: bool = False,
     include_vision: bool = False,
     log_every: int = 64,
+    moe_tp: bool = False,
 ) -> dict[str, Any]:
     """Stream HF safetensors checkpoint into rank .spkw v1 files with per-tensor atomic resume.
 
@@ -144,6 +238,10 @@ def export_synthetic_or_hf_to_spkw(
     """
     import torch
     from safetensors import safe_open
+
+    use_moe_tp = bool(moe_tp or mode == "native-3x-tp3")
+    if use_moe_tp and mode == "exl3-2x":
+        raise ValueError("moe_tp is only supported with native-3x / native-3x-tp3; use spark-repack for exl3-2x")
 
     cfg_path = os.path.join(hf_dir, "config.json")
     with open(cfg_path, "r", encoding="utf-8") as f:
@@ -191,7 +289,12 @@ def export_synthetic_or_hf_to_spkw(
     if not only_cache:
         max_entries = max(1024, est_non_scale_keys + 256)
         for r in range(world_size):
-            out_p = os.path.join(out_dir, f"rank{r}-ws{world_size}.spkw")
+            fname = (
+                f"rank{r}-tp{world_size}-ws{world_size}.spkw"
+                if use_moe_tp
+                else f"rank{r}-ws{world_size}.spkw"
+            )
+            out_p = os.path.join(out_dir, fname)
             writers.append(StreamingSpkwWriter(out_p, config, world_size, r, pmode, max_entries=max_entries))
 
     layer_mse_acc: dict[int, list[float]] = {}
@@ -199,7 +302,8 @@ def export_synthetic_or_hf_to_spkw(
     ldlq_plan_cache: dict[tuple[int, str], LDLQPlan | None] = {}
 
     ckpt_dir = os.path.join(out_dir, ".ckpt_cache")
-    os.makedirs(ckpt_dir, exist_ok=True)
+    if mode == "exl3-2x":
+        os.makedirs(ckpt_dir, exist_ok=True)
 
     expert_re = re.compile(r"layers\.(\d+)\.ffn\.experts\.(\d+)\.(w1|w2|w3)\.weight$")
     mtp_expert_re = re.compile(r"mtp\.(\d+)\.ffn\.experts\.(\d+)\.(w1|w2|w3)\.weight$")
@@ -208,9 +312,11 @@ def export_synthetic_or_hf_to_spkw(
     total_routed_cached = 0
     total_routed_quantized = 0
     t_quant_start = time.monotonic()
+    sorted_shards = sorted(file_to_keys.items())
+    n_shards = len(sorted_shards)
 
     try:
-        for fn, keys in sorted(file_to_keys.items()):
+        for shard_idx, (fn, keys) in enumerate(sorted_shards, start=1):
             # Fast-skip shards that contain no requested layers when running a layer subset
             if layer_filter is not None:
                 has_wanted = False
@@ -352,7 +458,9 @@ def export_synthetic_or_hf_to_spkw(
                                 )
                         else:
                             if not only_cache:
-                                if t.dtype in (torch.int8, torch.uint8) and s_t is not None:
+                                if use_moe_tp:
+                                    _write_tp_expert_mxfp4_or_bf16(writers, norm_k, proj, t, s_t, world_size)
+                                elif t.dtype in (torch.int8, torch.uint8) and s_t is not None:
                                     n_out, half_k = t.shape
                                     writers[owner].write_record(
                                         TensorRecord(
@@ -374,49 +482,54 @@ def export_synthetic_or_hf_to_spkw(
                                             data=arr.tobytes(),
                                         )
                                     )
+                            total_routed_done += 1
                         continue
 
                     if only_cache:
                         continue
 
-                    # DSpark MTP routed experts: EP-sharded & preserved 100% lossless in native MXFP4!
+                    # DSpark MTP routed experts: preserved 100% lossless in native MXFP4 (TP-sharded if use_moe_tp, else EP-sharded)!
                     m_mtp = mtp_expert_re.match(norm_k)
                     if m_mtp:
                         eid = int(m_mtp.group(2))
-                        owner = -1
-                        for r in range(world_size):
-                            st, cnt = shard_range(mtp_experts, r, world_size)
-                            if st <= eid < st + cnt:
-                                owner = r
-                                break
-                        assert owner >= 0
+                        mtp_proj = m_mtp.group(3)
                         t = sf.get_tensor(src_k)
                         scale_k = src_k.replace(".weight", ".weight_scale_inv")
                         if scale_k not in key_set:
                             scale_k = src_k.replace(".weight", ".scale")
                         s_t = sf.get_tensor(scale_k) if scale_k in key_set else None
-                        if t.dtype in (torch.int8, torch.uint8) and s_t is not None:
-                            n_out, half_k = t.shape
-                            writers[owner].write_record(
-                                TensorRecord(
-                                    name=norm_k,
-                                    dtype=TensorDType.MXFP4_UE8M0,
-                                    shape=(n_out, half_k * 2),
-                                    data=t.view(torch.uint8).numpy().tobytes(),
-                                    scale=s_t.view(torch.uint8).numpy().tobytes(),
-                                    bpw_x100=425,
-                                )
-                            )
+                        if use_moe_tp:
+                            _write_tp_expert_mxfp4_or_bf16(writers, norm_k, mtp_proj, t, s_t, world_size)
                         else:
-                            arr = t.to(torch.bfloat16).view(torch.uint16).numpy()
-                            writers[owner].write_record(
-                                TensorRecord(
-                                    name=norm_k,
-                                    dtype=TensorDType.BF16,
-                                    shape=tuple(t.shape),
-                                    data=arr.tobytes(),
+                            owner = -1
+                            for r in range(world_size):
+                                st, cnt = shard_range(mtp_experts, r, world_size)
+                                if st <= eid < st + cnt:
+                                    owner = r
+                                    break
+                            assert owner >= 0
+                            if t.dtype in (torch.int8, torch.uint8) and s_t is not None:
+                                n_out, half_k = t.shape
+                                writers[owner].write_record(
+                                    TensorRecord(
+                                        name=norm_k,
+                                        dtype=TensorDType.MXFP4_UE8M0,
+                                        shape=(n_out, half_k * 2),
+                                        data=t.view(torch.uint8).numpy().tobytes(),
+                                        scale=s_t.view(torch.uint8).numpy().tobytes(),
+                                        bpw_x100=425,
+                                    )
                                 )
-                            )
+                            else:
+                                arr = t.to(torch.bfloat16).view(torch.uint16).numpy()
+                                writers[owner].write_record(
+                                    TensorRecord(
+                                        name=norm_k,
+                                        dtype=TensorDType.BF16,
+                                        shape=tuple(t.shape),
+                                        data=arr.tobytes(),
+                                    )
+                                )
                         continue
 
                     # Non-routed tensors (Dense Attention, Shared Experts, Embed, Head, Norms, mHC, MTP dense)
@@ -519,6 +632,17 @@ def export_synthetic_or_hf_to_spkw(
                                     data=arr.tobytes(),
                                 )
                             )
+            _drop_file_page_cache(fp)
+            if mode != "exl3-2x" and writers:
+                elapsed = max(time.monotonic() - t_quant_start, 1e-3)
+                r0_gib = writers[0].cur / (1024**3)
+                rate = (r0_gib * world_size) / elapsed
+                print(
+                    f"[pack] shard {shard_idx:02d}/{n_shards:02d} ({fn}) | "
+                    f"rank0={r0_gib:.2f} GiB | routed={total_routed_done} | "
+                    f"elapsed={elapsed:.1f}s ({rate:.2f} GiB/s agg)",
+                    flush=True,
+                )
     except Exception:
         for w in writers:
             w.abort()
@@ -537,6 +661,7 @@ def export_synthetic_or_hf_to_spkw(
     report = {
         "mode": mode,
         "world_size": world_size,
+        "moe_tp": use_moe_tp,
         "only_cache": only_cache,
         "layers_filter": sorted(layer_filter) if layer_filter is not None else "all",
         "beam_states": beam_states,

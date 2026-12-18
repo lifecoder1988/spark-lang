@@ -68,6 +68,11 @@ def test_eaq_planner_2x_and_3x_budgets() -> None:
     assert p3.actual_avg_bpw == 4.25
     assert p3.per_rank_gib <= 103.0, f"3x Spark exceeded budget: {p3.summary()}"
 
+    p3_tp = plan_1214_budget(OFFICIAL_1214_CONFIG, mode="native-3x-tp3", max_per_rank_gib=103.0)
+    assert p3_tp.world_size == 3
+    assert p3_tp.actual_avg_bpw == 4.25
+    assert p3_tp.per_rank_gib <= 103.0, f"3x TP3 Spark exceeded budget: {p3_tp.summary()}"
+
 
 def test_rht_invertibility_and_exl3_trellis_accuracy() -> None:
     rng = np.random.default_rng(1214)
@@ -306,3 +311,131 @@ def test_overlay_with_concept_cone_and_shared_w2() -> None:
         assert sw2_stat["refusal_proj_after"] < 0.15 * sw2_stat["refusal_proj_before"]
         with open(spko_p, "rb") as f:
             assert f.read(8) == SPKO_MAGIC
+
+
+def test_native_3x_tp3_lossless_slicing_bit_exact() -> None:
+    """Verify native-3x-tp3 produces 3 rank .spkw files with 100% lossless bit-exact MXFP4/MXFP8 TP=3 slices."""
+    import torch
+    from safetensors.torch import save_file
+
+    from tools.quantizer.quantize_1214 import export_synthetic_or_hf_to_spkw
+    from tools.quantizer.spkw_io import SPKW_ENTRY_FMT
+
+    rng = np.random.default_rng(333)
+    hidden = 128
+    inter = 96  # divisible by 3 -> 32 per rank (MXFP4 block_size=32 aligned!)
+    vocab = 31  # non-divisible by 3 -> 11, 10, 10
+
+    cfg = {
+        "text_config": {
+            "vocab_size": vocab,
+            "hidden_size": hidden,
+            "moe_intermediate_size": inter,
+            "num_hidden_layers": 1,
+            "n_routed_experts": 3,
+            "num_nextn_predict_layers": 1,
+            "dspark_n_routed_experts": 2,
+            "engram_num_embeddings": [16, 16],
+            "engram_head_dim": 64,
+        }
+    }
+
+    with tempfile.TemporaryDirectory() as tmp:
+        hf_dir = os.path.join(tmp, "hf")
+        out_dir = os.path.join(tmp, "out_tp3")
+        os.makedirs(hf_dir, exist_ok=True)
+        with open(os.path.join(hf_dir, "config.json"), "w", encoding="utf-8") as f:
+            json.dump(cfg, f)
+
+        tensors: dict[str, torch.Tensor] = {
+            "model.embed.weight": torch.randn(vocab, hidden, dtype=torch.bfloat16),
+            "head.weight": torch.randn(vocab, hidden, dtype=torch.bfloat16),
+            "model.layers.0.ffn.shared_experts.w1.weight": torch.randn(inter, hidden).to(torch.float8_e4m3fn),
+            "model.layers.0.ffn.shared_experts.w1.scale": torch.randint(120, 134, (inter // 32, hidden // 32), dtype=torch.uint8),
+            "model.layers.0.ffn.shared_experts.w2.weight": torch.randn(hidden, inter).to(torch.float8_e4m3fn),
+            "model.layers.0.ffn.shared_experts.w2.scale": torch.randint(120, 134, (hidden // 32, inter // 32), dtype=torch.uint8),
+        }
+        # Routed experts (MXFP4 packed int8 + ue8m0 scale)
+        for pfx, n_exp in [("model.layers.0.ffn.experts", 3), ("model.mtp.0.ffn.experts", 2)]:
+            for e in range(n_exp):
+                tensors[f"{pfx}.{e}.w1.weight"] = torch.from_numpy(rng.integers(-128, 127, size=(inter, hidden // 2), dtype=np.int8))
+                tensors[f"{pfx}.{e}.w1.scale"] = torch.from_numpy(rng.integers(120, 134, size=(inter, hidden // 32), dtype=np.uint8))
+                tensors[f"{pfx}.{e}.w3.weight"] = torch.from_numpy(rng.integers(-128, 127, size=(inter, hidden // 2), dtype=np.int8))
+                tensors[f"{pfx}.{e}.w3.scale"] = torch.from_numpy(rng.integers(120, 134, size=(inter, hidden // 32), dtype=np.uint8))
+                tensors[f"{pfx}.{e}.w2.weight"] = torch.from_numpy(rng.integers(-128, 127, size=(hidden, inter // 2), dtype=np.int8))
+                tensors[f"{pfx}.{e}.w2.scale"] = torch.from_numpy(rng.integers(120, 134, size=(hidden, inter // 32), dtype=np.uint8))
+
+        save_file(tensors, os.path.join(hf_dir, "model.safetensors"))
+
+        report = export_synthetic_or_hf_to_spkw(
+            hf_dir=hf_dir,
+            out_dir=out_dir,
+            mode="native-3x-tp3",
+            max_per_rank_gib=103.0,
+        )
+        assert report["world_size"] == 3
+        assert report["moe_tp"] is True
+        assert len(report["rank_files"]) == 3
+        for r in range(3):
+            assert os.path.basename(report["rank_files"][r]["path"]) == f"rank{r}-tp3-ws3.spkw"
+
+        def read_spkw_tensors(path: str) -> dict[str, tuple[int, tuple[int, ...], bytes, bytes]]:
+            out = {}
+            with open(path, "rb") as f:
+                hdr = struct.unpack(SPKW_HEADER_FMT, f.read(64))
+                assert hdr[0] == SPKW_MAGIC
+                assert hdr[2] == 3  # world_size
+                assert hdr[4] == int(ParallelMode.EP_3X)
+                n_tensors = hdr[5]
+                table_off = hdr[9]
+                f.seek(table_off)
+                ents = [struct.unpack(SPKW_ENTRY_FMT, f.read(176)) for _ in range(n_tensors)]
+                for ent in ents:
+                    nm = ent[0].split(b"\x00", 1)[0].decode("utf-8")
+                    dt = ent[1]
+                    nd = ent[2]
+                    sh = tuple(ent[3 : 3 + nd])
+                    f.seek(ent[9])
+                    d = f.read(ent[10])
+                    s = b""
+                    if ent[12] > 0:
+                        f.seek(ent[11])
+                        s = f.read(ent[12])
+                    out[nm] = (dt, sh, d, s)
+            return out
+
+        ranks = [read_spkw_tensors(report["rank_files"][r]["path"]) for r in range(3)]
+        # Every rank must have ALL routed & MTP experts with TP=3 sliced inter=32
+        for check_name in ("layers.0.ffn.experts.2.w1.weight", "mtp.0.ffn.experts.1.w1.weight"):
+            src_k = "model." + check_name
+            ref_f32 = dequant_mxfp4_to_f32(tensors[src_k].numpy(), tensors[src_k.replace(".weight", ".scale")].numpy())
+            parts = []
+            for r in range(3):
+                dt, sh, db, sb = ranks[r][check_name]
+                assert dt == int(TensorDType.MXFP4_UE8M0)
+                assert sh == (inter // 3, hidden)
+                d_arr = np.frombuffer(db, dtype=np.uint8).reshape(inter // 3, hidden // 2)
+                s_arr = np.frombuffer(sb, dtype=np.uint8).reshape(inter // 3, hidden // 32)
+                parts.append(dequant_mxfp4_to_f32(d_arr, s_arr))
+            assert np.array_equal(np.concatenate(parts, axis=0), ref_f32), f"Row-TP mismatch on {check_name}"
+
+        for check_name in ("layers.0.ffn.experts.2.w2.weight", "mtp.0.ffn.experts.1.w2.weight"):
+            src_k = "model." + check_name
+            ref_f32 = dequant_mxfp4_to_f32(tensors[src_k].numpy(), tensors[src_k.replace(".weight", ".scale")].numpy())
+            parts = []
+            for r in range(3):
+                dt, sh, db, sb = ranks[r][check_name]
+                assert dt == int(TensorDType.MXFP4_UE8M0)
+                assert sh == (hidden, inter // 3)
+                d_arr = np.frombuffer(db, dtype=np.uint8).reshape(hidden, (inter // 3) // 2)
+                s_arr = np.frombuffer(sb, dtype=np.uint8).reshape(hidden, (inter // 3) // 32)
+                parts.append(dequant_mxfp4_to_f32(d_arr, s_arr))
+            assert np.array_equal(np.concatenate(parts, axis=1), ref_f32), f"Col-TP mismatch on {check_name}"
+
+        # Shared experts w1 (row-shard) and w2 (col-shard) exact MXFP8 slice
+        for r in range(3):
+            dt1, sh1, _, _ = ranks[r]["layers.0.ffn.shared_experts.w1.weight"]
+            dt2, sh2, _, _ = ranks[r]["layers.0.ffn.shared_experts.w2.weight"]
+            assert dt1 == int(TensorDType.MXFP8_UE8M0) and sh1 == (inter // 3, hidden)
+            assert dt2 == int(TensorDType.MXFP8_UE8M0) and sh2 == (hidden, inter // 3)
+            assert ranks[r]["embed.weight"][1][0] == (11 if r == 0 else 10)

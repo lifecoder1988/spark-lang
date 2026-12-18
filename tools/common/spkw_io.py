@@ -186,6 +186,8 @@ class StreamingSpkwWriter:
         self.data_off = align4k(self.table_off + self.max_entries * 176)
         self.cur = self.data_off
         self.entries: list[bytes] = []
+        self._fadvise_done = 0
+        self._fadvise_step = 256 * 1024 * 1024  # drop written page cache every 256 MiB on unified-RAM hosts
 
         os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
         self._tmp_path = path + ".tmp"
@@ -193,6 +195,27 @@ class StreamingSpkwWriter:
         self._f.seek(self.cfg_off)
         self._f.write(self.cfg_bytes)
         self._f.seek(self.data_off)
+
+    def _maybe_drop_page_cache(self, force: bool = False) -> None:
+        if self._f is None:
+            return
+        if not force and (self.cur - self._fadvise_done) < self._fadvise_step:
+            return
+        if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
+            self._f.flush()
+            fd = self._f.fileno()
+            if hasattr(os, "fdatasync"):
+                try:
+                    os.fdatasync(fd)
+                except OSError:
+                    pass
+            try:
+                length = 0 if force else max(0, self.cur - self._fadvise_done)
+                offset = 0 if force else self._fadvise_done
+                os.posix_fadvise(fd, offset, length, os.POSIX_FADV_DONTNEED)
+            except OSError:
+                pass
+            self._fadvise_done = self.cur
 
     def write_record(self, rec: TensorRecord) -> None:
         if len(self.entries) >= self.max_entries:
@@ -219,6 +242,7 @@ class StreamingSpkwWriter:
             self.cur = align4k(a_off + len(rec.aux))
 
         self.entries.append(_pack_entry(rec, d_off, s_off, a_off))
+        self._maybe_drop_page_cache(force=False)
 
     def close(self) -> int:
         if self._f is None:
@@ -244,6 +268,7 @@ class StreamingSpkwWriter:
         self._f.seek(self.table_off)
         for ent in self.entries:
             self._f.write(ent)
+        self._maybe_drop_page_cache(force=True)
         self._f.flush()
         self._f.close()
         self._f = None

@@ -18,14 +18,15 @@ def main() -> None:
 
     p_plan = sub.add_parser("plan", help="Compute EAQ bitwidth plan & verify per-Spark memory budget")
     p_plan.add_argument("--config", required=True, help="Path to HF config.json")
-    p_plan.add_argument("--mode", choices=["exl3-2x", "native-3x"], default="exl3-2x")
+    p_plan.add_argument("--mode", choices=["exl3-2x", "native-3x", "native-3x-tp3"], default="exl3-2x")
     p_plan.add_argument("--target-bpw", type=float, default=2.85)
     p_plan.add_argument("--max-per-rank-gib", type=float, default=103.0)
 
     p_q = sub.add_parser("quantize", help="Quantize & pack HF 1214 checkpoint to .spkw v1 rank files")
     p_q.add_argument("--hf-dir", required=True)
     p_q.add_argument("--out-dir", required=True)
-    p_q.add_argument("--mode", choices=["exl3-2x", "native-3x"], default="exl3-2x")
+    p_q.add_argument("--mode", choices=["exl3-2x", "native-3x", "native-3x-tp3"], default="exl3-2x")
+    p_q.add_argument("--moe-tp", action="store_true", help="TP-slice routed & MTP MoE experts along intermediate dim (zero requant)")
     p_q.add_argument("--target-bpw", type=float, default=2.85)
     p_q.add_argument("--max-per-rank-gib", type=float, default=103.0)
     p_q.add_argument("--beam-states", type=int, default=32)
@@ -66,6 +67,7 @@ def main() -> None:
             only_cache=args.only_cache,
             include_vision=args.include_vision,
             log_every=args.log_every,
+            moe_tp=args.moe_tp or (args.mode == "native-3x-tp3"),
         )
         print(json.dumps(report, indent=2))
     elif args.cmd == "pack-engram":

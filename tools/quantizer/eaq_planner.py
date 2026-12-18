@@ -68,7 +68,7 @@ def plan_1214_budget(
     # Dense Attention + Shared Experts + Embed + LM Head + Vision + Norms/mHC (exact measured for 1214: 10.46 GiB)
     dense_etc_gib = 10.46 * (n_layers / 40.0) * ((hidden / 5120.0) ** 2)
 
-    if mode == "native-3x":
+    if mode in ("native-3x", "native-3x-tp3"):
         world_size = 3
         layers = []
         total_moe_bytes = 0
