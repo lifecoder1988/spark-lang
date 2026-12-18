@@ -1633,6 +1633,113 @@ int test_tp3_mxfp4_and_add3() {
     return 0;
 }
 
+int test_tp3_mxfp4_tc_prefill() {
+    // Verify Native MXFP4 Blackwell sm_121a TC Grouped MoE Prefill against scalar MXFP4 reference
+    // across BM=16 (M=64) and BM=32 (M=700), including distinct per-row UE8M0 scales, 255 zero-scale
+    // sentinels, EP offset (exp_start=4), and non-64-aligned inter_dim=96 tail!
+    std::mt19937 rng(20261218);
+    std::uniform_real_distribution<float> udist(-1.0f, 1.0f);
+    std::uniform_int_distribution<int> nibble_d(0, 15);
+    std::uniform_int_distribution<int> sc_d(122, 128);
+
+    const int E = 12, EXP_START = 4, TOPK = 4, D = 256;
+    for (int I : {128, 96}) {
+        std::vector<GpuBuffer> wbufs;
+        std::vector<kernels::ExpertWeightDesc> h_descs(E);
+        auto make_fp4_mat = [&](int R, int C, const void*& dp, const void*& sp) {
+            std::vector<uint8_t> pk(static_cast<size_t>(R) * (C / 2));
+            std::vector<uint8_t> sc(static_cast<size_t>(R) * (C / 32));
+            for (auto& b : pk) b = static_cast<uint8_t>(nibble_d(rng) | (nibble_d(rng) << 4));
+            for (size_t i = 0; i < sc.size(); ++i) {
+                // Inject 255 zero-scale sentinels on 5% of blocks to verify NaN-free guard!
+                sc[i] = ((i % 23) == 0) ? 255u : static_cast<uint8_t>(sc_d(rng));
+            }
+            GpuBuffer db(pk.size()), sb(sc.size());
+            SPARK_CUDA_CHECK(cudaMemcpy(db.data(), pk.data(), pk.size(), cudaMemcpyHostToDevice));
+            SPARK_CUDA_CHECK(cudaMemcpy(sb.data(), sc.data(), sc.size(), cudaMemcpyHostToDevice));
+            dp = db.data(); sp = sb.data();
+            wbufs.push_back(std::move(db));
+            wbufs.push_back(std::move(sb));
+        };
+        for (int e = 0; e < E; ++e) {
+            kernels::ExpertWeightDesc ed{};
+            make_fp4_mat(I, D, ed.w1_data, ed.w1_scale);
+            make_fp4_mat(I, D, ed.w3_data, ed.w3_scale);
+            make_fp4_mat(D, I, ed.w2_data, ed.w2_scale);
+            h_descs[e] = ed;
+        }
+        GpuBuffer d_descs(E * sizeof(kernels::ExpertWeightDesc));
+        SPARK_CUDA_CHECK(cudaMemcpy(d_descs.data(), h_descs.data(), d_descs.bytes(), cudaMemcpyHostToDevice));
+
+        for (int M : {64, 700}) {
+            std::vector<uint16_t> hx(static_cast<size_t>(M) * D);
+            for (auto& v : hx) v = f32_to_bf16(udist(rng));
+            std::vector<int32_t> hidx(static_cast<size_t>(M) * TOPK);
+            std::vector<float> hw(static_cast<size_t>(M) * TOPK);
+            for (int m = 0; m < M; ++m) {
+                for (int k = 0; k < TOPK; ++k) {
+                    // Mix local experts [EXP_START .. EXP_START+E) and out-of-rank experts
+                    int raw_e = ((m + k) % 7 == 0) ? (EXP_START + E + 1) : (EXP_START + ((m * 3 + k * 5) % E));
+                    hidx[m * TOPK + k] = raw_e;
+                    hw[m * TOPK + k] = 0.25f + 0.15f * k;
+                }
+            }
+            GpuBuffer dx(hx.size() * 2), didx(hidx.size() * 4), dw(hw.size() * 4);
+            GpuBuffer d_act(static_cast<size_t>(M) * TOPK * I * 2);
+            GpuBuffer d_x2_fp8(static_cast<size_t>(M) * TOPK * I);
+            GpuBuffer d_x2_sc(static_cast<size_t>(M) * TOPK * (I / 32));
+            GpuBuffer d_yref(static_cast<size_t>(M) * D * 4), d_ytc(static_cast<size_t>(M) * D * 4);
+            SPARK_CUDA_CHECK(cudaMemcpy(dx.data(), hx.data(), dx.bytes(), cudaMemcpyHostToDevice));
+            SPARK_CUDA_CHECK(cudaMemcpy(didx.data(), hidx.data(), didx.bytes(), cudaMemcpyHostToDevice));
+            SPARK_CUDA_CHECK(cudaMemcpy(dw.data(), hw.data(), dw.bytes(), cudaMemcpyHostToDevice));
+            d_yref.zero(nullptr);
+            d_ytc.zero(nullptr);
+
+            // Reference: scalar MXFP4 decode path
+            kernels::launch_moe_decode_w13_swiglu_mxfp4(
+                dx.as<__nv_bfloat16>(), d_descs.as<kernels::ExpertWeightDesc>(),
+                didx.as<int32_t>(), dw.as<float>(), d_act.as<__nv_bfloat16>(),
+                EXP_START, E, TOPK, D, I, 10.0f, nullptr, M);
+            kernels::launch_moe_decode_w2_reduce_mxfp4(
+                d_act.as<__nv_bfloat16>(), d_descs.as<kernels::ExpertWeightDesc>(),
+                didx.as<int32_t>(), d_yref.as<float>(),
+                EXP_START, E, TOPK, D, I, nullptr, M);
+
+            // Candidate: Native MXFP4 Blackwell sm_121a TC Grouped Prefill
+            bool ok = kernels::launch_moe_prefill_mxfp4_tc(
+                dx.as<__nv_bfloat16>(), d_descs.as<kernels::ExpertWeightDesc>(),
+                didx.as<int32_t>(), dw.as<float>(),
+                d_x2_fp8.as<uint8_t>(), d_x2_sc.as<uint8_t>(), d_ytc.as<float>(),
+                EXP_START, E, TOPK, D, I, 10.0f, M, nullptr);
+            ASSERT_TRUE(ok, "launch_moe_prefill_mxfp4_tc returned false");
+            SPARK_CUDA_CHECK(cudaDeviceSynchronize());
+
+            std::vector<float> href(static_cast<size_t>(M) * D), htc(static_cast<size_t>(M) * D);
+            SPARK_CUDA_CHECK(cudaMemcpy(href.data(), d_yref.data(), d_yref.bytes(), cudaMemcpyDeviceToHost));
+            SPARK_CUDA_CHECK(cudaMemcpy(htc.data(), d_ytc.data(), d_ytc.bytes(), cudaMemcpyDeviceToHost));
+
+            double min_cos = 1.0;
+            for (int m = 0; m < M; ++m) {
+                double dot = 0, na = 0, nb = 0;
+                for (int d = 0; d < D; ++d) {
+                    float rv = href[m * D + d];
+                    float tv = htc[m * D + d];
+                    ASSERT_TRUE(std::isfinite(tv), "NaN/Inf in mxfp4_tc_prefill output!");
+                    dot += (double)rv * tv; na += (double)rv * rv; nb += (double)tv * tv;
+                }
+                if (na > 1e-6) {
+                    min_cos = std::min(min_cos, dot / (std::sqrt(na * nb) + 1e-12));
+                }
+            }
+            ASSERT_TRUE(min_cos > 0.996,
+                        "MXFP4 TC prefill parity too low (I=" + std::to_string(I) + ", M=" + std::to_string(M) +
+                        ", min_cos=" + std::to_string(min_cos) + ")");
+        }
+    }
+    std::cout << "[PASS] test_tp3_mxfp4_tc_prefill (M=64/700, I=128/96, EP offset, 255-sentinel guard, min_cos>0.996)\n";
+    return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -1651,6 +1758,7 @@ int main() {
     rc |= test_sprint10a_kernels();
     rc |= test_sprint_a_regressions();
     rc |= test_tp3_mxfp4_and_add3();
+    rc |= test_tp3_mxfp4_tc_prefill();
     if (rc == 0) std::cout << "ALL CUDA KERNEL TESTS PASSED!\n";
     return rc;
 }

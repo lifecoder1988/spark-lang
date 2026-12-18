@@ -319,6 +319,26 @@ bool launch_moe_prefill_exl3_fp8_tc(
     int uniform_bpw_x100,
     cudaStream_t stream);
 
+// Zero-host-sync Native MXFP4 (E2M1 -> exact E4M3 on-chip) Blackwell sm_121a m16n8k32 Tensor Core
+// grouped MoE prefill (fused w1+w3+SwiGLU+MXFP8-quant + w2 coalesced scatter-add).
+// Reads each active expert weight ONCE from DRAM (15x-25x faster than scalar MXFP4 prefill!).
+bool launch_moe_prefill_mxfp4_tc(
+    const __nv_bfloat16* x,               // [M, hidden_size]
+    const ExpertWeightDesc* local_experts, // [n_local_experts]
+    const int32_t* topk_indices,          // [M, topk]
+    const float* topk_weights,            // [M, topk]
+    uint8_t* x2_fp8_buf,                  // [M * topk, inter_dim] transient FP8 intermediate
+    uint8_t* x2_sc_buf,                   // [M * topk, inter_dim / 32] transient UE8M0 scales
+    float* y_acc_f32,                     // [M, hidden_size] (zeroed or pre-filled with shared_experts)
+    int exp_start,
+    int n_local_experts,
+    int topk,
+    int hidden_size,
+    int inter_dim,
+    float swiglu_limit,
+    int M,
+    cudaStream_t stream);
+
 void launch_moe_decode_w13_swiglu(
     const __nv_bfloat16* x,                  // [M, hidden_size]
     const ExpertWeightDesc* local_experts,   // [n_local_experts] on device

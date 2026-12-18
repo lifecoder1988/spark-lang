@@ -595,11 +595,15 @@ void DeepSeekV41Model::run_moe(int layer_id,
     const bool use_tc_prefill = (!is_mtp && seqlen >= kExl3TcMinM && is_uniform_exl3 &&
                                  desc_buf.bytes() > 0 && exp_count <= 1024 &&
                                  (cfg_.hidden_size % 32 == 0) && (local_inter % 32 == 0));
+    const bool use_mxfp4_tc_prefill = (!is_mtp && seqlen >= 96 && is_pure_mxfp4 &&
+                                       desc_buf.bytes() > 0 && exp_count <= 1024 &&
+                                       (cfg_.hidden_size % 32 == 0) && (local_inter % 32 == 0));
+    const bool any_tc_prefill = (use_tc_prefill || use_mxfp4_tc_prefill);
     const size_t fused_act_bytes = static_cast<size_t>(seqlen) * topk * local_inter * sizeof(__nv_bfloat16);
-    const bool use_l2_dequant_prefill = (!use_tc_prefill && seqlen >= kDequantMinM &&
+    const bool use_l2_dequant_prefill = (!any_tc_prefill && seqlen >= kDequantMinM &&
                                          is_uniform_exl3 &&
                                          (cfg_.hidden_size % 32 == 0) && (local_inter % 32 == 0));
-    const bool use_fused_moe = (!use_tc_prefill && !use_l2_dequant_prefill &&
+    const bool use_fused_moe = (!any_tc_prefill && !use_l2_dequant_prefill &&
                                 fused_act_bytes <= (32ULL * 1024 * 1024) &&
                                 desc_buf.bytes() > 0);
     const auto& sh_w1 = weights_->get(pfx + "shared_experts.w1.weight");
@@ -634,7 +638,7 @@ void DeepSeekV41Model::run_moe(int layer_id,
         if (is_pure_mxfp4 && !(seqlen == 1 && topk <= 16)) {
             SPARK_CUDA_CHECK(cudaMemsetAsync(y_acc_f32, 0, static_cast<size_t>(seqlen) * cfg_.hidden_size * sizeof(float), stream_));
         }
-    } else if (use_tc_prefill && sh_inter < cfg_.moe_intermediate_size && comm_->world_size() > 1) {
+    } else if (any_tc_prefill && sh_inter < cfg_.moe_intermediate_size && comm_->world_size() > 1) {
         // Compute sharded shared_experts FIRST while x_norm (20-40 MiB) is still L2-hot, overwriting y_acc_f32
         // directly (accumulate=false) to skip cudaMemsetAsync (40-80 MiB) and the RMW read after routed MoE!
         auto* sh_g = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(seqlen) * sh_inter);
@@ -652,7 +656,17 @@ void DeepSeekV41Model::run_moe(int layer_id,
     }
 
     bool tc_prefill_done = false;
-    if (use_tc_prefill) {
+    if (use_mxfp4_tc_prefill) {
+        const size_t x2_elems = static_cast<size_t>(seqlen) * topk * local_inter;
+        auto* tc_x2_fp8 = scratch_.alloc<uint8_t>(x2_elems);
+        auto* tc_x2_sc  = scratch_.alloc<uint8_t>((x2_elems + 31) / 32);
+        tc_prefill_done = kernels::launch_moe_prefill_mxfp4_tc(
+            x_norm, desc_buf.as<kernels::ExpertWeightDesc>(),
+            topk_i, topk_w, tc_x2_fp8, tc_x2_sc, y_acc_f32,
+            exp_start, exp_count, topk, cfg_.hidden_size, local_inter,
+            cfg_.swiglu_limit, seqlen, stream_);
+        scratch_.restore(moe_tmp_mark);
+    } else if (use_tc_prefill) {
         const size_t tc_elems = static_cast<size_t>(seqlen) * topk * local_inter;
         auto* tc_g = scratch_.alloc<__nv_bfloat16>(tc_elems);
         auto* tc_u = scratch_.alloc<__nv_bfloat16>(tc_elems);
