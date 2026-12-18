@@ -7,6 +7,7 @@
 #include "spark/pdl.cuh"
 
 #include <cuda_fp16.h>
+#include <algorithm>
 #include <atomic>
 #include <climits>
 #include <cmath>
@@ -613,10 +614,81 @@ struct MoeGroupScratch {
             tc_x_cap = elems;
         }
     }
+    void release_resources(cudaStream_t owner_stream) {
+        std::lock_guard<std::mutex> lk(mu);
+        (void)cudaStreamSynchronize(owner_stream);
+        if (s_g2) (void)cudaStreamSynchronize(s_g2);
+        if (s_g4) (void)cudaStreamSynchronize(s_g4);
+
+        auto free_ptr = [](auto*& p) {
+            if (p) {
+                (void)cudaFree(p);
+                p = nullptr;
+            }
+        };
+        free_ptr(d_n_groups);
+        free_ptr(d_group_local_e);
+        free_ptr(d_group_cnt);
+        free_ptr(d_group_slots);
+        free_ptr(d_group_toks);
+        free_ptr(d_n_s1);
+        free_ptr(d_s1_local_e);
+        free_ptr(d_s1_slot);
+        free_ptr(d_s1_tok);
+        free_ptr(d_n_g2);
+        free_ptr(d_g2_local_e);
+        free_ptr(d_g2_slots);
+        free_ptr(d_g2_toks);
+        free_ptr(d_n_g4);
+        free_ptr(d_g4_local_e);
+        free_ptr(d_g4_cnt);
+        free_ptr(d_g4_slots);
+        free_ptr(d_g4_toks);
+        free_ptr(d_slot_y_base);
+        free_ptr(d_slot_y_large);
+        slot_y_large_cap = 0;
+
+        free_ptr(d_tc_counts);
+        free_ptr(d_tc_offsets);
+        free_ptr(d_tc_cursor);
+        free_ptr(d_tc_num_tiles);
+        free_ptr(d_tc_sorted_tok);
+        free_ptr(d_tc_sorted_e);
+        free_ptr(d_tc_sorted_w);
+        free_ptr(d_tc_tile_e);
+        free_ptr(d_tc_tile_m0);
+        free_ptr(d_tc_tile_mc);
+        free_ptr(d_tc_x_fp8);
+        free_ptr(d_tc_x_sc);
+        tc_x_cap = 0;
+        tc_exp_cap = 0;
+        tc_slot_cap = 0;
+        tc_tile_cap = 0;
+
+        if (ev_split) { (void)cudaEventDestroy(ev_split); ev_split = nullptr; }
+        if (ev_g2_done) { (void)cudaEventDestroy(ev_g2_done); ev_g2_done = nullptr; }
+        if (ev_g4_done) { (void)cudaEventDestroy(ev_g4_done); ev_g4_done = nullptr; }
+        if (s_g2) { (void)cudaStreamDestroy(s_g2); s_g2 = nullptr; }
+        if (s_g4) { (void)cudaStreamDestroy(s_g4); s_g4 = nullptr; }
+
+        base_slot_y_ready.store(false, std::memory_order_release);
+        inited.store(false, std::memory_order_release);
+    }
     // Intentionally omit CUDA teardown in static destructor to avoid cudaErrorCudartUnloading UB at exit.
 };
 
-MoeGroupScratch& moe_group_scratch();
+__host__ __device__ __forceinline__ constexpr bool is_supported_exl3_bpw(int bpw_x100) {
+    return bpw_x100 == 200 || bpw_x100 == 225 || bpw_x100 == 250 ||
+           bpw_x100 == 275 || bpw_x100 == 300 || bpw_x100 == 350 ||
+           bpw_x100 == 400;
+}
+
+MoeGroupScratch& moe_group_scratch(cudaStream_t stream);
+void release_moe_group_scratch(cudaStream_t stream);
+void release_hc_scratch(cudaStream_t stream);
+void release_gemv_splitk_scratch(cudaStream_t stream);
+void release_mxfp8_act_scratch(cudaStream_t stream);
+void release_csa2_splitk_scratch(cudaStream_t stream);
 
 }  // namespace detail
 }  // namespace kernels

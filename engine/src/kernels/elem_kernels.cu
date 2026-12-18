@@ -1,4 +1,5 @@
 #include "spark/kernels_elem.cuh"
+#include "spark/memory.hpp"
 
 #include <cstdint>
 
@@ -180,9 +181,11 @@ void launch_add_bf16_inplace(
         size_t work = n8 + ((n & 7u) ? 1u : 0u);
         int blocks = static_cast<int>((work + threads - 1) / threads);
         add_bf16_inplace_vec_kernel<<<blocks, threads, 0, stream>>>(dst, src, n);
+        SPARK_KERNEL_CHECK();
     } else {
         int blocks = static_cast<int>((n + threads - 1) / threads);
         add_bf16_inplace_scalar_kernel<<<blocks, threads, 0, stream>>>(dst, src, n);
+        SPARK_KERNEL_CHECK();
     }
 }
 
@@ -198,9 +201,11 @@ void launch_add_f32_inplace(
         size_t work = n4 + ((n & 3u) ? 1u : 0u);
         int blocks = static_cast<int>((work + threads - 1) / threads);
         add_f32_inplace_vec_kernel<<<blocks, threads, 0, stream>>>(dst, src, n);
+        SPARK_KERNEL_CHECK();
     } else {
         int blocks = static_cast<int>((n + threads - 1) / threads);
         add_f32_inplace_scalar_kernel<<<blocks, threads, 0, stream>>>(dst, src, n);
+        SPARK_KERNEL_CHECK();
     }
 }
 
@@ -221,9 +226,11 @@ void launch_add3_bf16_inplace(
         size_t work = n8 + ((n & 7u) ? 1u : 0u);
         int blocks = static_cast<int>((work + threads - 1) / threads);
         add3_bf16_inplace_vec_kernel<<<blocks, threads, 0, stream>>>(dst, p0, p1, n, dst_rank_pos);
+        SPARK_KERNEL_CHECK();
     } else {
         int blocks = static_cast<int>((n + threads - 1) / threads);
         add3_bf16_inplace_scalar_kernel<<<blocks, threads, 0, stream>>>(dst, p0, p1, n, dst_rank_pos);
+        SPARK_KERNEL_CHECK();
     }
 }
 
@@ -244,9 +251,11 @@ void launch_add3_f32_inplace(
         size_t work = n4 + ((n & 3u) ? 1u : 0u);
         int blocks = static_cast<int>((work + threads - 1) / threads);
         add3_f32_inplace_vec_kernel<<<blocks, threads, 0, stream>>>(dst, p0, p1, n, dst_rank_pos);
+        SPARK_KERNEL_CHECK();
     } else {
         int blocks = static_cast<int>((n + threads - 1) / threads);
         add3_f32_inplace_scalar_kernel<<<blocks, threads, 0, stream>>>(dst, p0, p1, n, dst_rank_pos);
+        SPARK_KERNEL_CHECK();
     }
 }
 

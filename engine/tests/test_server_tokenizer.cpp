@@ -214,13 +214,22 @@ std::string write_test_tokenizer(const std::string& path) {
         oss << "\"" << json_escape(tok) << "\":" << id;
     };
     for (int b = 0; b < 256; ++b) emit_tok(b2u[b], next_id++);  // 10..265 (full 256-byte BPE coverage)
-    // Add BPE merged tokens: "bc" (266), "ab" (267), "hi" (268)
+    // Add BPE merged tokens: "bc" (266), "ab" (267), "hi" (268),
+    // plus digit/space/contraction tokens to test DeepSeek-V4 pre-tokenizer rules!
     emit_tok("bc", 266);
     emit_tok("ab", 267);
     emit_tok("hi", 268);
+    emit_tok("20", 269);
+    emit_tok("202", 270);
+    emit_tok("2026", 271);   // Must NEVER be formed from "2026" due to \p{N}{1,3} 3-digit split!
+    emit_tok(b2u[' '] + "{", 272);  // "Ġ{" space + punct merge
+    emit_tok("'s", 273);     // Contraction "'s" (must form on "it's", NOT split "'select" into "'s"+"elect"!)
+    emit_tok("se", 274);     // Higher-priority merge "s e" so intact "'select" forms "se" (274) instead of "'s" (273)
     // Note: "b c" has rank 0 (higher priority) than "a b" rank 1!
     // Also test BOTH HF merges formats: ["b", "c"] and "a b"
-    oss << "},\"merges\":[[\"b\",\"c\"],\"a b\",\"h i\"]}}";
+    oss << "},\"merges\":[[\"b\",\"c\"],\"a b\",\"h i\",\"2 0\",\"20 2\",\"202 6\",[\""
+        << json_escape(b2u[' ']) << "\",\"{\"],\"s e\",\"' s\"]}";
+    oss << "}";
 
     std::ofstream ofs(path);
     ofs << oss.str();
@@ -278,6 +287,28 @@ int test_json_lite() {
         JsonParser::parse("{\"a\":\"\\u123G\"}", vbad, &err)) {
         std::cerr << "FAIL: JsonParser accepted malformed JSON\n";
         return 1;
+    }
+
+    // RFC 3629 UTF-8 sanitization in json_escape + JsonValue::is_strict_int
+    {
+        std::string bad_utf8 = "ok\xC0\xAF\xFF!";  // overlong + invalid byte
+        std::string wrapped = "\"" + json_escape(bad_utf8) + "\"";
+        JsonValue parsed_u8;
+        if (!JsonParser::parse(wrapped, parsed_u8, &err) ||
+            parsed_u8.as_string().find("\xEF\xBF\xBD") == std::string::npos) {
+            std::cerr << "FAIL: json_escape did not sanitize invalid UTF-8 into valid RFC 8259 JSON\n";
+            return 1;
+        }
+        JsonValue jtypes;
+        JsonParser::parse("{\"i\":42,\"f\":4.5,\"b\":true,\"s\":\"9\"}", jtypes);
+        int64_t iv = 0;
+        if (!jtypes.find("i")->is_strict_int(iv) || iv != 42 ||
+            jtypes.find("f")->is_strict_int(iv) ||
+            jtypes.find("b")->is_strict_int(iv) ||
+            jtypes.find("s")->is_strict_int(iv)) {
+            std::cerr << "FAIL: JsonValue::is_strict_int accepted non-integer JSON value\n";
+            return 1;
+        }
     }
 
     std::cout << "[PASS] test_json_lite\n";
@@ -341,6 +372,35 @@ int test_bpe_tokenizer(const std::string& tok_path) {
     if (!p1.empty() || !p2.empty() || p3 != "\xE4\xB8\xAD" || !carry.empty()) {
         std::cerr << "FAIL: decode_token_stream UTF-8 carry mismatch\n";
         return 1;
+    }
+
+    // 5. DeepSeek-V3/V4 pre-tokenizer regressions: \p{N}{1,3} 3-digit grouping, " {" space+punct, and "'select"
+    {
+        auto num_ids = tok.encode("2026", false);
+        // Must split into "202" (270) + "6" (10 + '6'), NEVER merging across 3 digits into 271!
+        if (num_ids.size() != 2 || num_ids[0] != 270 || num_ids[1] != (10 + '6')) {
+            std::cerr << "FAIL: \\p{N}{1,3} digit grouping failed on '2026' (len=" << num_ids.size() << ")\n";
+            return 1;
+        }
+        auto brace_ids = tok.encode(" {", false);
+        if (brace_ids.size() != 1 || brace_ids[0] != 272) {
+            std::cerr << "FAIL: ' {' space+punct pre-tokenization failed\n";
+            return 1;
+        }
+        auto sel_ids = tok.encode("'select", false);
+        bool saw_se = false;
+        for (int32_t tid : sel_ids) {
+            if (tid == 273) {
+                std::cerr << "FAIL: contraction rule wrongly split \"'select\" into \"'s\"!\n";
+                return 1;
+            }
+            if (tid == 274) saw_se = true;
+        }
+        auto its_ids = tok.encode("it's", false);
+        if (!saw_se || std::find(its_ids.begin(), its_ids.end(), 273) == its_ids.end()) {
+            std::cerr << "FAIL: contraction pre-tokenization failed on \"'select\" vs \"it's\"\n";
+            return 1;
+        }
     }
 
     std::cout << "[PASS] test_bpe_tokenizer\n";
@@ -485,38 +545,53 @@ int test_http_sse_loopback(const std::string& tok_path) {
         }
     }
 
-    // 3. True SSE Streaming POST /v1/chat/completions
+    // 3. True SSE Streaming POST /v1/chat/completions + stream_options.include_usage + concurrent batched SSE
     {
-        std::string body = "{\"stream\":true,\"temperature\":0.0,\"max_tokens\":4,"
+        std::string body = "{\"stream\":true,\"stream_options\":{\"include_usage\":true},"
+                           "\"temperature\":0.0,\"max_tokens\":4,"
                            "\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
         std::string req = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
                           "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
         std::string r = tcp_exchange(port, {req});
         if (r.find("200 OK") == std::string::npos ||
             r.find("Content-Type: text/event-stream") == std::string::npos ||
+            r.find("Access-Control-Allow-Private-Network: true") == std::string::npos ||
+            r.find("\"delta\":{\"role\":\"assistant\"}") == std::string::npos ||
+            r.find("\"choices\":[],\"usage\":{") == std::string::npos ||
             r.find("\"object\":\"chat.completion.chunk\"") == std::string::npos ||
             r.find("data: [DONE]") == std::string::npos) {
-            std::cerr << "FAIL: SSE streaming response invalid: " << r << "\n";
+            std::cerr << "FAIL: SSE streaming response (incl. include_usage / role-only initial chunk) invalid: " << r << "\n";
+            rc = 1;
+        }
+
+        // Two concurrent SSE streaming requests exercising generate_batch real-time on_slot_token!
+        std::string r_c0, r_c1;
+        std::thread tc0([&]() { r_c0 = tcp_exchange(port, {req}); });
+        std::thread tc1([&]() { r_c1 = tcp_exchange(port, {req}); });
+        tc0.join();
+        tc1.join();
+        if (r_c0.find("data: [DONE]") == std::string::npos || r_c1.find("data: [DONE]") == std::string::npos) {
+            std::cerr << "FAIL: concurrent batched SSE streaming failed!\n";
             rc = 1;
         }
     }
 
-    // 4. Chunked Transfer-Encoding POST /v1/completions + huge max_tokens clamped safely
+    // 4. Chunked Transfer-Encoding POST /v1/completions (WITH trailing HTTP header!) + huge max_tokens clamped safely
     {
         std::string body = "{\"prompt\":\"hi\",\"temperature\":0.0,\"max_tokens\":999999}";
         std::ostringstream ch;
-        ch << std::hex << body.size() << "\r\n" << body << "\r\n0\r\n\r\n";
+        ch << std::hex << body.size() << "\r\n" << body << "\r\n0\r\nX-Trailer-Check: ok\r\n\r\n";
         std::string req = "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\n"
                           "Transfer-Encoding: chunked\r\n\r\n" + ch.str();
         std::string r = tcp_exchange(port, {req});
         if (r.find("200 OK") == std::string::npos ||
             r.find("\"object\":\"text_completion\"") == std::string::npos) {
-            std::cerr << "FAIL: chunked /v1/completions failed: " << r << "\n";
+            std::cerr << "FAIL: chunked /v1/completions with trailer failed: " << r << "\n";
             rc = 1;
         }
     }
 
-    // 5. Malformed JSON, empty messages, and conflicting Content-Length must return 400 (NEVER "Hello"!)
+    // 5. Malformed JSON, empty messages, fractional max_tokens, and conflicting Content-Length must return 400
     {
         std::string bad1 = "{not valid json";
         std::string r1 = tcp_exchange(port, {
@@ -526,20 +601,26 @@ int test_http_sse_loopback(const std::string& tok_path) {
             "POST /v1/chat/completions HTTP/1.1\r\nContent-Length: " + std::to_string(bad2.size()) + "\r\n\r\n" + bad2});
         std::string r3 = tcp_exchange(port, {
             "POST /v1/chat/completions HTTP/1.1\r\nContent-Length: 2\r\nContent-Length: 5\r\n\r\n{}"});
+        std::string bad4 = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":4.5}";
+        std::string r4 = tcp_exchange(port, {
+            "POST /v1/chat/completions HTTP/1.1\r\nContent-Length: " + std::to_string(bad4.size()) + "\r\n\r\n" + bad4});
         if (r1.find("400 Bad Request") == std::string::npos ||
             r2.find("400 Bad Request") == std::string::npos ||
-            r3.find("400 Bad Request") == std::string::npos) {
+            r3.find("400 Bad Request") == std::string::npos ||
+            r4.find("400 Bad Request") == std::string::npos) {
             std::cerr << "FAIL: expected 400 Bad Request on invalid inputs\n"
-                      << "r1=" << r1 << "\nr2=" << r2 << "\nr3=" << r3 << "\n";
+                      << "r1=" << r1 << "\nr2=" << r2 << "\nr3=" << r3 << "\nr4=" << r4 << "\n";
             rc = 1;
         }
     }
 
-    // 6. GET /metrics Prometheus exposition reflects completed requests & tokens
+    // 6. GET /metrics Prometheus exposition reflects completed requests, HTTP errors & live RSS
     {
         std::string rm = tcp_exchange(port, {"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n"});
         if (rm.find("200 OK") == std::string::npos ||
-            rm.find("spark_requests_total 3") == std::string::npos ||
+            rm.find("spark_requests_total 5") == std::string::npos ||
+            rm.find("spark_http_errors_total ") == std::string::npos ||
+            rm.find("spark_process_resident_bytes ") == std::string::npos ||
             rm.find("spark_generated_tokens_total ") == std::string::npos ||
             rm.find("spark_radix_cache_hits_total ") == std::string::npos) {
             std::cerr << "FAIL: GET /metrics missing expected counters:\n" << rm << "\n";

@@ -3,6 +3,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <climits>
 #include <cstdint>
 
 #include "spark/kernels_elem.cuh"
@@ -51,7 +52,8 @@ void launch_apply_rope_tail(
     int head_dim,
     int rope_dim,
     bool inverse,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    int max_rope_pos = INT32_MAX);
 
 // Single-Pass Mega-mHC: computes mixes = (flatten(x) / rms(flatten(x))) @ hc_fn^T,
 // then runs exact 20-iteration Sinkhorn-Knopp doubly stochastic projection -> pre, post, comb.
@@ -133,13 +135,13 @@ void launch_hc_post_f32_update(
     int hc_mult,
     cudaStream_t stream);
 
-// Zero-sync GPU ratio=2 CSA2 compressor softmax pooling using an 8-slot power-of-2 ring history.
-// Safe for seqlen <= 7 with zero rollback copy needed when DSpark rejects drafts!
+// Zero-sync GPU ratio=2 CSA2 compressor softmax pooling using a 32-slot power-of-2 ring history.
+// Safe for seqlen <= 31 with zero rollback copy needed when DSpark / Copy-Drafter rejects drafts!
 void launch_compressor_pool_r2(
     const float* raw_kv,        // [seqlen, head_dim]
     const float* raw_sc,        // [seqlen, head_dim]
-    float* ring_kv,             // [8, head_dim]
-    float* ring_sc,             // [8, head_dim]
+    float* ring_kv,             // [32, head_dim]
+    float* ring_sc,             // [32, head_dim]
     __nv_bfloat16* pooled_out,  // [new_groups, head_dim]
     int seqlen,
     int start_pos,
@@ -246,7 +248,8 @@ void launch_moe_gate(
     cudaStream_t stream,
     float expert_topp = 1.0f,
     const float* bias_vl = nullptr,
-    const uint8_t* image_mask = nullptr);
+    const uint8_t* image_mask = nullptr,
+    const float* expert_topp_dev = nullptr);
 
 // Clamped SwiGLU: up = clamp(up, -limit, limit); gate = clamp(gate, max=limit);
 // out = (silu(gate) * up) * route_weight (if route_weight != nullptr)
@@ -352,7 +355,7 @@ void launch_moe_decode_w13_swiglu(
     int inter_dim,
     float swiglu_limit,
     cudaStream_t stream,
-    int M = 1,
+    int M,
     int uniform_bpw_x100 = 0);
 
 // Zero-host-sync GPU-driven Batched/Decode (M = 1..32) MoE Stage 2:
@@ -390,7 +393,7 @@ void launch_moe_decode_w2_reduce(
     int hidden_size,
     int inter_dim,
     cudaStream_t stream,
-    int M = 1,
+    int M,
     int uniform_bpw_x100 = 0,
     bool reuse_split = false,
     const float* shared_out_f32 = nullptr,
@@ -587,10 +590,10 @@ struct alignas(16) BatchSwSliceDesc {
 static_assert(sizeof(BatchSwSliceDesc) == 32, "BatchSwSliceDesc must be 32B aligned");
 
 struct alignas(16) BatchCompPoolR2Desc {
-    float* ring_kv;            // [8, head_dim] slot compressor KV ring
-    float* ring_sc;            // [8, head_dim] slot compressor gate score ring
+    float* ring_kv;            // [32, head_dim] slot compressor KV ring
+    float* ring_sc;            // [32, head_dim] slot compressor gate score ring
     int32_t tok_off;           // token row offset in raw_kv / raw_sc [M, head_dim]
-    int32_t seqlen;            // tokens in this slice (<= 8)
+    int32_t seqlen;            // tokens in this slice (<= 31)
     int32_t start_pos;
     int32_t group_off;         // output group row offset in pooled_out [total_new_groups, head_dim]
 };
@@ -769,6 +772,10 @@ void launch_splice_image_embeddings(
     int span_len,
     int dim,
     cudaStream_t stream);
+
+// Release per-stream static scratch slots (HcScratch, GemvSplitKScratch, SplitKScratch, MoeGroupScratch)
+// before destroying `stream` so repeated model lifecycles never exhaust the 16-stream tables.
+void release_stream_scratch(cudaStream_t stream);
 
 }  // namespace kernels
 }  // namespace spark

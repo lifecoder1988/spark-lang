@@ -1,6 +1,9 @@
+#include "moe_internal.cuh"
 #include "spark/kernels.cuh"
 #include "spark/memory.hpp"
+#include "spark/pdl.cuh"
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <mutex>
@@ -166,91 +169,92 @@ __global__ void hc_mixes_proj_batched_kernel(
     __shared__ float smem[32];
     const int m = blockIdx.x % mix_hc;
     const int ksplit = blockIdx.x / mix_hc;  // 0 .. kHcSplitK-1
-    const int t_base = blockIdx.y * MAX_T;
     const int hc_dim = hc_mult * dim;
     const float* fn_row = hc_fn + static_cast<size_t>(m) * hc_dim;
 
-    float acc[MAX_T];
-    float sq[MAX_T];
-    #pragma unroll
-    for (int t = 0; t < MAX_T; ++t) { acc[t] = 0.0f; sq[t] = 0.0f; }
+    for (int by = blockIdx.y; by * MAX_T < n_tokens; by += gridDim.y) {
+        const int t_base = by * MAX_T;
+        float acc[MAX_T];
+        float sq[MAX_T];
+        #pragma unroll
+        for (int t = 0; t < MAX_T; ++t) { acc[t] = 0.0f; sq[t] = 0.0f; }
 
-    const bool vec_ok = (((hc_dim & 7) == 0) &&
-                         (((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(fn_row)) & 15u) == 0u));
-    if (vec_ok) {
-        const int n8 = hc_dim >> 3;
-        const int chunk = (n8 + kHcSplitK - 1) / kHcSplitK;
-        const int i_beg = ksplit * chunk;
-        const int i_end = min(n8, i_beg + chunk);
-        const float4* f4 = reinterpret_cast<const float4*>(fn_row);
+        const bool vec_ok = (((hc_dim & 7) == 0) &&
+                             (((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(fn_row)) & 15u) == 0u));
+        if (vec_ok) {
+            const int n8 = hc_dim >> 3;
+            const int chunk = (n8 + kHcSplitK - 1) / kHcSplitK;
+            const int i_beg = ksplit * chunk;
+            const int i_end = min(n8, i_beg + chunk);
+            const float4* f4 = reinterpret_cast<const float4*>(fn_row);
 
-        for (int i = i_beg + threadIdx.x; i < i_end; i += blockDim.x) {
-            float4 fv0 = hc_ld_cs_f4(f4 + i * 2);
-            float4 fv1 = hc_ld_cs_f4(f4 + i * 2 + 1);
-            #pragma unroll
-            for (int lt = 0; lt < MAX_T; ++lt) {
-                const int t = t_base + lt;
-                if (t < n_tokens) {
-                    const uint4* x8 = reinterpret_cast<const uint4*>(x + static_cast<size_t>(t) * hc_dim);
-                    uint4 xv = __ldg(x8 + i);
-                    const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
-                    float2 a0 = __bfloat1622float2(x2[0]);
-                    float2 a1 = __bfloat1622float2(x2[1]);
-                    float2 a2 = __bfloat1622float2(x2[2]);
-                    float2 a3 = __bfloat1622float2(x2[3]);
-                    float at = acc[lt];
-                    at = fmaf(a0.x, fv0.x, at); at = fmaf(a0.y, fv0.y, at);
-                    at = fmaf(a1.x, fv0.z, at); at = fmaf(a1.y, fv0.w, at);
-                    at = fmaf(a2.x, fv1.x, at); at = fmaf(a2.y, fv1.y, at);
-                    at = fmaf(a3.x, fv1.z, at); at = fmaf(a3.y, fv1.w, at);
-                    acc[lt] = at;
-                    if (m == 0) {
-                        float st = sq[lt];
-                        st = fmaf(a0.x, a0.x, st); st = fmaf(a0.y, a0.y, st);
-                        st = fmaf(a1.x, a1.x, st); st = fmaf(a1.y, a1.y, st);
-                        st = fmaf(a2.x, a2.x, st); st = fmaf(a2.y, a2.y, st);
-                        st = fmaf(a3.x, a3.x, st); st = fmaf(a3.y, a3.y, st);
-                        sq[lt] = st;
+            for (int i = i_beg + threadIdx.x; i < i_end; i += blockDim.x) {
+                float4 fv0 = hc_ld_cs_f4(f4 + i * 2);
+                float4 fv1 = hc_ld_cs_f4(f4 + i * 2 + 1);
+                #pragma unroll
+                for (int lt = 0; lt < MAX_T; ++lt) {
+                    const int t = t_base + lt;
+                    if (t < n_tokens) {
+                        const uint4* x8 = reinterpret_cast<const uint4*>(x + static_cast<size_t>(t) * hc_dim);
+                        uint4 xv = __ldg(x8 + i);
+                        const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
+                        float2 a0 = __bfloat1622float2(x2[0]);
+                        float2 a1 = __bfloat1622float2(x2[1]);
+                        float2 a2 = __bfloat1622float2(x2[2]);
+                        float2 a3 = __bfloat1622float2(x2[3]);
+                        float at = acc[lt];
+                        at = fmaf(a0.x, fv0.x, at); at = fmaf(a0.y, fv0.y, at);
+                        at = fmaf(a1.x, fv0.z, at); at = fmaf(a1.y, fv0.w, at);
+                        at = fmaf(a2.x, fv1.x, at); at = fmaf(a2.y, fv1.y, at);
+                        at = fmaf(a3.x, fv1.z, at); at = fmaf(a3.y, fv1.w, at);
+                        acc[lt] = at;
+                        if (m == 0) {
+                            float st = sq[lt];
+                            st = fmaf(a0.x, a0.x, st); st = fmaf(a0.y, a0.y, st);
+                            st = fmaf(a1.x, a1.x, st); st = fmaf(a1.y, a1.y, st);
+                            st = fmaf(a2.x, a2.x, st); st = fmaf(a2.y, a2.y, st);
+                            st = fmaf(a3.x, a3.x, st); st = fmaf(a3.y, a3.y, st);
+                            sq[lt] = st;
+                        }
+                    }
+                }
+            }
+        } else {
+            const int chunk = (hc_dim + kHcSplitK - 1) / kHcSplitK;
+            const int i_beg = ksplit * chunk;
+            const int i_end = min(hc_dim, i_beg + chunk);
+            for (int i = i_beg + threadIdx.x; i < i_end; i += blockDim.x) {
+                float fv = __ldg(fn_row + i);
+                #pragma unroll
+                for (int lt = 0; lt < MAX_T; ++lt) {
+                    const int t = t_base + lt;
+                    if (t < n_tokens) {
+                        float v = __bfloat162float(x[static_cast<size_t>(t) * hc_dim + i]);
+                        acc[lt] = fmaf(v, fv, acc[lt]);
+                        if (m == 0) sq[lt] = fmaf(v, v, sq[lt]);
                     }
                 }
             }
         }
-    } else {
-        const int chunk = (hc_dim + kHcSplitK - 1) / kHcSplitK;
-        const int i_beg = ksplit * chunk;
-        const int i_end = min(hc_dim, i_beg + chunk);
-        for (int i = i_beg + threadIdx.x; i < i_end; i += blockDim.x) {
-            float fv = __ldg(fn_row + i);
-            #pragma unroll
-            for (int lt = 0; lt < MAX_T; ++lt) {
-                const int t = t_base + lt;
-                if (t < n_tokens) {
-                    float v = __bfloat162float(x[static_cast<size_t>(t) * hc_dim + i]);
-                    acc[lt] = fmaf(v, fv, acc[lt]);
-                    if (m == 0) sq[lt] = fmaf(v, v, sq[lt]);
-                }
-            }
-        }
-    }
 
-    #pragma unroll
-    for (int lt = 0; lt < MAX_T; ++lt) {
-        const int t = t_base + lt;
-        if (t < n_tokens) {
-            float s = block_reduce_sum(acc[lt], smem);
-            if (threadIdx.x == 0) raw_mix_out[(static_cast<size_t>(t) * 65 + m) * kHcSplitK + ksplit] = s;
-            if (m == 0) {
-                float q = block_reduce_sum(sq[lt], smem);
-                if (threadIdx.x == 0) raw_mix_out[(static_cast<size_t>(t) * 65 + 64) * kHcSplitK + ksplit] = q;
+        #pragma unroll
+        for (int lt = 0; lt < MAX_T; ++lt) {
+            const int t = t_base + lt;
+            if (t < n_tokens) {
+                float s = block_reduce_sum(acc[lt], smem);
+                if (threadIdx.x == 0) raw_mix_out[(static_cast<size_t>(t) * 65 + m) * kHcSplitK + ksplit] = s;
+                if (m == 0) {
+                    float q = block_reduce_sum(sq[lt], smem);
+                    if (threadIdx.x == 0) raw_mix_out[(static_cast<size_t>(t) * 65 + 64) * kHcSplitK + ksplit] = q;
+                }
             }
         }
     }
 }
 
-// High-throughput BF16 Tensor Core mHC projection for large n_tokens (> 32, hc_mult == 4, (dim & 15) == 0).
+// High-throughput 2-BF16 residual-split Tensor Core mHC projection for large n_tokens (> 32, hc_mult == 4, (dim & 15) == 0).
 // Grid: ((n_tokens + 63) / 64, kHcSplitK), Block: 128 threads (4 warps).
-// Streams X once with ld.global.cs, keeps 1.97 MiB hc_fn hot in L2 via __ldg, casts FP32 hc_fn -> BF16 in SMEM,
-// and computes per-token squared-norm partials in-flight (zero extra DRAM reads!).
+// Splits FP32 hc_fn into w_hi + w_lo in BF16 (~16 bits mantissa preserved at full TC speed, zero Sinkhorn drift!).
 __global__ void hc_mixes_proj_tc_kernel(
     const __nv_bfloat16* __restrict__ x,
     const float* __restrict__ hc_fn,
@@ -263,7 +267,8 @@ __global__ void hc_mixes_proj_tc_kernel(
     constexpr int STRIDE = BK + 8;  // +8 BF16 (16B) padding to avoid SMEM bank conflicts
 
     alignas(16) __shared__ __nv_bfloat16 s_x[BM][STRIDE];
-    alignas(16) __shared__ __nv_bfloat16 s_w[BN][STRIDE];
+    alignas(16) __shared__ __nv_bfloat16 s_w_hi[BN][STRIDE];
+    alignas(16) __shared__ __nv_bfloat16 s_w_lo[BN][STRIDE];
 
     const int t_base = blockIdx.x * BM;
     const int ksplit = blockIdx.y;
@@ -277,10 +282,12 @@ __global__ void hc_mixes_proj_tc_kernel(
     const int kb_beg = ksplit * chunk;
     const int kb_end = min(n_k64, kb_beg + chunk);
 
-    float acc[3][4];
+    float acc_hi[3][4];
+    float acc_lo[3][4];
     #pragma unroll
     for (int ni = 0; ni < 3; ++ni) {
-        acc[ni][0] = 0.0f; acc[ni][1] = 0.0f; acc[ni][2] = 0.0f; acc[ni][3] = 0.0f;
+        acc_hi[ni][0] = 0.0f; acc_hi[ni][1] = 0.0f; acc_hi[ni][2] = 0.0f; acc_hi[ni][3] = 0.0f;
+        acc_lo[ni][0] = 0.0f; acc_lo[ni][1] = 0.0f; acc_lo[ni][2] = 0.0f; acc_lo[ni][3] = 0.0f;
     }
     float sq[2] = {0.0f, 0.0f};
 
@@ -324,23 +331,30 @@ __global__ void hc_mixes_proj_tc_kernel(
             }
         }
 
-        // 128 threads load 24 rows x 64 FP32 = 384 float4 -> 3 float4/thread, convert FP32 -> BF16
+        // 128 threads load 24 rows x 64 FP32 = 384 float4 -> 3 float4/thread, split FP32 -> (w_hi, w_lo) BF16
         #pragma unroll
         for (int step = 0; step < 3; ++step) {
             const int idx = step * 128 + threadIdx.x;
-            const int wn = idx >> 4;        // 0..23
+            const int wn = idx >> 4;         // 0..23
             const int wk4 = (idx & 15) << 2; // 0, 4, ..., 60
             float4 fv = __ldg(reinterpret_cast<const float4*>(hc_fn + static_cast<size_t>(wn) * hc_dim + k_off + wk4));
-            __nv_bfloat162 b0 = __float22bfloat162_rn(make_float2(fv.x, fv.y));
-            __nv_bfloat162 b1 = __float22bfloat162_rn(make_float2(fv.z, fv.w));
-            uint2 packed;
-            packed.x = *reinterpret_cast<const uint32_t*>(&b0);
-            packed.y = *reinterpret_cast<const uint32_t*>(&b1);
-            *reinterpret_cast<uint2*>(&s_w[wn][wk4]) = packed;
+            __nv_bfloat162 hi0 = __floats2bfloat162_rn(fv.x, fv.y);
+            __nv_bfloat162 hi1 = __floats2bfloat162_rn(fv.z, fv.w);
+            float2 hi0_f = __bfloat1622float2(hi0);
+            float2 hi1_f = __bfloat1622float2(hi1);
+            __nv_bfloat162 lo0 = __floats2bfloat162_rn(fv.x - hi0_f.x, fv.y - hi0_f.y);
+            __nv_bfloat162 lo1 = __floats2bfloat162_rn(fv.z - hi1_f.x, fv.w - hi1_f.y);
+            uint2 packed_hi, packed_lo;
+            packed_hi.x = *reinterpret_cast<const uint32_t*>(&hi0);
+            packed_hi.y = *reinterpret_cast<const uint32_t*>(&hi1);
+            packed_lo.x = *reinterpret_cast<const uint32_t*>(&lo0);
+            packed_lo.y = *reinterpret_cast<const uint32_t*>(&lo1);
+            *reinterpret_cast<uint2*>(&s_w_hi[wn][wk4]) = packed_hi;
+            *reinterpret_cast<uint2*>(&s_w_lo[wn][wk4]) = packed_lo;
         }
         __syncthreads();
 
-        // 4 m16n8k16 steps along BK=64 across 3 N-tiles (24 output rows)
+        // 4 m16n8k16 steps along BK=64 across 3 N-tiles (24 output rows): mma(x, w_hi) + mma(x, w_lo)
         #pragma unroll
         for (int ki = 0; ki < 64; ki += 16) {
             uint32_t a0 = *reinterpret_cast<const uint32_t*>(&s_x[r0][ki + t4 * 2]);
@@ -350,10 +364,14 @@ __global__ void hc_mixes_proj_tc_kernel(
             #pragma unroll
             for (int ni = 0; ni < 3; ++ni) {
                 const int wn = ni * 8 + grp;
-                uint32_t b0 = *reinterpret_cast<const uint32_t*>(&s_w[wn][ki + t4 * 2]);
-                uint32_t b1 = *reinterpret_cast<const uint32_t*>(&s_w[wn][ki + t4 * 2 + 8]);
-                hc_mma_m16n8k16_bf16(acc[ni][0], acc[ni][1], acc[ni][2], acc[ni][3],
-                                     a0, a1, a2, a3, b0, b1);
+                uint32_t bhi0 = *reinterpret_cast<const uint32_t*>(&s_w_hi[wn][ki + t4 * 2]);
+                uint32_t bhi1 = *reinterpret_cast<const uint32_t*>(&s_w_hi[wn][ki + t4 * 2 + 8]);
+                uint32_t blo0 = *reinterpret_cast<const uint32_t*>(&s_w_lo[wn][ki + t4 * 2]);
+                uint32_t blo1 = *reinterpret_cast<const uint32_t*>(&s_w_lo[wn][ki + t4 * 2 + 8]);
+                hc_mma_m16n8k16_bf16(acc_hi[ni][0], acc_hi[ni][1], acc_hi[ni][2], acc_hi[ni][3],
+                                     a0, a1, a2, a3, bhi0, bhi1);
+                hc_mma_m16n8k16_bf16(acc_lo[ni][0], acc_lo[ni][1], acc_lo[ni][2], acc_lo[ni][3],
+                                     a0, a1, a2, a3, blo0, blo1);
             }
         }
         __syncthreads();
@@ -375,16 +393,16 @@ __global__ void hc_mixes_proj_tc_kernel(
         float* dst = raw_mix_out + static_cast<size_t>(gt0) * 65 * kHcSplitK + ksplit;
         #pragma unroll
         for (int ni = 0; ni < 3; ++ni) {
-            dst[(ni * 8 + t4 * 2 + 0) * kHcSplitK] = acc[ni][0];
-            dst[(ni * 8 + t4 * 2 + 1) * kHcSplitK] = acc[ni][1];
+            dst[(ni * 8 + t4 * 2 + 0) * kHcSplitK] = acc_hi[ni][0] + acc_lo[ni][0];
+            dst[(ni * 8 + t4 * 2 + 1) * kHcSplitK] = acc_hi[ni][1] + acc_lo[ni][1];
         }
     }
     if (gt1 < n_tokens) {
         float* dst = raw_mix_out + static_cast<size_t>(gt1) * 65 * kHcSplitK + ksplit;
         #pragma unroll
         for (int ni = 0; ni < 3; ++ni) {
-            dst[(ni * 8 + t4 * 2 + 0) * kHcSplitK] = acc[ni][2];
-            dst[(ni * 8 + t4 * 2 + 1) * kHcSplitK] = acc[ni][3];
+            dst[(ni * 8 + t4 * 2 + 0) * kHcSplitK] = acc_hi[ni][2] + acc_lo[ni][2];
+            dst[(ni * 8 + t4 * 2 + 1) * kHcSplitK] = acc_hi[ni][3] + acc_lo[ni][3];
         }
     }
 }
@@ -520,7 +538,7 @@ struct HcScratch {
     static constexpr int kMaxSlots = 16;
     static constexpr int kSmallTokens = 64;
     struct Slot {
-        std::atomic<bool> used{false};
+        bool used = false;
         cudaStream_t stream = nullptr;
         float* small_buf = nullptr;
         float* large_buf = nullptr;
@@ -530,37 +548,29 @@ struct HcScratch {
     std::mutex mu;
 
     float* ensure(int n_tokens, cudaStream_t stream) {
+        std::lock_guard<std::mutex> lk(mu);
         Slot* slot = nullptr;
         for (int i = 0; i < kMaxSlots; ++i) {
-            if (slots[i].used.load(std::memory_order_acquire) && slots[i].stream == stream) {
+            if (slots[i].used && slots[i].stream == stream) {
                 slot = &slots[i];
                 break;
             }
         }
         if (!slot) {
-            std::lock_guard<std::mutex> lk(mu);
             for (int i = 0; i < kMaxSlots; ++i) {
-                if (slots[i].used.load(std::memory_order_relaxed) && slots[i].stream == stream) {
+                if (!slots[i].used) {
+                    cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+                    cudaStreamIsCapturing(stream, &cs);
+                    if (cs != cudaStreamCaptureStatusNone) {
+                        throw std::runtime_error("HcScratch: cannot allocate new stream slot during CUDA Graph capture");
+                    }
+                    float* sb = nullptr;
+                    SPARK_CUDA_CHECK(cudaMalloc(&sb, static_cast<size_t>(kSmallTokens) * 65 * kHcSplitK * sizeof(float)));
+                    slots[i].stream = stream;
+                    slots[i].small_buf = sb;
+                    slots[i].used = true;
                     slot = &slots[i];
                     break;
-                }
-            }
-            if (!slot) {
-                for (int i = 0; i < kMaxSlots; ++i) {
-                    if (!slots[i].used.load(std::memory_order_relaxed)) {
-                        cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
-                        cudaStreamIsCapturing(stream, &cs);
-                        if (cs != cudaStreamCaptureStatusNone) {
-                            throw std::runtime_error("HcScratch: cannot allocate new stream slot during CUDA Graph capture");
-                        }
-                        float* sb = nullptr;
-                        SPARK_CUDA_CHECK(cudaMalloc(&sb, static_cast<size_t>(kSmallTokens) * 65 * kHcSplitK * sizeof(float)));
-                        slots[i].stream = stream;
-                        slots[i].small_buf = sb;
-                        slots[i].used.store(true, std::memory_order_release);
-                        slot = &slots[i];
-                        break;
-                    }
                 }
             }
             if (!slot) {
@@ -570,29 +580,40 @@ struct HcScratch {
         if (n_tokens <= kSmallTokens) {
             return slot->small_buf;
         }
-        std::lock_guard<std::mutex> lk(mu);
         if (n_tokens <= slot->large_cap && slot->large_buf) {
             return slot->large_buf;
         }
-        if (n_tokens > slot->large_cap || !slot->large_buf) {
-            cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
-            cudaStreamIsCapturing(stream, &cs);
-            if (cs != cudaStreamCaptureStatusNone) {
-                throw std::runtime_error("HcScratch: cannot grow large_buf during CUDA Graph capture");
-            }
-            if (slot->large_buf) {
-                SPARK_CUDA_CHECK(cudaStreamSynchronize(slot->stream));
-                cudaFree(slot->large_buf);
-                slot->large_buf = nullptr;
-                slot->large_cap = 0;
-            }
-            int new_cap = (n_tokens < 2048) ? 2048 : n_tokens;
-            float* nb = nullptr;
-            SPARK_CUDA_CHECK(cudaMalloc(&nb, static_cast<size_t>(new_cap) * 65 * kHcSplitK * sizeof(float)));
-            slot->large_buf = nb;
-            slot->large_cap = new_cap;
+        cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+        cudaStreamIsCapturing(stream, &cs);
+        if (cs != cudaStreamCaptureStatusNone) {
+            throw std::runtime_error("HcScratch: cannot grow large_buf during CUDA Graph capture");
         }
+        if (slot->large_buf) {
+            SPARK_CUDA_CHECK(cudaStreamSynchronize(slot->stream));
+            cudaFree(slot->large_buf);
+            slot->large_buf = nullptr;
+            slot->large_cap = 0;
+        }
+        int new_cap = (n_tokens < 2048) ? 2048 : n_tokens;
+        float* nb = nullptr;
+        SPARK_CUDA_CHECK(cudaMalloc(&nb, static_cast<size_t>(new_cap) * 65 * kHcSplitK * sizeof(float)));
+        slot->large_buf = nb;
+        slot->large_cap = new_cap;
         return slot->large_buf;
+    }
+
+    void release(cudaStream_t stream) {
+        std::lock_guard<std::mutex> lk(mu);
+        for (int i = 0; i < kMaxSlots; ++i) {
+            if (slots[i].used && slots[i].stream == stream) {
+                (void)cudaStreamSynchronize(stream);
+                if (slots[i].small_buf) { (void)cudaFree(slots[i].small_buf); slots[i].small_buf = nullptr; }
+                if (slots[i].large_buf) { (void)cudaFree(slots[i].large_buf); slots[i].large_buf = nullptr; }
+                slots[i].large_cap = 0;
+                slots[i].stream = nullptr;
+                slots[i].used = false;
+            }
+        }
     }
     // Intentionally omit cudaFree in static destructor to avoid cudaErrorCudartUnloading UB at process exit.
 };
@@ -631,70 +652,71 @@ __global__ void hc_post_vec4_kernel(
     const float* __restrict__ pre_mix_src,
     int n_tokens,
     int dim8) {
-    const int t = blockIdx.y;
     const int d8 = blockIdx.x * blockDim.x + threadIdx.x;
-    if (t >= n_tokens) return;
-    if (pre_mix_dst && pre_mix_src && blockIdx.x == 0 && threadIdx.x < 4) {
-        pre_mix_dst[t * 4 + threadIdx.x] = pre_mix_src[t * 4 + threadIdx.x];
-    }
-    if (d8 >= dim8) return;
-
     const size_t stride = static_cast<size_t>(dim8);
-    const uint4* sub8 = reinterpret_cast<const uint4*>(sub) + static_cast<size_t>(t) * stride;
-    const uint4* res8 = reinterpret_cast<const uint4*>(res) + static_cast<size_t>(t) * 4u * stride;
-    uint4* out8 = reinterpret_cast<uint4*>(out) + static_cast<size_t>(t) * 4u * stride;
+    for (int t = blockIdx.y; t < n_tokens; t += gridDim.y) {
+        if (pre_mix_dst && pre_mix_src && blockIdx.x == 0 && threadIdx.x < 4) {
+            pre_mix_dst[static_cast<size_t>(t) * 4 + threadIdx.x] =
+                pre_mix_src[static_cast<size_t>(t) * 4 + threadIdx.x];
+        }
+        if (d8 >= dim8) continue;
 
-    uint4 sv_u = __ldg(sub8 + d8);
-    uint4 rv0_u = __ldg(res8 + 0u * stride + d8);
-    uint4 rv1_u = __ldg(res8 + 1u * stride + d8);
-    uint4 rv2_u = __ldg(res8 + 2u * stride + d8);
-    uint4 rv3_u = __ldg(res8 + 3u * stride + d8);
+        const uint4* sub8 = reinterpret_cast<const uint4*>(sub) + static_cast<size_t>(t) * stride;
+        const uint4* res8 = reinterpret_cast<const uint4*>(res) + static_cast<size_t>(t) * 4u * stride;
+        uint4* out8 = reinterpret_cast<uint4*>(out) + static_cast<size_t>(t) * 4u * stride;
 
-    const float* pt = post + t * 4;
-    const float* ct = comb + t * 16;
-    const float p0 = pt[0], p1 = pt[1], p2 = pt[2], p3 = pt[3];
-    const float c00 = ct[0],  c01 = ct[1],  c02 = ct[2],  c03 = ct[3];
-    const float c10 = ct[4],  c11 = ct[5],  c12 = ct[6],  c13 = ct[7];
-    const float c20 = ct[8],  c21 = ct[9],  c22 = ct[10], c23 = ct[11];
-    const float c30 = ct[12], c31 = ct[13], c32 = ct[14], c33 = ct[15];
+        uint4 sv_u = __ldg(sub8 + d8);
+        uint4 rv0_u = __ldg(res8 + 0u * stride + d8);
+        uint4 rv1_u = __ldg(res8 + 1u * stride + d8);
+        uint4 rv2_u = __ldg(res8 + 2u * stride + d8);
+        uint4 rv3_u = __ldg(res8 + 3u * stride + d8);
 
-    const __nv_bfloat162* s2 = reinterpret_cast<const __nv_bfloat162*>(&sv_u);
-    const __nv_bfloat162* r02 = reinterpret_cast<const __nv_bfloat162*>(&rv0_u);
-    const __nv_bfloat162* r12 = reinterpret_cast<const __nv_bfloat162*>(&rv1_u);
-    const __nv_bfloat162* r22 = reinterpret_cast<const __nv_bfloat162*>(&rv2_u);
-    const __nv_bfloat162* r32 = reinterpret_cast<const __nv_bfloat162*>(&rv3_u);
+        const float* pt = post + static_cast<size_t>(t) * 4;
+        const float* ct = comb + static_cast<size_t>(t) * 16;
+        const float p0 = pt[0], p1 = pt[1], p2 = pt[2], p3 = pt[3];
+        const float c00 = ct[0],  c01 = ct[1],  c02 = ct[2],  c03 = ct[3];
+        const float c10 = ct[4],  c11 = ct[5],  c12 = ct[6],  c13 = ct[7];
+        const float c20 = ct[8],  c21 = ct[9],  c22 = ct[10], c23 = ct[11];
+        const float c30 = ct[12], c31 = ct[13], c32 = ct[14], c33 = ct[15];
 
-    uint4 o0_u, o1_u, o2_u, o3_u;
-    __nv_bfloat162* o02 = reinterpret_cast<__nv_bfloat162*>(&o0_u);
-    __nv_bfloat162* o12 = reinterpret_cast<__nv_bfloat162*>(&o1_u);
-    __nv_bfloat162* o22 = reinterpret_cast<__nv_bfloat162*>(&o2_u);
-    __nv_bfloat162* o32 = reinterpret_cast<__nv_bfloat162*>(&o3_u);
+        const __nv_bfloat162* s2 = reinterpret_cast<const __nv_bfloat162*>(&sv_u);
+        const __nv_bfloat162* r02 = reinterpret_cast<const __nv_bfloat162*>(&rv0_u);
+        const __nv_bfloat162* r12 = reinterpret_cast<const __nv_bfloat162*>(&rv1_u);
+        const __nv_bfloat162* r22 = reinterpret_cast<const __nv_bfloat162*>(&rv2_u);
+        const __nv_bfloat162* r32 = reinterpret_cast<const __nv_bfloat162*>(&rv3_u);
 
-    #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        float2 sf = __bfloat1622float2(s2[j]);
-        float2 f0 = __bfloat1622float2(r02[j]);
-        float2 f1 = __bfloat1622float2(r12[j]);
-        float2 f2 = __bfloat1622float2(r22[j]);
-        float2 f3 = __bfloat1622float2(r32[j]);
-        o02[j] = __float22bfloat162_rn(make_float2(
-            fmaf(c30, f3.x, fmaf(c20, f2.x, fmaf(c10, f1.x, fmaf(c00, f0.x, p0 * sf.x)))),
-            fmaf(c30, f3.y, fmaf(c20, f2.y, fmaf(c10, f1.y, fmaf(c00, f0.y, p0 * sf.y))))));
-        o12[j] = __float22bfloat162_rn(make_float2(
-            fmaf(c31, f3.x, fmaf(c21, f2.x, fmaf(c11, f1.x, fmaf(c01, f0.x, p1 * sf.x)))),
-            fmaf(c31, f3.y, fmaf(c21, f2.y, fmaf(c11, f1.y, fmaf(c01, f0.y, p1 * sf.y))))));
-        o22[j] = __float22bfloat162_rn(make_float2(
-            fmaf(c32, f3.x, fmaf(c22, f2.x, fmaf(c12, f1.x, fmaf(c02, f0.x, p2 * sf.x)))),
-            fmaf(c32, f3.y, fmaf(c22, f2.y, fmaf(c12, f1.y, fmaf(c02, f0.y, p2 * sf.y))))));
-        o32[j] = __float22bfloat162_rn(make_float2(
-            fmaf(c33, f3.x, fmaf(c23, f2.x, fmaf(c13, f1.x, fmaf(c03, f0.x, p3 * sf.x)))),
-            fmaf(c33, f3.y, fmaf(c23, f2.y, fmaf(c13, f1.y, fmaf(c03, f0.y, p3 * sf.y))))));
+        uint4 o0_u, o1_u, o2_u, o3_u;
+        __nv_bfloat162* o02 = reinterpret_cast<__nv_bfloat162*>(&o0_u);
+        __nv_bfloat162* o12 = reinterpret_cast<__nv_bfloat162*>(&o1_u);
+        __nv_bfloat162* o22 = reinterpret_cast<__nv_bfloat162*>(&o2_u);
+        __nv_bfloat162* o32 = reinterpret_cast<__nv_bfloat162*>(&o3_u);
+
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 sf = __bfloat1622float2(s2[j]);
+            float2 f0 = __bfloat1622float2(r02[j]);
+            float2 f1 = __bfloat1622float2(r12[j]);
+            float2 f2 = __bfloat1622float2(r22[j]);
+            float2 f3 = __bfloat1622float2(r32[j]);
+            o02[j] = __float22bfloat162_rn(make_float2(
+                fmaf(c30, f3.x, fmaf(c20, f2.x, fmaf(c10, f1.x, fmaf(c00, f0.x, p0 * sf.x)))),
+                fmaf(c30, f3.y, fmaf(c20, f2.y, fmaf(c10, f1.y, fmaf(c00, f0.y, p0 * sf.y))))));
+            o12[j] = __float22bfloat162_rn(make_float2(
+                fmaf(c31, f3.x, fmaf(c21, f2.x, fmaf(c11, f1.x, fmaf(c01, f0.x, p1 * sf.x)))),
+                fmaf(c31, f3.y, fmaf(c21, f2.y, fmaf(c11, f1.y, fmaf(c01, f0.y, p1 * sf.y))))));
+            o22[j] = __float22bfloat162_rn(make_float2(
+                fmaf(c32, f3.x, fmaf(c22, f2.x, fmaf(c12, f1.x, fmaf(c02, f0.x, p2 * sf.x)))),
+                fmaf(c32, f3.y, fmaf(c22, f2.y, fmaf(c12, f1.y, fmaf(c02, f0.y, p2 * sf.y))))));
+            o32[j] = __float22bfloat162_rn(make_float2(
+                fmaf(c33, f3.x, fmaf(c23, f2.x, fmaf(c13, f1.x, fmaf(c03, f0.x, p3 * sf.x)))),
+                fmaf(c33, f3.y, fmaf(c23, f2.y, fmaf(c13, f1.y, fmaf(c03, f0.y, p3 * sf.y))))));
+        }
+
+        out8[0u * stride + d8] = o0_u;
+        out8[1u * stride + d8] = o1_u;
+        out8[2u * stride + d8] = o2_u;
+        out8[3u * stride + d8] = o3_u;
     }
-
-    out8[0u * stride + d8] = o0_u;
-    out8[1u * stride + d8] = o1_u;
-    out8[2u * stride + d8] = o2_u;
-    out8[3u * stride + d8] = o3_u;
 }
 
 
@@ -728,6 +750,12 @@ __global__ void hc_post_kernel(
 
 }  // namespace
 
+namespace detail {
+void release_hc_scratch(cudaStream_t stream) {
+    g_hc_scratch.release(stream);
+}
+}  // namespace detail
+
 void launch_hc_mixes_sinkhorn(
     const __nv_bfloat16* x,
     const float* hc_fn,
@@ -754,24 +782,30 @@ void launch_hc_mixes_sinkhorn(
         dim3 pgrid((n_tokens + 63) / 64, kHcSplitK);
         hc_mixes_proj_tc_kernel<<<pgrid, 128, 0, stream>>>(
             x, hc_fn, raw_mix, n_tokens, hc_mult * dim);
+        SPARK_KERNEL_CHECK();
     } else if (n_tokens >= 2 && n_tokens <= 6) {
         hc_mixes_proj_batched_kernel<6><<<mix_hc * kHcSplitK, 128, 0, stream>>>(
             x, hc_fn, raw_mix, n_tokens, dim, hc_mult, mix_hc);
+        SPARK_KERNEL_CHECK();
     } else if (n_tokens >= 7 && n_tokens <= 8) {
         hc_mixes_proj_batched_kernel<8><<<mix_hc * kHcSplitK, 128, 0, stream>>>(
             x, hc_fn, raw_mix, n_tokens, dim, hc_mult, mix_hc);
+        SPARK_KERNEL_CHECK();
     } else if (n_tokens > 8) {
-        dim3 pgrid(mix_hc * kHcSplitK, (n_tokens + 15) / 16);
+        dim3 pgrid(mix_hc * kHcSplitK, std::min((n_tokens + 15) / 16, 65535));
         hc_mixes_proj_batched_kernel<16><<<pgrid, 128, 0, stream>>>(
             x, hc_fn, raw_mix, n_tokens, dim, hc_mult, mix_hc);
+        SPARK_KERNEL_CHECK();
     } else {
         dim3 pgrid(mix_hc * kHcSplitK, n_tokens);
         hc_mixes_proj_kernel<<<pgrid, 128, 0, stream>>>(
             x, hc_fn, raw_mix, dim, hc_mult, mix_hc);
+        SPARK_KERNEL_CHECK();
     }
     hc_sinkhorn_finalize_kernel<<<n_tokens, 32, 0, stream>>>(
         raw_mix, hc_scale, hc_base, pre_out, post_out, comb_out,
         dim, hc_mult, sinkhorn_iters, norm_eps, hc_eps);
+    SPARK_KERNEL_CHECK();
 }
 
 __global__ void hc_mean_capture_kernel(
@@ -782,16 +816,17 @@ __global__ void hc_mean_capture_kernel(
     int hc_mult,
     int n_targets,
     int target_idx) {
-    int tid = blockIdx.x * blockDim.x + threadIdx.x;
-    int total = seqlen * dim;
+    size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    size_t total = static_cast<size_t>(seqlen) * static_cast<size_t>(dim);
     if (tid >= total) return;
-    int s = tid / dim;
-    int d = tid % dim;
+    size_t s = tid / static_cast<size_t>(dim);
+    size_t d = tid % static_cast<size_t>(dim);
     float acc = 0.0f;
     for (int c = 0; c < hc_mult; ++c) {
-        acc += __bfloat162float(h[(static_cast<size_t>(s) * hc_mult + c) * dim + d]);
+        acc += __bfloat162float(h[(s * static_cast<size_t>(hc_mult) + c) * static_cast<size_t>(dim) + d]);
     }
-    out[(static_cast<size_t>(s) * n_targets + target_idx) * dim + d] = __float2bfloat16(acc / static_cast<float>(hc_mult));
+    out[(s * static_cast<size_t>(n_targets) + static_cast<size_t>(target_idx)) * static_cast<size_t>(dim) + d] =
+        __float2bfloat16(acc / static_cast<float>(hc_mult));
 }
 
 void launch_hc_mean_capture(
@@ -803,11 +838,12 @@ void launch_hc_mean_capture(
     int n_targets,
     int target_idx,
     cudaStream_t stream) {
-    int total = seqlen * dim;
-    if (total <= 0) return;
+    if (seqlen <= 0 || dim <= 0 || hc_mult <= 0 || n_targets <= 0 || target_idx < 0 || target_idx >= n_targets) return;
+    size_t total = static_cast<size_t>(seqlen) * static_cast<size_t>(dim);
     int threads = 256;
-    int blocks = (total + threads - 1) / threads;
+    int blocks = static_cast<int>((total + threads - 1) / threads);
     hc_mean_capture_kernel<<<blocks, threads, 0, stream>>>(h, out, seqlen, dim, hc_mult, n_targets, target_idx);
+    SPARK_KERNEL_CHECK();
 }
 
 void launch_hc_pre(
@@ -823,6 +859,7 @@ void launch_hc_pre(
     int threads = 256;
     int blocks = static_cast<int>((total + threads - 1) / threads);
     hc_pre_kernel<<<blocks, threads, 0, stream>>>(x, pre, out, n_tokens, dim, hc_mult);
+    SPARK_KERNEL_CHECK();
 }
 
 void launch_hc_post(
@@ -836,19 +873,21 @@ void launch_hc_post(
     int hc_mult,
     cudaStream_t stream) {
     if (n_tokens <= 0 || dim <= 0 || hc_mult <= 0) return;
-    if (hc_mult == 4 && n_tokens <= 65535 && (dim & 7) == 0 &&
+    if (hc_mult == 4 && (dim & 7) == 0 &&
         ((reinterpret_cast<uintptr_t>(sub) | reinterpret_cast<uintptr_t>(res) |
           reinterpret_cast<uintptr_t>(out)) & 15u) == 0u) {
         int dim8 = dim >> 3;
-        dim3 grid((dim8 + 255) / 256, n_tokens);
+        dim3 grid((dim8 + 255) / 256, std::min(n_tokens, 65535));
         hc_post_vec4_kernel<<<grid, 256, 0, stream>>>(
             sub, res, post, comb, out, nullptr, nullptr, n_tokens, dim8);
+        SPARK_KERNEL_CHECK();
         return;
     }
     size_t total = static_cast<size_t>(n_tokens) * static_cast<size_t>(hc_mult) * static_cast<size_t>(dim);
     int threads = 256;
     int blocks = static_cast<int>((total + threads - 1) / threads);
     hc_post_kernel<<<blocks, threads, 0, stream>>>(sub, res, post, comb, out, n_tokens, dim, hc_mult);
+    SPARK_KERNEL_CHECK();
 }
 
 __global__ void hc_pre_rmsnorm_kernel(
@@ -972,8 +1011,126 @@ void launch_hc_pre_rmsnorm(
     int hc_mult,
     float eps,
     cudaStream_t stream) {
-    if (n_tokens <= 0) return;
+    if (n_tokens <= 0 || dim <= 0 || hc_mult <= 0) return;
+    if (!weight_bf16 && !weight_f32) {
+        throw std::invalid_argument("launch_hc_pre_rmsnorm: both weight_bf16 and weight_f32 are null");
+    }
     hc_pre_rmsnorm_kernel<<<n_tokens, 256, 0, stream>>>(x, pre, weight_bf16, weight_f32, out, dim, hc_mult, eps);
+    SPARK_KERNEL_CHECK();
+}
+
+// Vectorized 4-element (float4 sub_f32 + uint2 BF16 res/out) hc_post_f32_update when (dim & 3) == 0 and aligned.
+__global__ void hc_post_f32_vec4_kernel(
+    const float* __restrict__ sub_f32,
+    const __nv_bfloat16* __restrict__ res,
+    const float* __restrict__ post,
+    const float* __restrict__ comb,
+    __nv_bfloat16* __restrict__ out,
+    float* __restrict__ pre_mix_dst,
+    const float* __restrict__ pre_mix_src,
+    int n_tokens,
+    int dim4,
+    int hc_mult) {
+    const int d4 = blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t stride4 = static_cast<size_t>(dim4);
+
+    for (int t = blockIdx.y; t < n_tokens; t += gridDim.y) {
+        if (pre_mix_dst && pre_mix_src && blockIdx.x == 0) {
+            for (int c = threadIdx.x; c < hc_mult; c += blockDim.x) {
+                pre_mix_dst[static_cast<size_t>(t) * hc_mult + c] =
+                    pre_mix_src[static_cast<size_t>(t) * hc_mult + c];
+            }
+        }
+        if (d4 >= dim4) continue;
+
+        float4 sf4 = __ldg(reinterpret_cast<const float4*>(sub_f32) + static_cast<size_t>(t) * stride4 + d4);
+        // Match exact BF16 rounding of sub_f32 before mixing (bit-exact with copy_f32_to_bf16 + hc_post)
+        float2 s0 = __bfloat1622float2(__floats2bfloat162_rn(sf4.x, sf4.y));
+        float2 s1 = __bfloat1622float2(__floats2bfloat162_rn(sf4.z, sf4.w));
+
+        const uint2* res4 = reinterpret_cast<const uint2*>(res) + static_cast<size_t>(t) * hc_mult * stride4;
+        uint2* out4 = reinterpret_cast<uint2*>(out) + static_cast<size_t>(t) * hc_mult * stride4;
+        const float* pt = post + static_cast<size_t>(t) * hc_mult;
+        const float* ct = comb + static_cast<size_t>(t) * hc_mult * hc_mult;
+
+        if (hc_mult == 4) {
+            uint2 rv0 = __ldg(res4 + 0u * stride4 + d4);
+            uint2 rv1 = __ldg(res4 + 1u * stride4 + d4);
+            uint2 rv2 = __ldg(res4 + 2u * stride4 + d4);
+            uint2 rv3 = __ldg(res4 + 3u * stride4 + d4);
+            const __nv_bfloat162* r0 = reinterpret_cast<const __nv_bfloat162*>(&rv0);
+            const __nv_bfloat162* r1 = reinterpret_cast<const __nv_bfloat162*>(&rv1);
+            const __nv_bfloat162* r2 = reinterpret_cast<const __nv_bfloat162*>(&rv2);
+            const __nv_bfloat162* r3 = reinterpret_cast<const __nv_bfloat162*>(&rv3);
+            float2 f0a = __bfloat1622float2(r0[0]), f0b = __bfloat1622float2(r0[1]);
+            float2 f1a = __bfloat1622float2(r1[0]), f1b = __bfloat1622float2(r1[1]);
+            float2 f2a = __bfloat1622float2(r2[0]), f2b = __bfloat1622float2(r2[1]);
+            float2 f3a = __bfloat1622float2(r3[0]), f3b = __bfloat1622float2(r3[1]);
+
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                float pc = pt[c];
+                float c0 = ct[0 * 4 + c], c1 = ct[1 * 4 + c], c2 = ct[2 * 4 + c], c3 = ct[3 * 4 + c];
+                uint2 ov;
+                __nv_bfloat162* o2 = reinterpret_cast<__nv_bfloat162*>(&ov);
+                o2[0] = __floats2bfloat162_rn(
+                    fmaf(c3, f3a.x, fmaf(c2, f2a.x, fmaf(c1, f1a.x, fmaf(c0, f0a.x, pc * s0.x)))),
+                    fmaf(c3, f3a.y, fmaf(c2, f2a.y, fmaf(c1, f1a.y, fmaf(c0, f0a.y, pc * s0.y)))));
+                o2[1] = __floats2bfloat162_rn(
+                    fmaf(c3, f3b.x, fmaf(c2, f2b.x, fmaf(c1, f1b.x, fmaf(c0, f0b.x, pc * s1.x)))),
+                    fmaf(c3, f3b.y, fmaf(c2, f2b.y, fmaf(c1, f1b.y, fmaf(c0, f0b.y, pc * s1.y)))));
+                out4[static_cast<size_t>(c) * stride4 + d4] = ov;
+            }
+        } else {
+            // Safe even if out == res up to hc_mult <= 8; falls back to direct read for larger hc_mult when out != res
+            float2 ra[8], rb[8];
+            if (hc_mult <= 8) {
+                for (int k = 0; k < hc_mult; ++k) {
+                    uint2 rv = __ldg(res4 + static_cast<size_t>(k) * stride4 + d4);
+                    const __nv_bfloat162* r2 = reinterpret_cast<const __nv_bfloat162*>(&rv);
+                    ra[k] = __bfloat1622float2(r2[0]);
+                    rb[k] = __bfloat1622float2(r2[1]);
+                }
+                for (int c = 0; c < hc_mult; ++c) {
+                    float pc = pt[c];
+                    float a0 = pc * s0.x, a1 = pc * s0.y, a2 = pc * s1.x, a3 = pc * s1.y;
+                    for (int k = 0; k < hc_mult; ++k) {
+                        float ck = ct[k * hc_mult + c];
+                        a0 = fmaf(ck, ra[k].x, a0);
+                        a1 = fmaf(ck, ra[k].y, a1);
+                        a2 = fmaf(ck, rb[k].x, a2);
+                        a3 = fmaf(ck, rb[k].y, a3);
+                    }
+                    uint2 ov;
+                    __nv_bfloat162* o2 = reinterpret_cast<__nv_bfloat162*>(&ov);
+                    o2[0] = __floats2bfloat162_rn(a0, a1);
+                    o2[1] = __floats2bfloat162_rn(a2, a3);
+                    out4[static_cast<size_t>(c) * stride4 + d4] = ov;
+                }
+            } else {
+                for (int c = 0; c < hc_mult; ++c) {
+                    float pc = pt[c];
+                    float a0 = pc * s0.x, a1 = pc * s0.y, a2 = pc * s1.x, a3 = pc * s1.y;
+                    for (int k = 0; k < hc_mult; ++k) {
+                        uint2 rv = __ldg(res4 + static_cast<size_t>(k) * stride4 + d4);
+                        const __nv_bfloat162* r2 = reinterpret_cast<const __nv_bfloat162*>(&rv);
+                        float2 fa = __bfloat1622float2(r2[0]);
+                        float2 fb = __bfloat1622float2(r2[1]);
+                        float ck = ct[k * hc_mult + c];
+                        a0 = fmaf(ck, fa.x, a0);
+                        a1 = fmaf(ck, fa.y, a1);
+                        a2 = fmaf(ck, fb.x, a2);
+                        a3 = fmaf(ck, fb.y, a3);
+                    }
+                    uint2 ov;
+                    __nv_bfloat162* o2 = reinterpret_cast<__nv_bfloat162*>(&ov);
+                    o2[0] = __floats2bfloat162_rn(a0, a1);
+                    o2[1] = __floats2bfloat162_rn(a2, a3);
+                    out4[static_cast<size_t>(c) * stride4 + d4] = ov;
+                }
+            }
+        }
+    }
 }
 
 __global__ void hc_post_f32_update_kernel(
@@ -1041,6 +1198,7 @@ void launch_broadcast_hc_init(
     int threads = 256;
     int blocks = static_cast<int>((total + threads - 1) / threads);
     broadcast_hc_init_kernel<<<blocks, threads, 0, stream>>>(emb, h_out, pre_mix_out, seqlen, dim, hc_mult);
+    SPARK_KERNEL_CHECK();
 }
 
 __global__ void hc_post_bf16_update_kernel(
@@ -1089,13 +1247,14 @@ void launch_hc_post_bf16_update(
     int hc_mult,
     cudaStream_t stream) {
     if (n_tokens <= 0 || dim <= 0 || hc_mult <= 0) return;
-    if (hc_mult == 4 && n_tokens <= 65535 && (dim & 7) == 0 &&
+    if (hc_mult == 4 && (dim & 7) == 0 &&
         ((reinterpret_cast<uintptr_t>(sub_bf16) | reinterpret_cast<uintptr_t>(res) |
           reinterpret_cast<uintptr_t>(out)) & 15u) == 0u) {
         int dim8 = dim >> 3;
-        dim3 grid((dim8 + 255) / 256, n_tokens);
+        dim3 grid((dim8 + 255) / 256, std::min(n_tokens, 65535));
         hc_post_vec4_kernel<<<grid, 256, 0, stream>>>(
             sub_bf16, res, post, comb, out, pre_mix_dst, pre_mix_src, n_tokens, dim8);
+        SPARK_KERNEL_CHECK();
         return;
     }
     size_t total = static_cast<size_t>(n_tokens) * static_cast<size_t>(hc_mult) * static_cast<size_t>(dim);
@@ -1103,6 +1262,7 @@ void launch_hc_post_bf16_update(
     int blocks = static_cast<int>((total + threads - 1) / threads);
     hc_post_bf16_update_kernel<<<blocks, threads, 0, stream>>>(
         sub_bf16, res, post, comb, out, pre_mix_dst, pre_mix_src, n_tokens, dim, hc_mult);
+    SPARK_KERNEL_CHECK();
 }
 
 void launch_hc_post_f32_update(
@@ -1118,11 +1278,22 @@ void launch_hc_post_f32_update(
     int hc_mult,
     cudaStream_t stream) {
     if (n_tokens <= 0 || dim <= 0 || hc_mult <= 0) return;
+    if ((dim & 3) == 0 && hc_mult <= 8 &&
+        ((reinterpret_cast<uintptr_t>(sub_f32) & 15u) == 0u) &&
+        (((reinterpret_cast<uintptr_t>(res) | reinterpret_cast<uintptr_t>(out)) & 7u) == 0u)) {
+        int dim4 = dim >> 2;
+        dim3 grid((dim4 + 255) / 256, std::min(n_tokens, 65535));
+        hc_post_f32_vec4_kernel<<<grid, 256, 0, stream>>>(
+            sub_f32, res, post, comb, out, pre_mix_dst, pre_mix_src, n_tokens, dim4, hc_mult);
+        SPARK_KERNEL_CHECK();
+        return;
+    }
     size_t total = static_cast<size_t>(n_tokens) * static_cast<size_t>(hc_mult) * static_cast<size_t>(dim);
     int threads = 256;
     int blocks = static_cast<int>((total + threads - 1) / threads);
     hc_post_f32_update_kernel<<<blocks, threads, 0, stream>>>(
         sub_f32, res, post, comb, out, pre_mix_dst, pre_mix_src, n_tokens, dim, hc_mult);
+    SPARK_KERNEL_CHECK();
 }
 
 }  // namespace kernels

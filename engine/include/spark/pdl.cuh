@@ -14,6 +14,10 @@ inline bool pdl_enabled() {
     return RuntimeConfig::pdl_enabled_fast();
 }
 
+#ifndef SPARK_KERNEL_CHECK
+#define SPARK_KERNEL_CHECK() SPARK_CUDA_CHECK(::cudaGetLastError())
+#endif
+
 template <typename KernelFn, typename... Args>
 inline void launch_pdl(
     KernelFn kernel,
@@ -24,6 +28,7 @@ inline void launch_pdl(
     Args... args) {
     if (!pdl_enabled()) {
         kernel<<<grid, block, smem_bytes, stream>>>(args...);
+        SPARK_KERNEL_CHECK();
         return;
     }
     cudaLaunchConfig_t cfg{};

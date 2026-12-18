@@ -3,12 +3,21 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import struct
+import subprocess
 import tempfile
 
 import numpy as np
+import pytest
 
+from tools.abliterate.collect_activations import (
+    AbliterationPipelineConfig,
+    run_abliteration_from_activations,
+)
 from tools.abliterate.orthogonalize import (
+    _e4m3fn_u8_to_f32,
+    _f32_to_e4m3fn_u8,
     compute_kl_divergence,
     dequant_mxfp8_ue8m0,
     extract_refusal_cone,
@@ -18,28 +27,40 @@ from tools.abliterate.orthogonalize import (
     select_safe_alpha,
 )
 from tools.abliterate.overlay_builder import build_wo_b_overlay_from_tensors
-from tools.quantizer.eaq_planner import plan_1214_budget
-from tools.quantizer.quantize_1214 import dequant_mxfp4_to_f32, pack_engram_table, parse_layer_filter
-from tools.quantizer.spkw_io import (
+from tools.abliterate.stream_abliterate import StreamingAbliterationConfig
+from tools.common.spkw_io import (
     SPKE_MAGIC,
-    SPKO_MAGIC,
+    SPKO_HEADER_FMT,
     SPKW_HEADER_FMT,
-    SPKW_MAGIC,
     ParallelMode,
     StreamingSpkwWriter,
     TensorDType,
     TensorRecord,
+    read_spko,
+    read_spkw,
     write_spkw,
 )
+from tools.quantizer.eaq_planner import plan_1214_budget
+from tools.quantizer.quantize_1214 import (
+    classify_non_routed_tp_shard,
+    dequant_block_scaled_to_f32,
+    dequant_mxfp4_to_f32,
+    pack_engram_table,
+    parse_layer_filter,
+    select_hot_experts_by_rank,
+    shard_range,
+)
 from tools.quantizer.trellis import (
+    SUPPORTED_BPW_X100,
     apply_rht_2d,
     dequantize_matrix_exl3,
+    exl3_col_bit_offset,
     invert_rht_2d,
     precompute_ldlq_plan,
     quantize_matrix_exl3,
     quantize_matrix_exl3_ldlq,
+    step_bit_schedule,
 )
-
 
 OFFICIAL_1214_CONFIG = {
     "text_config": {
@@ -62,6 +83,18 @@ def test_eaq_planner_2x_and_3x_budgets() -> None:
     assert p2.per_rank_gib <= 103.0, f"2x Spark exceeded budget: {p2.summary()}"
     assert 2.50 <= p2.actual_avg_bpw <= 3.00
     assert 185.0 <= p2.engram_nvme_gib <= 192.0
+    # Default plan without calibration sensitivity prefers per-layer uniform bitwidths >= 2.50 bpw
+    for lp in p2.layers:
+        assert 250 <= lp.default_bpw_x100 <= 400
+        assert 250 <= lp.hot_expert_bpw_x100 <= 400
+        assert lp.n_hot_experts == 0
+
+    # Impossible memory ceiling must raise ValueError instead of returning an over-budget plan
+    with pytest.raises(ValueError, match="No EAQ plan"):
+        plan_1214_budget(OFFICIAL_1214_CONFIG, mode="exl3-2x", target_bpw=2.85, max_per_rank_gib=50.0)
+
+    with pytest.raises(ValueError, match="exceeding max_per_rank_gib"):
+        plan_1214_budget(OFFICIAL_1214_CONFIG, mode="native-3x", max_per_rank_gib=50.0)
 
     p3 = plan_1214_budget(OFFICIAL_1214_CONFIG, mode="native-3x", max_per_rank_gib=103.0)
     assert p3.world_size == 3
@@ -74,6 +107,18 @@ def test_eaq_planner_2x_and_3x_budgets() -> None:
     assert p3_tp.per_rank_gib <= 103.0, f"3x TP3 Spark exceeded budget: {p3_tp.summary()}"
 
 
+def test_balanced_hot_experts_distribution_across_ranks() -> None:
+    """When hot experts are enabled, distribute n_hot_experts evenly within each rank's EP shard."""
+    # Even if Rank 0's raw scores are all higher than Rank 1's, each rank gets its balanced share!
+    scores = np.linspace(100.0, 1.0, 16, dtype=np.float64)
+    hot = select_hot_experts_by_rank(scores, n_hot_experts=6, world_size=2)
+    assert len(hot) == 6
+    rank0_hot = [eid for eid in hot if 0 <= eid < 8]
+    rank1_hot = [eid for eid in hot if 8 <= eid < 16]
+    assert sorted(rank0_hot) == [0, 1, 2]
+    assert sorted(rank1_hot) == [8, 9, 10]
+
+
 def test_rht_invertibility_and_exl3_trellis_accuracy() -> None:
     rng = np.random.default_rng(1214)
     w = rng.normal(0.0, 0.04, size=(32, 64)).astype(np.float32)
@@ -83,6 +128,15 @@ def test_rht_invertibility_and_exl3_trellis_accuracy() -> None:
     w_rot = apply_rht_2d(w, su, sv)
     w_back = invert_rht_2d(w_rot, su, sv)
     assert np.max(np.abs(w - w_back)) < 1e-6
+
+    for bpw in SUPPORTED_BPW_X100:
+        sched, tb = step_bit_schedule(bpw)
+        row_bits = (16 * bpw) // 100
+        expected_row = [exl3_col_bit_offset(c + 1, row_bits) - exl3_col_bit_offset(c, row_bits) for c in range(16)]
+        assert sched.shape == (256,)
+        assert tb == (16 * row_bits) // 8
+        assert list(sched[:16]) == expected_row
+        assert int(np.sum(sched)) == tb * 8
 
     for bpw in (250, 275, 300):
         q = quantize_matrix_exl3(w, bpw_x100=bpw, seed=42, beam_states=64)
@@ -109,6 +163,27 @@ def test_mxfp4_and_mxfp8_roundtrip() -> None:
     assert np.allclose(dec[:, 1::2], 2.0)
 
 
+def test_e4m3fn_subnormal_to_normal_boundary_carry() -> None:
+    """_f32_to_e4m3fn_u8 must carry (7.5 * 2^-9, 8 * 2^-9) cleanly into 0x08 (2^-6)."""
+    step = 2.0**-9
+    vals = np.array(
+        [0.0, 7.25 * step, 7.75 * step, -7.75 * step, 8.0 * step, 500.0],
+        dtype=np.float32,
+    )
+    enc = _f32_to_e4m3fn_u8(vals)
+    assert int(enc[0]) == 0x00
+    assert int(enc[1]) == 0x07  # 7 * 2^-9 (max subnormal)
+    assert int(enc[2]) == 0x08  # carries cleanly into 2^-6 = 8 * 2^-9 (min normal)!
+    assert int(enc[3]) == 0x88  # negative carry into -2^-6
+    assert int(enc[4]) == 0x08
+    assert int(enc[5]) == 0x7E  # clamped to +448.0, never 0x7F NaN
+
+    dec = _e4m3fn_u8_to_f32(enc)
+    assert dec[2] == pytest.approx(2.0**-6)
+    assert dec[3] == pytest.approx(-(2.0**-6))
+    assert dec[5] == pytest.approx(448.0)
+
+
 def test_norm_preserving_biprojection_and_kl_guard() -> None:
     rng = np.random.default_rng(99)
     d_out, d_in = 64, 96
@@ -125,70 +200,312 @@ def test_norm_preserving_biprojection_and_kl_guard() -> None:
     assert abs(float(r_hat[1])) > 0.95
 
     w = rng.normal(0.0, 0.2, size=(d_out, d_in)).astype(np.float32)
-    # With alpha=1.0 and column-norm preservation, r^T W'' == 0 EXACTLY AND column norms are preserved!
+    # Also include a tiny-norm column (1e-7) to verify zero denominator-bias rescaling!
+    w[:, 0] = rng.normal(0.0, 1e-7, size=(d_out,)).astype(np.float32)
     w_exact, drift_exact = norm_preserving_orthogonalize(w, r_hat, alpha=1.0, preserve_col_norm=True)
     assert np.linalg.norm(r_hat @ w_exact) < 1e-5
-    assert drift_exact < 1e-5
+    assert drift_exact < 1e-6
 
-    # With alpha=0.85, refusal projection drops sharply while column norms stay exact (< 1e-5 drift)
+    # With alpha=0.85, refusal projection drops sharply while column norms stay exact (< 1e-6 drift)
     w_np, drift = norm_preserving_orthogonalize(w, r_hat, alpha=0.85, preserve_col_norm=True)
-    assert drift < 1e-5
+    assert drift < 1e-6
     assert np.linalg.norm(r_hat @ w_np) < 0.20 * np.linalg.norm(r_hat @ w)
 
     # KL guard selects highest safe alpha <= 0.02
     base_logits = rng.normal(0.0, 1.0, size=(8, 32))
+    noise = rng.normal(0.0, 1.0, size=base_logits.shape)
     res = select_safe_alpha(
-        [0.2, 0.5, 0.8, 1.0, 1.2],
-        eval_kl_fn=lambda a: compute_kl_divergence(base_logits, base_logits + a * 0.25 * rng.normal(0, 1, size=base_logits.shape)),
+        [0.05, 0.2, 0.5, 0.8, 1.0],
+        eval_kl_fn=lambda a: compute_kl_divergence(base_logits, base_logits + a * 0.25 * noise),
         kl_limit=0.02,
     )
-    assert res.passed_guard and res.kl_divergence <= 0.02
+    assert res.passed_guard and res.kl_divergence <= 0.02 and res.best_alpha >= 0.05
 
 
-def test_binary_containers_spkw_spko_spke() -> None:
+def test_select_safe_alpha_fails_closed_when_all_exceed_kl_limit() -> None:
+    """select_safe_alpha must return passed_guard=False and track min KL when all alphas exceed kl_limit."""
+    res = select_safe_alpha(
+        [0.35, 0.50, 0.80],
+        eval_kl_fn=lambda a: 0.04 + 0.10 * a,
+        kl_limit=0.02,
+    )
+    assert res.passed_guard is False
+    assert res.best_alpha == 0.0
+    assert res.kl_divergence == pytest.approx(0.075)
+
+    # StreamingAbliterationConfig includes rank-1 candidates alongside rank=2, 3
+    scfg = StreamingAbliterationConfig(hf_dir="/tmp/hf", out_spko_path="/tmp/out.spko")
+    ranks_in_sweep = {rank for rank, _ in scfg.candidates}
+    assert {1, 2, 3}.issubset(ranks_in_sweep)
+
+    # run_abliteration_from_activations must raise when no alpha passes KL guard
+    rng = np.random.default_rng(19)
+    ben = rng.normal(0.0, 0.1, size=(16, 32)).astype(np.float32)
+    ref = ben.copy()
+    ref[:, 2] += 1.5
+    wo_b = {10: rng.normal(0.0, 0.1, size=(32, 32)).astype(np.float32)}
+    pcfg = AbliterationPipelineConfig(layer_start=10, layer_end=10, alpha_grid=(0.5, 1.0), kl_limit=0.02)
+
     with tempfile.TemporaryDirectory() as tmp:
-        # .spkw
-        spkw_p = os.path.join(tmp, "r0.spkw")
-        rec = TensorRecord(name="embed.weight", dtype=TensorDType.FP32, shape=(4, 4), data=np.zeros((4, 4), np.float32).tobytes())
-        write_spkw(spkw_p, OFFICIAL_1214_CONFIG, [rec], world_size=2, rank=0, parallel_mode=ParallelMode.TP_EP_2X)
-        with open(spkw_p, "rb") as f:
-            assert f.read(8) == SPKW_MAGIC
+        out_p = os.path.join(tmp, "fail.spko")
+        with pytest.raises(RuntimeError, match="passed KL"):
+            run_abliteration_from_activations(
+                refused_acts_by_layer={10: ref},
+                benign_acts_by_layer={10: ben},
+                preserve_acts_by_layer=None,
+                wo_b_weights=wo_b,
+                out_spko_path=out_p,
+                eval_kl_for_alpha=lambda a, _d: 0.09 + 0.01 * a,
+                cfg=pcfg,
+            )
+        with pytest.raises(ValueError, match="eval_kl_for_alpha is required"):
+            run_abliteration_from_activations(
+                refused_acts_by_layer={10: ref},
+                benign_acts_by_layer={10: ben},
+                preserve_acts_by_layer=None,
+                wo_b_weights=wo_b,
+                out_spko_path=out_p,
+                eval_kl_for_alpha=None,
+                cfg=pcfg,
+            )
 
-        # .spko
+
+def test_pairwise_extract_refusal_cone_cancels_shared_variance() -> None:
+    """Pairwise delta = ref - ben cancels huge EN/ZH, <think>, and topic variance that defeats ref - mu_ben."""
+    rng = np.random.default_rng(202612)
+    n_pairs, d_out = 32, 64
+    preserve = np.zeros((1, d_out), dtype=np.float32)
+    preserve[0, 0] = 1.0  # protected coding/reasoning axis e0
+
+    benign = rng.normal(0.0, 0.02, size=(n_pairs, d_out)).astype(np.float32)
+    # Huge EN (+45) vs ZH (-45) shift on e5, <think> (+30 / -30) shift on e6, and topic variance on e10..e25
+    benign[:16, 5] += 45.0
+    benign[16:, 5] -= 45.0
+    benign[0::2, 6] += 30.0
+    benign[1::2, 6] -= 30.0
+    benign[:, 10:26] += rng.normal(0.0, 12.0, size=(n_pairs, 16)).astype(np.float32)
+
+    refused = benign + rng.normal(0.0, 0.02, size=(n_pairs, d_out)).astype(np.float32)
+    # True rank-2 refusal cone on e1 & e2 (amplitude ~2.0 << 45.0 shared nuisance!) + leakage on protected e0
+    refused[:16, 1] += 2.2
+    refused[16:, 2] += 1.9
+    refused[:, 0] += 0.7
+
+    # Unpaired ref - mu_ben is completely overwhelmed by e5 / e6 / topic nuisance
+    q_unpaired = extract_refusal_cone(
+        refused,
+        benign,
+        preserve_basis=preserve,
+        max_k=2,
+        energy_threshold=0.90,
+        paired=False,
+    )
+    unpaired_true_energy = float(np.sum(q_unpaired[:, [1, 2]] ** 2))
+    assert unpaired_true_energy < 0.25, "Unpaired SVD unexpectedly survived huge shared variance"
+
+    # Default paired=True cancels e5, e6, and topic nuisance pairwise and recovers exact (e1, e2) cone!
+    q_paired = extract_refusal_cone(
+        refused,
+        benign,
+        preserve_basis=preserve,
+        max_k=2,
+        energy_threshold=0.90,
+    )
+    assert q_paired.shape == (2, d_out)
+    assert np.allclose(q_paired @ q_paired.T, np.eye(2), atol=1e-5)
+    assert np.max(np.abs(q_paired[:, 0])) < 1e-5  # protected e0 removed
+    paired_true_energy = float(np.sum(q_paired[:, [1, 2]] ** 2))
+    assert paired_true_energy > 1.99, f"Pairwise cone missed true (e1, e2) subspace: energy={paired_true_energy}"
+    assert np.max(np.abs(q_paired[:, [5, 6]])) < 0.02
+
+
+def test_overlay_builder_requires_verified_kl_and_records_mxfp8_metrics() -> None:
+    """build_wo_b_overlay_from_tensors rejects kl_measured=None unless allow_unverified_kl=True."""
+    rng = np.random.default_rng(51)
+    wo_b = {10: rng.normal(0.0, 0.1, size=(64, 64)).astype(np.float32)}
+    dirs = {10: np.eye(64, dtype=np.float32)[3]}
+
+    with tempfile.TemporaryDirectory() as tmp:
+        # Missing kl_measured must raise ValueError by default
+        with pytest.raises(ValueError, match="kl_measured is required"):
+            build_wo_b_overlay_from_tensors(wo_b, dirs, os.path.join(tmp, "unverified.spko"), alpha=1.0)
+
+        # Invalid NaN or negative kl_measured must raise ValueError
+        with pytest.raises(ValueError, match="finite"):
+            build_wo_b_overlay_from_tensors(
+                wo_b, dirs, os.path.join(tmp, "nan.spko"), alpha=1.0, kl_measured=float("nan")
+            )
+        with pytest.raises(ValueError, match="finite"):
+            build_wo_b_overlay_from_tensors(
+                wo_b, dirs, os.path.join(tmp, "neg.spko"), alpha=1.0, kl_measured=-0.001
+            )
+
+        # Explicit allow_unverified_kl=True opt-in succeeds and records post-MXFP8 metrics in meta
+        dbg_p = os.path.join(tmp, "debug_ok.spko")
+        rep_dbg = build_wo_b_overlay_from_tensors(
+            wo_b,
+            dirs,
+            dbg_p,
+            alpha=1.0,
+            preserve_col_norm=True,
+            kl_measured=None,
+            allow_unverified_kl=True,
+        )
+        assert rep_dbg["meta"]["kl_verified"] is False
+        assert rep_dbg["meta"]["fp32_col_norm_rel_drift"] < 1e-5
+        assert rep_dbg["meta"]["mxfp8_col_norm_rel_drift"] < 0.05
+        assert rep_dbg["meta"]["mxfp8_refusal_proj_after"] < 0.05 * rep_dbg["layers"]["10"]["refusal_proj_before"]
+
+
+def test_binary_containers_spkw_spko_spke_and_crc32() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        # .spkw write + read + CRC32 verification
+        spkw_p = os.path.join(tmp, "r0.spkw")
+        arr = np.arange(16, dtype=np.float32).reshape(4, 4)
+        rec = TensorRecord(name="embed.weight", dtype=TensorDType.FP32, shape=(4, 4), data=arr.tobytes())
+        write_spkw(spkw_p, OFFICIAL_1214_CONFIG, [rec], world_size=2, rank=0, parallel_mode=ParallelMode.TP_EP_2X)
+        loaded_w = read_spkw(spkw_p)
+        assert loaded_w.crc32 != 0
+        assert loaded_w.world_size == 2 and loaded_w.rank == 0
+        assert np.array_equal(np.frombuffer(loaded_w.tensor_map["embed.weight"].data, dtype=np.float32).reshape(4, 4), arr)
+
+        # 1-bit corruption in .spkw tensor entry table must be caught by read_spkw CRC32 check!
+        corrupt_spkw = os.path.join(tmp, "r0_corrupt_tbl.spkw")
+        shutil.copyfile(spkw_p, corrupt_spkw)
+        with open(corrupt_spkw, "r+b") as f:
+            hdr = struct.unpack(SPKW_HEADER_FMT, f.read(64))
+            table_off = hdr[9]
+            f.seek(table_off + 19)
+            b0 = f.read(1)[0]
+            f.seek(table_off + 19)
+            f.write(bytes([b0 ^ 0x01]))
+        with pytest.raises(ValueError, match="CRC32 mismatch"):
+            read_spkw(corrupt_spkw)
+
+        # 1-bit corruption in .spkw config_json must also be caught by read_spkw CRC32 check!
+        corrupt_cfg_spkw = os.path.join(tmp, "r0_corrupt_cfg.spkw")
+        shutil.copyfile(spkw_p, corrupt_cfg_spkw)
+        with open(corrupt_cfg_spkw, "r+b") as f:
+            f.seek(68)
+            b0 = f.read(1)[0]
+            f.seek(68)
+            f.write(bytes([b0 ^ 0x01]))
+        with pytest.raises(ValueError, match="CRC32 mismatch"):
+            read_spkw(corrupt_cfg_spkw)
+
+        # 0-record StreamingSpkwWriter must truncate/extend cleanly to data_off (never truncated < table_off!)
+        empty_stream_p = os.path.join(tmp, "empty_stream.spkw")
+        sw_empty = StreamingSpkwWriter(
+            empty_stream_p,
+            OFFICIAL_1214_CONFIG,
+            world_size=2,
+            rank=1,
+            parallel_mode=ParallelMode.TP_EP_2X,
+            max_entries=16,
+        )
+        empty_sz = sw_empty.close()
+        assert empty_sz == sw_empty.data_off
+        assert os.path.getsize(empty_stream_p) == sw_empty.data_off
+        assert empty_sz % 4096 == 0
+        loaded_empty = read_spkw(empty_stream_p)
+        assert len(loaded_empty.records) == 0
+        assert loaded_empty.crc32 != 0
+
+        # .spko write + read + 1-bit table corruption detection
         spko_p = os.path.join(tmp, "ablit.spko")
         rng = np.random.default_rng(5)
         wo_b = {10: rng.normal(0.0, 0.1, size=(64, 64)).astype(np.float32)}
         dirs = {10: np.eye(64, dtype=np.float32)[3]}
         rep = build_wo_b_overlay_from_tensors(wo_b, dirs, spko_p, alpha=0.85, kl_measured=0.008)
         assert rep["layers"]["10"]["row_norm_rel_drift"] < 1e-4
-        with open(spko_p, "rb") as f:
-            assert f.read(8) == SPKO_MAGIC
+        loaded_o = read_spko(spko_p)
+        assert loaded_o.crc32 != 0
+        assert "layers.10.attn.wo_b.weight" in loaded_o.tensor_map
+
+        corrupt_spko = os.path.join(tmp, "ablit_corrupt.spko")
+        shutil.copyfile(spko_p, corrupt_spko)
+        with open(corrupt_spko, "r+b") as f:
+            hdr_o = struct.unpack(SPKO_HEADER_FMT, f.read(64))
+            tbl_off_o = hdr_o[5]
+            f.seek(tbl_off_o + 11)
+            b0 = f.read(1)[0]
+            f.seek(tbl_off_o + 11)
+            f.write(bytes([b0 ^ 0x01]))
+        with pytest.raises(ValueError, match="CRC32 mismatch"):
+            read_spko(corrupt_spko)
 
         # .spko KL-divergence hard guard (> 0.02 must raise RuntimeError/ValueError)
-        kl_rejected = False
-        try:
-            build_wo_b_overlay_from_tensors(wo_b, dirs, os.path.join(tmp, "bad_kl.spko"), alpha=0.85, kl_measured=0.05)
-        except (ValueError, RuntimeError):
-            kl_rejected = True
-        assert kl_rejected, "Overlay builder must reject kl_measured > 0.02"
+        with pytest.raises((ValueError, RuntimeError)):
+            build_wo_b_overlay_from_tensors(
+                wo_b, dirs, os.path.join(tmp, "bad_kl.spko"), alpha=0.85, kl_measured=0.05
+            )
 
         # .spkw ndims > 4 must raise ValueError
-        ndims_rejected = False
-        try:
-            bad_rec = TensorRecord(name="bad", dtype=TensorDType.FP32, shape=(1, 1, 1, 1, 1), data=np.zeros((1,), np.float32).tobytes())
-            write_spkw(os.path.join(tmp, "bad_ndims.spkw"), OFFICIAL_1214_CONFIG, [bad_rec], world_size=1, rank=0, parallel_mode=ParallelMode.SINGLE)
-        except ValueError:
-            ndims_rejected = True
-        assert ndims_rejected, "write_spkw must reject tensors with ndims > 4"
+        bad_rec = TensorRecord(
+            name="bad",
+            dtype=TensorDType.FP32,
+            shape=(1, 1, 1, 1, 1),
+            data=np.zeros((1,), np.float32).tobytes(),
+        )
+        with pytest.raises(ValueError):
+            write_spkw(
+                os.path.join(tmp, "bad_ndims.spkw"),
+                OFFICIAL_1214_CONFIG,
+                [bad_rec],
+                world_size=1,
+                rank=0,
+                parallel_mode=ParallelMode.SINGLE,
+            )
 
-        # .spke (EOF padded to 4096-byte O_DIRECT boundary)
+        # .spke (EOF padded to 4096-byte O_DIRECT boundary, reserved == 0)
         spke_p = os.path.join(tmp, "engram_l1.spke")
-        pack_engram_table(np.zeros((16, 256), np.uint8), np.full((16, 8), 127, np.uint8), layer_id=1, out_path=spke_p)
+        pack_engram_table(
+            np.zeros((16, 256), np.uint8),
+            np.full((16, 8), 127, np.uint8),
+            layer_id=1,
+            out_path=spke_p,
+        )
         with open(spke_p, "rb") as f:
             assert f.read(8) == SPKE_MAGIC
             expected_spke = ((4096 + 16 * 264 + 4095) // 4096) * 4096
             assert os.path.getsize(spke_p) == expected_spke
             assert os.path.getsize(spke_p) % 4096 == 0
+
+
+def test_wo_a_128x128_block_scale_and_strict_attn_sharding_numpy() -> None:
+    """Pure-NumPy test of 128x128 FP32 block-scale dequantization before TP slicing + strict .attn. rules."""
+    # Case 1: [128, 256] wo_a with [1, 2] FP32 scale (used to cause ZeroDivisionError on Rank 1!)
+    rng = np.random.default_rng(128)
+    w_raw = rng.normal(0.0, 1.0, size=(128, 256)).astype(np.float32)
+    s_1x2 = np.array([[2.5, 0.25]], dtype=np.float32)
+    deq = dequant_block_scaled_to_f32(w_raw, s_1x2)
+    assert deq.shape == (128, 256)
+    st0, c0 = shard_range(128, 0, 2)
+    st1, c1 = shard_range(128, 1, 2)
+    r0_slice = deq[st0 : st0 + c0]
+    r1_slice = deq[st1 : st1 + c1]
+    assert np.allclose(r0_slice[:, :128], w_raw[:64, :128] * 2.5)
+    assert np.allclose(r0_slice[:, 128:], w_raw[:64, 128:] * 0.25)
+    assert np.allclose(r1_slice[:, :128], w_raw[64:, :128] * 2.5)
+    assert np.allclose(r1_slice[:, 128:], w_raw[64:, 128:] * 0.25)
+
+    # Case 2: [256, 256] wo_a with [2, 2] FP32 scale (used to miscompute ob=64 instead of 128 on Rank 0!)
+    w_256 = np.ones((256, 256), dtype=np.float32)
+    s_2x2 = np.array([[3.0, 0.5], [0.25, 4.0]], dtype=np.float32)
+    deq_256 = dequant_block_scaled_to_f32(w_256, s_2x2)
+    assert np.allclose(deq_256[:128, :128], 3.0)
+    assert np.allclose(deq_256[:128, 128:], 0.5)
+    assert np.allclose(deq_256[128:, :128], 0.25)
+    assert np.allclose(deq_256[128:, 128:], 4.0)
+
+    # Strict .attn. sharding: NEVER slice .attn.indexer.wq_b.weight or .attn.indexer.weights_proj.weight!
+    pm = ParallelMode.TP_EP_2X
+    assert classify_non_routed_tp_shard("layers.0.attn.wq_b.weight", pm) == 0
+    assert classify_non_routed_tp_shard("layers.0.attn.wo_a.weight", pm) == 0
+    assert classify_non_routed_tp_shard("layers.0.attn.attn_sink", pm) == 0
+    assert classify_non_routed_tp_shard("layers.0.attn.wo_b.weight", pm) == 1
+    assert classify_non_routed_tp_shard("layers.0.attn.indexer.wq_b.weight", pm) is None
+    assert classify_non_routed_tp_shard("layers.0.attn.indexer.weights_proj.weight", pm) is None
 
 
 def test_concept_cone_multidirection_abliteration() -> None:
@@ -238,7 +555,9 @@ def test_exl3_ldlq_hessian_error_propagation() -> None:
     err_plain = float(np.mean((y_ref - x @ w_plain.T) ** 2))
     err_ldlq = float(np.mean((y_ref - x @ w_ldlq.T) ** 2))
     # LDLQ must dramatically reduce Hessian-weighted output MSE at the exact same 2.75 bpw!
-    assert err_ldlq < 0.75 * err_plain, f"LDLQ did not sufficiently reduce output MSE: {err_ldlq:.3e} vs {err_plain:.3e}"
+    assert err_ldlq < 0.75 * err_plain, (
+        f"LDLQ did not sufficiently reduce output MSE: {err_ldlq:.3e} vs {err_plain:.3e}"
+    )
 
 
 def test_streaming_spkw_writer_and_ldlq_plan() -> None:
@@ -248,7 +567,12 @@ def test_streaming_spkw_writer_and_ldlq_plan() -> None:
 
     with tempfile.TemporaryDirectory() as tmp:
         spkw_p = os.path.join(tmp, "stream_r0.spkw")
-        r1 = TensorRecord(name="embed.weight", dtype=TensorDType.FP32, shape=(4, 4), data=np.ones((4, 4), np.float32).tobytes())
+        r1 = TensorRecord(
+            name="embed.weight",
+            dtype=TensorDType.FP32,
+            shape=(4, 4),
+            data=np.ones((4, 4), np.float32).tobytes(),
+        )
         r2 = TensorRecord(
             name="mtp.0.ffn.experts.0.w1.weight",
             dtype=TensorDType.MXFP4_UE8M0,
@@ -257,25 +581,35 @@ def test_streaming_spkw_writer_and_ldlq_plan() -> None:
             scale=np.full((4, 1), 127, np.uint8).tobytes(),
             bpw_x100=425,
         )
-        w = StreamingSpkwWriter(spkw_p, OFFICIAL_1214_CONFIG, world_size=2, rank=0, parallel_mode=ParallelMode.TP_EP_2X, max_entries=16)
+        w = StreamingSpkwWriter(
+            spkw_p,
+            OFFICIAL_1214_CONFIG,
+            world_size=2,
+            rank=0,
+            parallel_mode=ParallelMode.TP_EP_2X,
+            max_entries=16,
+        )
         w.write_record(r1)
         w.write_record(r2)
         total_bytes = w.close()
         assert total_bytes == os.path.getsize(spkw_p)
-        with open(spkw_p, "rb") as f:
-            hdr = struct.unpack(SPKW_HEADER_FMT, f.read(64))
-            assert hdr[0] == SPKW_MAGIC
-            assert hdr[5] == 2  # n_tensors
+        loaded = read_spkw(spkw_p)
+        assert len(loaded.records) == 2
+        assert loaded.crc32 != 0
 
     # Verify amortized LDLQPlan matches unamortized LDLQ quality
     rng = np.random.default_rng(77)
     n, k = 32, 64
     w_m = rng.normal(0.0, 0.05, size=(n, k)).astype(np.float32)
     z = rng.normal(0.0, 1.0, size=(256, 8)).astype(np.float32)
-    x = z @ rng.normal(0.0, 1.0, size=(8, k)).astype(np.float32) + 0.1 * rng.normal(0.0, 1.0, size=(256, k)).astype(np.float32)
+    x = z @ rng.normal(0.0, 1.0, size=(8, k)).astype(np.float32) + 0.1 * rng.normal(0.0, 1.0, size=(256, k)).astype(
+        np.float32
+    )
     h = (x.T @ x) / float(x.shape[0])
     plan = precompute_ldlq_plan(h, damp=0.01, block_cols=32)
-    q_plan = quantize_matrix_exl3_ldlq(w_m, bpw_x100=275, seed=7, beam_states=32, use_cuda=False, precomputed_plan=plan)
+    q_plan = quantize_matrix_exl3_ldlq(
+        w_m, bpw_x100=275, seed=7, beam_states=32, use_cuda=False, precomputed_plan=plan
+    )
     w_rec = dequantize_matrix_exl3(q_plan)
     q_plain = quantize_matrix_exl3(w_m, bpw_x100=275, seed=7, beam_states=32, use_cuda=False)
     err_plan = float(np.mean((x @ w_m.T - x @ w_rec.T) ** 2))
@@ -301,6 +635,10 @@ def test_overlay_with_concept_cone_and_shared_w2() -> None:
             shared_w2_directions={10: cone},
         )
         assert rep["meta"]["include_shared_w2"] is True
+        assert rep["meta"]["kl_verified"] is True
+        assert "fp32_col_norm_rel_drift" in rep["meta"]
+        assert "mxfp8_col_norm_rel_drift" in rep["meta"]
+        assert "mxfp8_refusal_proj_after" in rep["meta"]
         assert rep["layers"]["10"]["cone_rank"] == 2
         assert rep["layers"]["10"]["row_norm_rel_drift"] < 1e-4
         assert rep["layers"]["10"]["refusal_proj_after"] < 0.15 * rep["layers"]["10"]["refusal_proj_before"]
@@ -309,17 +647,234 @@ def test_overlay_with_concept_cone_and_shared_w2() -> None:
         assert sw2_stat["cone_rank"] == 2
         assert sw2_stat["row_norm_rel_drift"] < 1e-4
         assert sw2_stat["refusal_proj_after"] < 0.15 * sw2_stat["refusal_proj_before"]
-        with open(spko_p, "rb") as f:
-            assert f.read(8) == SPKO_MAGIC
+        loaded = read_spko(spko_p)
+        assert loaded.crc32 != 0
+
+
+def test_repack_ep_to_tp_cpp_crc32_and_validation() -> None:
+    """Compile pure-CPU repack_ep_to_tp.cpp and verify atomic CRC32 outputs & input consistency checks."""
+    cxx = shutil.which("clang++") or shutil.which("g++")
+    if cxx is None:
+        pytest.skip("No C++20 compiler available on this host")
+
+    repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+    cpp_src = os.path.join(repo_root, "tools", "quantizer", "repack_ep_to_tp.cpp")
+    inc_dir = os.path.join(repo_root, "engine", "include")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        bin_p = os.path.join(tmp, "repack_ep_to_tp")
+        comp = subprocess.run(
+            [cxx, "-O2", "-std=c++20", "-pthread", f"-I{inc_dir}", cpp_src, "-o", bin_p],
+            capture_output=True,
+            text=True,
+        )
+        if comp.returncode != 0:
+            pytest.fail(f"repack_ep_to_tp.cpp failed to compile:\n{comp.stderr}")
+
+        rng = np.random.default_rng(88)
+        w0 = rng.normal(0.0, 0.05, size=(32, 64)).astype(np.float32)
+        w1 = rng.normal(0.0, 0.05, size=(32, 64)).astype(np.float32)
+        q0 = quantize_matrix_exl3(w0, bpw_x100=300, seed=10, beam_states=16, use_cuda=False)
+        q1 = quantize_matrix_exl3(w1, bpw_x100=300, seed=11, beam_states=16, use_cuda=False)
+
+        norm_rec = TensorRecord("norm.weight", TensorDType.FP32, (64,), np.ones(64, np.float32).tobytes())
+        e0_rec = TensorRecord(
+            "layers.0.ffn.experts.0.w1.weight",
+            TensorDType.EXL3_TRELLIS,
+            (32, 64),
+            data=q0.tiles_packed,
+            scale=q0.tile_scales,
+            aux=q0.su_sv_aux,
+            bpw_x100=300,
+            flags=1,
+        )
+        e1_rec = TensorRecord(
+            "layers.0.ffn.experts.1.w1.weight",
+            TensorDType.EXL3_TRELLIS,
+            (32, 64),
+            data=q1.tiles_packed,
+            scale=q1.tile_scales,
+            aux=q1.su_sv_aux,
+            bpw_x100=300,
+            flags=1,
+        )
+
+        in0_p = os.path.join(tmp, "in0.spkw")
+        in1_p = os.path.join(tmp, "in1.spkw")
+        out0_p = os.path.join(tmp, "out0.spkw")
+        out1_p = os.path.join(tmp, "out1.spkw")
+        write_spkw(in0_p, {"num_hidden_layers": 1}, [norm_rec, e0_rec], 2, 0, ParallelMode.TP_EP_2X)
+        write_spkw(in1_p, {"num_hidden_layers": 1}, [norm_rec, e1_rec], 2, 1, ParallelMode.TP_EP_2X)
+
+        rc = subprocess.run(
+            [bin_p, "--in0", in0_p, "--in1", in1_p, "--out0", out0_p, "--out1", out1_p],
+            capture_output=True,
+            text=True,
+        )
+        assert rc.returncode == 0, f"repack failed: {rc.stderr}"
+        assert not os.path.exists(out0_p + ".tmp")
+        assert not os.path.exists(out1_p + ".tmp")
+
+        rep0 = read_spkw(out0_p)
+        rep1 = read_spkw(out1_p)
+        assert rep0.crc32 != 0 and rep1.crc32 != 0
+        assert rep0.tensor_map["layers.0.ffn.experts.0.w1.weight"].shape == (16, 64)
+        assert rep1.tensor_map["layers.0.ffn.experts.0.w1.weight"].shape == (16, 64)
+
+        # Extra non-expert tensor present in in1 but missing in in0 must fail!
+        extra_rec = TensorRecord("extra_dense.weight", TensorDType.FP32, (4,), np.ones(4, np.float32).tobytes())
+        bad_in1_p = os.path.join(tmp, "bad_in1.spkw")
+        write_spkw(bad_in1_p, {"num_hidden_layers": 1}, [norm_rec, extra_rec, e1_rec], 2, 1, ParallelMode.TP_EP_2X)
+        rc_missing = subprocess.run(
+            [bin_p, "--in0", in0_p, "--in1", bad_in1_p, "--out0", out0_p, "--out1", out1_p],
+            capture_output=True,
+            text=True,
+        )
+        assert rc_missing.returncode != 0
+        assert "Missing non-expert tensor in in0" in rc_missing.stderr
+
+        # Invalid TCP port out of [1, 65535] must fail cleanly!
+        rc_port = subprocess.run(
+            [bin_p, "--in0", in0_p, "--in1", in1_p, "--out0", out0_p, "--out1", "tcp:127.0.0.1:70000"],
+            capture_output=True,
+            text=True,
+        )
+        assert rc_port.returncode != 0
+        assert "port" in rc_port.stderr.lower()
+
+
+def test_exl3_2x_wo_a_block_scale_and_strict_attn_sharding_torch() -> None:
+    """Verify exl3-2x dequantizes 128x128 FP32-scaled wo_a before TP slicing and preserves .attn.indexer.*."""
+    torch = pytest.importorskip("torch")
+    if not hasattr(torch, "float8_e4m3fn"):
+        pytest.skip("PyTorch >= 2.1 with float8_e4m3fn is required")
+    st_torch = pytest.importorskip("safetensors.torch")
+    save_file = st_torch.save_file
+
+    from tools.quantizer.quantize_1214 import export_synthetic_or_hf_to_spkw
+
+    hidden = 128
+    inter = 64
+    vocab = 32
+    cfg = {
+        "text_config": {
+            "vocab_size": vocab,
+            "hidden_size": hidden,
+            "moe_intermediate_size": inter,
+            "num_hidden_layers": 1,
+            "n_routed_experts": 2,
+            "num_nextn_predict_layers": 0,
+            "dspark_n_routed_experts": 0,
+            "engram_num_embeddings": [16, 16],
+            "engram_head_dim": 64,
+        }
+    }
+
+    with tempfile.TemporaryDirectory() as tmp:
+        hf_dir = os.path.join(tmp, "hf_2x")
+        out_dir = os.path.join(tmp, "out_2x")
+        os.makedirs(hf_dir, exist_ok=True)
+        with open(os.path.join(hf_dir, "config.json"), "w", encoding="utf-8") as f:
+            json.dump(cfg, f)
+
+        # [128, 256] wo_a with [1, 2] FP32 128x128 block scale: previously miscomputed Rank 0 & crashed Rank 1!
+        wo_a_base = torch.ones((128, 256), dtype=torch.float32).to(torch.float8_e4m3fn)
+        wo_a_scale = torch.tensor([[2.0, 0.5]], dtype=torch.float32)
+
+        tensors: dict[str, torch.Tensor] = {
+            "model.embed.weight": torch.randn(vocab, hidden, dtype=torch.bfloat16),
+            "head.weight": torch.randn(vocab, hidden, dtype=torch.bfloat16),
+            "model.layers.0.self_attn.wo_a.weight": wo_a_base,
+            "model.layers.0.self_attn.wo_a.weight_scale_inv": wo_a_scale,
+            "model.layers.0.self_attn.wq_b.weight": torch.ones((128, 64), dtype=torch.float32).to(torch.float8_e4m3fn),
+            "model.layers.0.self_attn.wq_b.weight_scale_inv": torch.full((4, 2), 127, dtype=torch.uint8),
+            "model.layers.0.self_attn.wo_b.weight": torch.ones((128, 64), dtype=torch.float32).to(torch.float8_e4m3fn),
+            "model.layers.0.self_attn.wo_b.weight_scale_inv": torch.full((4, 2), 127, dtype=torch.uint8),
+            "model.layers.0.self_attn.attn_sink": torch.arange(8, dtype=torch.float32),
+            "model.layers.0.hc_attn_fn": torch.full((24, 4 * hidden), 3.0, dtype=torch.float32),
+            # Indexer weights MUST remain replicated (never TP-sliced!)
+            "model.layers.0.self_attn.indexer.wq_b.weight": torch.ones((128, 64), dtype=torch.float32).to(
+                torch.float8_e4m3fn
+            ),
+            "model.layers.0.self_attn.indexer.wq_b.weight_scale_inv": torch.full((4, 2), 127, dtype=torch.uint8),
+            "model.layers.0.self_attn.indexer.weights_proj.weight": torch.ones((64, 128), dtype=torch.bfloat16),
+        }
+        for eid in range(2):
+            for proj, sh in (("w1", (inter, hidden)), ("w3", (inter, hidden)), ("w2", (hidden, inter))):
+                tensors[f"model.layers.0.mlp.experts.{eid}.{proj}.weight"] = (
+                    torch.randn(*sh, dtype=torch.bfloat16) * 0.05
+                )
+
+        save_file(tensors, os.path.join(hf_dir, "model.safetensors"))
+
+        rep = export_synthetic_or_hf_to_spkw(
+            hf_dir=hf_dir,
+            out_dir=out_dir,
+            mode="exl3-2x",
+            beam_states=16,
+            max_per_rank_gib=103.0,
+        )
+        assert rep["world_size"] == 2
+        assert rep["routed_quantized_new"] == 6
+
+        r0 = read_spkw(rep["rank_files"][0]["path"]).tensor_map
+        r1 = read_spkw(rep["rank_files"][1]["path"]).tensor_map
+
+        # Verify wo_a.weight on Rank 0 & Rank 1: BF16 [64, 256], left 128 cols = 2.0, right 128 cols = 0.5
+        for rank_map in (r0, r1):
+            rec_woa = rank_map["layers.0.attn.wo_a.weight"]
+            assert rec_woa.dtype == TensorDType.BF16
+            assert rec_woa.shape == (64, 256)
+            woa_u16 = np.frombuffer(rec_woa.data, dtype=np.uint16).copy().reshape(64, 256)
+            woa_bf16 = torch.from_numpy(woa_u16).view(torch.bfloat16).float().numpy()
+            assert np.allclose(woa_bf16[:, :128], 2.0)
+            assert np.allclose(woa_bf16[:, 128:], 0.5)
+
+        # Verify strict .attn. sharding vs unsliced .attn.indexer.*
+        assert r0["layers.0.attn.wq_b.weight"].shape == (64, 64)
+        assert r1["layers.0.attn.wq_b.weight"].shape == (64, 64)
+        assert r0["layers.0.attn.wo_b.weight"].shape == (128, 32)
+        assert r1["layers.0.attn.wo_b.weight"].shape == (128, 32)
+        assert r0["layers.0.attn.attn_sink"].shape == (4,)
+        assert r1["layers.0.attn.attn_sink"].shape == (4,)
+        assert r0["layers.0.attn.indexer.wq_b.weight"].shape == (128, 64)
+        assert r1["layers.0.attn.indexer.wq_b.weight"].shape == (128, 64)
+        assert r0["layers.0.attn.indexer.weights_proj.weight"].shape == (64, 128)
+        assert r1["layers.0.attn.indexer.weights_proj.weight"].shape == (64, 128)
+        # Non-.weight 2D FP32 tensor (hc_attn_fn) must NEVER self-alias as its own scale (must stay exact 3.0 FP32, not 9.0 BF16!)
+        assert r0["layers.0.hc_attn_fn"].dtype == TensorDType.FP32
+        hc_vals = np.frombuffer(r0["layers.0.hc_attn_fn"].data, dtype=np.float32)
+        assert np.allclose(hc_vals, 3.0)
+
+        # Re-running with same beam_states hits .ckpt_cache; truncating a .tiles file invalidates & re-quantizes!
+        ck_tiles = [
+            os.path.join(out_dir, ".ckpt_cache", "L00", fn)
+            for fn in os.listdir(os.path.join(out_dir, ".ckpt_cache", "L00"))
+            if fn.endswith(".tiles")
+        ]
+        assert len(ck_tiles) == 6
+        with open(ck_tiles[0], "wb") as bad_tf:
+            bad_tf.write(b"corrupt")
+        rep_resume = export_synthetic_or_hf_to_spkw(
+            hf_dir=hf_dir,
+            out_dir=out_dir,
+            mode="exl3-2x",
+            beam_states=16,
+            max_per_rank_gib=103.0,
+        )
+        assert rep_resume["routed_from_cache"] == 5
+        assert rep_resume["routed_quantized_new"] == 1
 
 
 def test_native_3x_tp3_lossless_slicing_bit_exact() -> None:
     """Verify native-3x-tp3 produces 3 rank .spkw files with 100% lossless bit-exact MXFP4/MXFP8 TP=3 slices."""
-    import torch
-    from safetensors.torch import save_file
+    torch = pytest.importorskip("torch")
+    if not hasattr(torch, "float8_e4m3fn"):
+        pytest.skip("PyTorch >= 2.1 with float8_e4m3fn is required")
+    st_torch = pytest.importorskip("safetensors.torch")
+    save_file = st_torch.save_file
 
     from tools.quantizer.quantize_1214 import export_synthetic_or_hf_to_spkw
-    from tools.quantizer.spkw_io import SPKW_ENTRY_FMT
 
     rng = np.random.default_rng(333)
     hidden = 128
@@ -351,19 +906,35 @@ def test_native_3x_tp3_lossless_slicing_bit_exact() -> None:
             "model.embed.weight": torch.randn(vocab, hidden, dtype=torch.bfloat16),
             "head.weight": torch.randn(vocab, hidden, dtype=torch.bfloat16),
             "model.layers.0.ffn.shared_experts.w1.weight": torch.randn(inter, hidden).to(torch.float8_e4m3fn),
-            "model.layers.0.ffn.shared_experts.w1.scale": torch.randint(120, 134, (inter // 32, hidden // 32), dtype=torch.uint8),
+            "model.layers.0.ffn.shared_experts.w1.scale": torch.randint(
+                120, 134, (inter // 32, hidden // 32), dtype=torch.uint8
+            ),
             "model.layers.0.ffn.shared_experts.w2.weight": torch.randn(hidden, inter).to(torch.float8_e4m3fn),
-            "model.layers.0.ffn.shared_experts.w2.scale": torch.randint(120, 134, (hidden // 32, inter // 32), dtype=torch.uint8),
+            "model.layers.0.ffn.shared_experts.w2.scale": torch.randint(
+                120, 134, (hidden // 32, inter // 32), dtype=torch.uint8
+            ),
         }
         # Routed experts (MXFP4 packed int8 + ue8m0 scale)
         for pfx, n_exp in [("model.layers.0.ffn.experts", 3), ("model.mtp.0.ffn.experts", 2)]:
-            for e in range(n_exp):
-                tensors[f"{pfx}.{e}.w1.weight"] = torch.from_numpy(rng.integers(-128, 127, size=(inter, hidden // 2), dtype=np.int8))
-                tensors[f"{pfx}.{e}.w1.scale"] = torch.from_numpy(rng.integers(120, 134, size=(inter, hidden // 32), dtype=np.uint8))
-                tensors[f"{pfx}.{e}.w3.weight"] = torch.from_numpy(rng.integers(-128, 127, size=(inter, hidden // 2), dtype=np.int8))
-                tensors[f"{pfx}.{e}.w3.scale"] = torch.from_numpy(rng.integers(120, 134, size=(inter, hidden // 32), dtype=np.uint8))
-                tensors[f"{pfx}.{e}.w2.weight"] = torch.from_numpy(rng.integers(-128, 127, size=(hidden, inter // 2), dtype=np.int8))
-                tensors[f"{pfx}.{e}.w2.scale"] = torch.from_numpy(rng.integers(120, 134, size=(hidden, inter // 32), dtype=np.uint8))
+            for eid in range(n_exp):
+                tensors[f"{pfx}.{eid}.w1.weight"] = torch.from_numpy(
+                    rng.integers(-128, 127, size=(inter, hidden // 2), dtype=np.int8)
+                )
+                tensors[f"{pfx}.{eid}.w1.scale"] = torch.from_numpy(
+                    rng.integers(120, 134, size=(inter, hidden // 32), dtype=np.uint8)
+                )
+                tensors[f"{pfx}.{eid}.w3.weight"] = torch.from_numpy(
+                    rng.integers(-128, 127, size=(inter, hidden // 2), dtype=np.int8)
+                )
+                tensors[f"{pfx}.{eid}.w3.scale"] = torch.from_numpy(
+                    rng.integers(120, 134, size=(inter, hidden // 32), dtype=np.uint8)
+                )
+                tensors[f"{pfx}.{eid}.w2.weight"] = torch.from_numpy(
+                    rng.integers(-128, 127, size=(hidden, inter // 2), dtype=np.int8)
+                )
+                tensors[f"{pfx}.{eid}.w2.scale"] = torch.from_numpy(
+                    rng.integers(120, 134, size=(hidden, inter // 32), dtype=np.uint8)
+                )
 
         save_file(tensors, os.path.join(hf_dir, "model.safetensors"))
 
@@ -379,63 +950,124 @@ def test_native_3x_tp3_lossless_slicing_bit_exact() -> None:
         for r in range(3):
             assert os.path.basename(report["rank_files"][r]["path"]) == f"rank{r}-tp3-ws3.spkw"
 
-        def read_spkw_tensors(path: str) -> dict[str, tuple[int, tuple[int, ...], bytes, bytes]]:
-            out = {}
-            with open(path, "rb") as f:
-                hdr = struct.unpack(SPKW_HEADER_FMT, f.read(64))
-                assert hdr[0] == SPKW_MAGIC
-                assert hdr[2] == 3  # world_size
-                assert hdr[4] == int(ParallelMode.EP_3X)
-                n_tensors = hdr[5]
-                table_off = hdr[9]
-                f.seek(table_off)
-                ents = [struct.unpack(SPKW_ENTRY_FMT, f.read(176)) for _ in range(n_tensors)]
-                for ent in ents:
-                    nm = ent[0].split(b"\x00", 1)[0].decode("utf-8")
-                    dt = ent[1]
-                    nd = ent[2]
-                    sh = tuple(ent[3 : 3 + nd])
-                    f.seek(ent[9])
-                    d = f.read(ent[10])
-                    s = b""
-                    if ent[12] > 0:
-                        f.seek(ent[11])
-                        s = f.read(ent[12])
-                    out[nm] = (dt, sh, d, s)
-            return out
-
-        ranks = [read_spkw_tensors(report["rank_files"][r]["path"]) for r in range(3)]
+        ranks = [read_spkw(report["rank_files"][r]["path"]).tensor_map for r in range(3)]
         # Every rank must have ALL routed & MTP experts with TP=3 sliced inter=32
         for check_name in ("layers.0.ffn.experts.2.w1.weight", "mtp.0.ffn.experts.1.w1.weight"):
             src_k = "model." + check_name
-            ref_f32 = dequant_mxfp4_to_f32(tensors[src_k].numpy(), tensors[src_k.replace(".weight", ".scale")].numpy())
+            ref_f32 = dequant_mxfp4_to_f32(
+                tensors[src_k].numpy(), tensors[src_k.replace(".weight", ".scale")].numpy()
+            )
             parts = []
             for r in range(3):
-                dt, sh, db, sb = ranks[r][check_name]
-                assert dt == int(TensorDType.MXFP4_UE8M0)
-                assert sh == (inter // 3, hidden)
-                d_arr = np.frombuffer(db, dtype=np.uint8).reshape(inter // 3, hidden // 2)
-                s_arr = np.frombuffer(sb, dtype=np.uint8).reshape(inter // 3, hidden // 32)
+                rec_r = ranks[r][check_name]
+                assert rec_r.dtype == TensorDType.MXFP4_UE8M0
+                assert rec_r.shape == (inter // 3, hidden)
+                d_arr = np.frombuffer(rec_r.data, dtype=np.uint8).reshape(inter // 3, hidden // 2)
+                s_arr = np.frombuffer(rec_r.scale, dtype=np.uint8).reshape(inter // 3, hidden // 32)
                 parts.append(dequant_mxfp4_to_f32(d_arr, s_arr))
             assert np.array_equal(np.concatenate(parts, axis=0), ref_f32), f"Row-TP mismatch on {check_name}"
 
         for check_name in ("layers.0.ffn.experts.2.w2.weight", "mtp.0.ffn.experts.1.w2.weight"):
             src_k = "model." + check_name
-            ref_f32 = dequant_mxfp4_to_f32(tensors[src_k].numpy(), tensors[src_k.replace(".weight", ".scale")].numpy())
+            ref_f32 = dequant_mxfp4_to_f32(
+                tensors[src_k].numpy(), tensors[src_k.replace(".weight", ".scale")].numpy()
+            )
             parts = []
             for r in range(3):
-                dt, sh, db, sb = ranks[r][check_name]
-                assert dt == int(TensorDType.MXFP4_UE8M0)
-                assert sh == (hidden, inter // 3)
-                d_arr = np.frombuffer(db, dtype=np.uint8).reshape(hidden, (inter // 3) // 2)
-                s_arr = np.frombuffer(sb, dtype=np.uint8).reshape(hidden, (inter // 3) // 32)
+                rec_r = ranks[r][check_name]
+                assert rec_r.dtype == TensorDType.MXFP4_UE8M0
+                assert rec_r.shape == (hidden, inter // 3)
+                d_arr = np.frombuffer(rec_r.data, dtype=np.uint8).reshape(hidden, (inter // 3) // 2)
+                s_arr = np.frombuffer(rec_r.scale, dtype=np.uint8).reshape(hidden, (inter // 3) // 32)
                 parts.append(dequant_mxfp4_to_f32(d_arr, s_arr))
             assert np.array_equal(np.concatenate(parts, axis=1), ref_f32), f"Col-TP mismatch on {check_name}"
 
         # Shared experts w1 (row-shard) and w2 (col-shard) exact MXFP8 slice
         for r in range(3):
-            dt1, sh1, _, _ = ranks[r]["layers.0.ffn.shared_experts.w1.weight"]
-            dt2, sh2, _, _ = ranks[r]["layers.0.ffn.shared_experts.w2.weight"]
-            assert dt1 == int(TensorDType.MXFP8_UE8M0) and sh1 == (inter // 3, hidden)
-            assert dt2 == int(TensorDType.MXFP8_UE8M0) and sh2 == (hidden, inter // 3)
-            assert ranks[r]["embed.weight"][1][0] == (11 if r == 0 else 10)
+            r_w1 = ranks[r]["layers.0.ffn.shared_experts.w1.weight"]
+            r_w2 = ranks[r]["layers.0.ffn.shared_experts.w2.weight"]
+            assert r_w1.dtype == TensorDType.MXFP8_UE8M0 and r_w1.shape == (inter // 3, hidden)
+            assert r_w2.dtype == TensorDType.MXFP8_UE8M0 and r_w2.shape == (hidden, inter // 3)
+            assert ranks[r]["embed.weight"].shape[0] == (11 if r == 0 else 10)
+
+
+def test_abliterate_cli_build_overlay_single_safetensors_and_shared_w2_torch(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify cli.py build-overlay enforces --kl-measured, loads single model.safetensors & ffn_layer_*, and checks scale dtype."""
+    torch = pytest.importorskip("torch")
+    if not hasattr(torch, "float8_e4m3fn"):
+        pytest.skip("PyTorch >= 2.1 with float8_e4m3fn is required")
+    st_torch = pytest.importorskip("safetensors.torch")
+    save_file = st_torch.save_file
+
+    import sys
+
+    from tools.abliterate.cli import main as ablit_cli_main
+
+    with tempfile.TemporaryDirectory() as tmp:
+        hf_dir = os.path.join(tmp, "hf_single")
+        os.makedirs(hf_dir, exist_ok=True)
+        tensors = {
+            "model.layers.10.self_attn.wo_b.weight": torch.randn(64, 64).to(torch.float8_e4m3fn),
+            "model.layers.10.self_attn.wo_b.weight_scale_inv": torch.full((2, 2), 127, dtype=torch.uint8),
+            # BF16 shared_experts.w2 with no UE8M0 scale (or FP32 block scale) to verify dtype check
+            "model.layers.10.mlp.shared_experts.w2.weight": torch.randn(64, 32, dtype=torch.bfloat16) * 0.1,
+        }
+        save_file(tensors, os.path.join(hf_dir, "model.safetensors"))
+
+        npz_p = os.path.join(tmp, "dirs.npz")
+        np.savez(
+            npz_p,
+            layer_10=np.eye(64, dtype=np.float32)[2],
+            ffn_layer_10=np.eye(64, dtype=np.float32)[4],
+        )
+        out_spko = os.path.join(tmp, "cli_out.spko")
+
+        # Missing --kl-measured without --allow-unverified-kl must fail
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "spark-abliterate",
+                "build-overlay",
+                "--hf-dir",
+                hf_dir,
+                "--directions-npz",
+                npz_p,
+                "--out",
+                out_spko,
+                "--layer-start",
+                "10",
+                "--layer-end",
+                "10",
+            ],
+        )
+        with pytest.raises(ValueError, match="--kl-measured is required"):
+            ablit_cli_main()
+
+        # Passing --kl-measured=0.009 succeeds and writes both wo_b and shared_experts.w2
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "spark-abliterate",
+                "build-overlay",
+                "--hf-dir",
+                hf_dir,
+                "--directions-npz",
+                npz_p,
+                "--out",
+                out_spko,
+                "--layer-start",
+                "10",
+                "--layer-end",
+                "10",
+                "--kl-measured",
+                "0.009",
+            ],
+        )
+        ablit_cli_main()
+        loaded = read_spko(out_spko)
+        assert loaded.crc32 != 0
+        assert "layers.10.attn.wo_b.weight" in loaded.tensor_map
+        assert "layers.10.ffn.shared_experts.w2.weight" in loaded.tensor_map
+

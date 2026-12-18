@@ -941,16 +941,16 @@
       tool:
         '<think>用户询问东京天气，我需要调用 get_weather 工具。</think>' +
         '好的，我这就帮你查询东京的实时天气。\n' +
-        '<｜DSML｜function_calls><｜DSML｜invoke name="get_weather"><｜DSML｜parameter name="city">Tokyo</｜DSML｜parameter><｜DSML｜parameter name="unit">celsius</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜function_calls>',
+        '<｜DSML｜ calls><｜DSML｜ invoke name="get_weather"><｜DSML｜ parameter name="city" string="true">Tokyo</｜DSML｜ parameter><｜DSML｜ parameter name="unit" string="true">celsius</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>',
       chat:
         '<think>这道题只需直接计算 2^10 = 1024，无需工具调用。</think>' +
         '2 的 10 次方等于 1024。',
       multi:
         '<think>需要同时对比北京和上海的天气，发起两次并行调用。</think>' +
-        '<｜DSML｜function_calls>' +
-        '<｜DSML｜invoke name="get_weather"><｜DSML｜parameter name="city">Beijing</｜DSML｜parameter></｜DSML｜invoke>' +
-        '<｜DSML｜invoke name="get_weather"><｜DSML｜parameter name="city">Shanghai</｜DSML｜parameter></｜DSML｜invoke>' +
-        '</｜DSML｜function_calls>'
+        '<｜DSML｜ calls>' +
+        '<｜DSML｜ invoke name="get_weather"><｜DSML｜ parameter name="city" string="true">Beijing</｜DSML｜ parameter></｜DSML｜ invoke>' +
+        '<｜DSML｜ invoke name="get_weather"><｜DSML｜ parameter name="city" string="true">Shanghai</｜DSML｜ parameter></｜DSML｜ invoke>' +
+        '</｜DSML｜ calls>'
     };
 
     function parseSample() {
@@ -962,18 +962,20 @@
         reasoning = thinkMatch[1].trim();
         rest = raw.slice(thinkMatch.index + thinkMatch[0].length);
       }
-      const dsmlStart = rest.indexOf('<｜DSML｜function_calls>');
+      const dsmlStart = rest.indexOf('<｜DSML｜ calls>');
       const content = (dsmlStart >= 0 ? rest.slice(0, dsmlStart) : rest).trim();
       const calls = [];
       if (dsmlStart >= 0) {
-        const invokeRe = /<｜DSML｜invoke name="([^"]+)">([\s\S]*?)<\/｜DSML｜invoke>/g;
+        const invokeRe = /<｜DSML｜ invoke name="([^"]+)">([\s\S]*?)<\/｜DSML｜ invoke>/g;
         let m;
         let idx = 1;
         while ((m = invokeRe.exec(rest)) !== null) {
           const args = {};
-          const paramRe = /<｜DSML｜parameter name="([^"]+)">([\s\S]*?)<\/｜DSML｜parameter>/g;
+          const paramRe = /<｜DSML｜ parameter name="([^"]+)"(?:\s+string="(true|false)")?>([\s\S]*?)<\/｜DSML｜ parameter>/g;
           let pm;
-          while ((pm = paramRe.exec(m[2])) !== null) args[pm[1]] = pm[2];
+          while ((pm = paramRe.exec(m[2])) !== null) {
+            args[pm[1]] = pm[2] === 'false' ? JSON.parse(pm[3]) : pm[3];
+          }
           calls.push({
             id: `call_spark_${idx++}`,
             type: 'function',

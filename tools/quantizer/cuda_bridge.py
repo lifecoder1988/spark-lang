@@ -3,15 +3,14 @@ from __future__ import annotations
 
 import ctypes
 import os
-from typing import Optional
+
 import numpy as np
 
-
-_LIB_CACHE: Optional[ctypes.CDLL] = None
+_LIB_CACHE: ctypes.CDLL | None = None
 _LIB_SEARCHED: bool = False
 
 
-def load_cuda_quant_lib(explicit_path: str | None = None) -> Optional[ctypes.CDLL]:
+def load_cuda_quant_lib(explicit_path: str | None = None) -> ctypes.CDLL | None:
     global _LIB_CACHE, _LIB_SEARCHED
     if explicit_path:
         lib = ctypes.CDLL(explicit_path)
@@ -103,7 +102,8 @@ def quantize_matrix_exl3_cuda(
 
     w = np.ascontiguousarray(weight_f32, dtype=np.float32)
     n, k = w.shape
-    tile_bytes = (256 * bpw_x100 // 100) // 8
+    row_bits = (16 * bpw_x100) // 100
+    tile_bytes = (16 * row_bits) // 8
     n_tiles = (n // 16) * (k // 16)
 
     out_tiles = np.empty(n_tiles * tile_bytes, dtype=np.uint8)
@@ -150,6 +150,9 @@ def quantize_matrix_exl3_cuda(
             ctypes.byref(mse),
             ctypes.byref(cos),
         )
+    if rc == -3:
+        # Device unavailable or transient GPU OOM -> fall back cleanly to CPU Viterbi
+        return None
     if rc != 0:
         raise RuntimeError(f"spark_exl3_quantize_f32 failed with code {rc}")
 
@@ -179,7 +182,8 @@ def quantize_block_exl3_cuda(
     sv_c = np.ascontiguousarray(sv_blk, dtype=np.int8)
     n, b = w.shape
     nt_n, nt_b = n // 16, b // 16
-    tile_bytes = (256 * bpw_x100 // 100) // 8
+    row_bits = (16 * bpw_x100) // 100
+    tile_bytes = (16 * row_bits) // 8
     out_tiles = np.empty((nt_n, nt_b, tile_bytes), dtype=np.uint8)
     out_scales = np.empty((nt_n, nt_b), dtype=np.float16)
     out_recon = np.empty((n, b), dtype=np.float32)
@@ -203,6 +207,8 @@ def quantize_block_exl3_cuda(
         out_scales.ctypes.data,
         out_recon.ctypes.data,
     )
+    if rc == -3:
+        return None
     if rc != 0:
         raise RuntimeError(f"spark_exl3_quantize_block_f32 failed with code {rc}")
     return out_tiles, out_scales, out_recon

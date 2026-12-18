@@ -50,7 +50,7 @@ window.SPARK_GUIDE_CHAPTERS.push({
 
     <h2 id="tool-stream-parser">2. DSML 工具调用与 <code>ToolStreamParser</code> 状态机（<code>tool_parser.hpp</code>）</h2>
     <p>
-      DeepSeek-V4.1 原生使用 <code>&lt;think&gt;...&lt;/think&gt;</code> 输出思维链，并用 <strong>DSML</strong>（DeepSeek Markup Language，如 <code>&lt;｜DSML｜function_calls&gt;</code> / <code>&lt;｜DSML｜invoke&gt;</code>）表达工具调用。
+      DeepSeek-V4.1 原生使用 <code>&lt;think&gt;...&lt;/think&gt;</code> 输出思维链，并用 <strong>DSML</strong>（DeepSeek Markup Language，精确语法为 <code>&lt;｜DSML｜ calls&gt;</code> / <code>&lt;｜DSML｜ invoke name="..."&gt;</code> / <code>&lt;｜DSML｜ parameter name="..." string="true"&gt;</code>）表达工具调用。
       流式生成时，一个控制标签常常被切在两个 BPE Token 之间。<code>ToolStreamParser</code> 用四阶段状态机（<code>Thinking → Content → ToolCalls → Done</code>）配合前缀缓冲 <code>flush_safe_prefix()</code> 解决了标签撕裂问题：
     </p>
     <ul>

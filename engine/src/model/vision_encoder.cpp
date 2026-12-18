@@ -834,9 +834,18 @@ void plan_image_grid(int orig_w,
     const int r = std::max(1, cfg.vision_downsample_ratio);
     const int max_tok = std::max(8, cfg.vision_max_n_token);
     const double min_pix = static_cast<double>(std::max(0, cfg.vision_min_pixels));
+    const double max_ratio = (cfg.vision_max_wh_ratio > 0) ? static_cast<double>(cfg.vision_max_wh_ratio) : 200.0;
+    constexpr int kMaxVitGridSide = 512;
 
     double w = static_cast<double>(std::max(1, orig_w));
     double h = static_cast<double>(std::max(1, orig_h));
+
+    // 0. Enforce maximum aspect ratio (target box pads extreme strips via centered gray padding)
+    if (w > h * max_ratio) {
+        h = std::max(1.0, w / max_ratio);
+    } else if (h > w * max_ratio) {
+        w = std::max(1.0, h / max_ratio);
+    }
 
     // 1. Scale up if total pixels < min_pixels (matching image_processor.py)
     if (min_pix > 0.0 && w * h < min_pix) {
@@ -856,17 +865,26 @@ void plan_image_grid(int orig_w,
     };
 
     int n_tok = eval_grid(w, h, out_best_w, out_best_h, out_n_vit_h, out_n_vit_w, out_n_llm_h, out_n_llm_w);
-    if (n_tok > max_tok) {
-        // Binary search largest ratio in (0, 1] whose LLM token count <= max_tok
+    if (n_tok > max_tok || out_n_vit_h > kMaxVitGridSide || out_n_vit_w > kMaxVitGridSide) {
+        // Binary search largest ratio in (0, 1] whose LLM token count <= max_tok and ViT grid <= 512x512
         double lo = 0.0, hi = 1.0;
         for (int iter = 0; iter < 40; ++iter) {
             double mid = 0.5 * (lo + hi);
             int bw, bh, vh, vw, lh, lw;
             int nt = eval_grid(w * mid, h * mid, bw, bh, vh, vw, lh, lw);
-            if (nt <= max_tok) lo = mid;
+            if (nt <= max_tok && vh <= kMaxVitGridSide && vw <= kMaxVitGridSide) lo = mid;
             else hi = mid;
         }
         eval_grid(w * lo, h * lo, out_best_w, out_best_h, out_n_vit_h, out_n_vit_w, out_n_llm_h, out_n_llm_w);
+    }
+    // Hard clamp safety against floating-point edge cases so Rank 0 never emits > 512 ViT grid side
+    if (out_n_vit_h > kMaxVitGridSide || out_n_vit_w > kMaxVitGridSide) {
+        out_n_vit_h = std::clamp(out_n_vit_h, 1, kMaxVitGridSide);
+        out_n_vit_w = std::clamp(out_n_vit_w, 1, kMaxVitGridSide);
+        out_best_w = out_n_vit_w * p;
+        out_best_h = out_n_vit_h * p;
+        out_n_llm_w = (out_n_vit_w + r - 1) / r;
+        out_n_llm_h = (out_n_vit_h + r - 1) / r;
     }
 }
 
@@ -882,6 +900,13 @@ bool preprocess_image(const RgbImage& img,
 
     int best_w = 0, best_h = 0, n_vit_h = 0, n_vit_w = 0, n_llm_h = 0, n_llm_w = 0;
     plan_image_grid(img.width, img.height, cfg, best_w, best_h, n_vit_h, n_vit_w, n_llm_h, n_llm_w);
+    if (best_w <= 0 || best_h <= 0 || n_vit_h <= 0 || n_vit_w <= 0 || n_vit_h > 512 || n_vit_w > 512) {
+        if (err) {
+            *err = "Planned ViT patch grid (" + std::to_string(n_vit_w) + "x" + std::to_string(n_vit_h) +
+                   ") exceeds 512x512 maximum";
+        }
+        return false;
+    }
 
     // Aspect-preserving bilinear resize + centered pad with RGB (127, 127, 127) (matching ImageOps.pad)
     double scale = std::min(static_cast<double>(best_w) / img.width,
@@ -1009,12 +1034,35 @@ bool deserialize_images(const uint8_t* data, size_t len, std::vector<ImageInput>
             tlen != static_cast<uint32_t>(img.n_llm_h * (img.n_llm_w + 1) + 2)) {
             return false;
         }
+        const uint64_t n_vit = static_cast<uint64_t>(img.n_vit_h) * static_cast<uint64_t>(img.n_vit_w);
+        const uint64_t patch_denom = n_vit * 3ULL;
+        if (plen == 0 || patch_denom == 0 || (static_cast<uint64_t>(plen) % patch_denom) != 0ULL) {
+            return false;
+        }
+        const uint64_t pp = static_cast<uint64_t>(plen) / patch_denom;
+        const uint64_t p_root = static_cast<uint64_t>(std::llround(std::sqrt(static_cast<double>(pp))));
+        if (p_root == 0 || p_root > 128 || p_root * p_root != pp) {
+            return false;
+        }
         const size_t patch_bytes = static_cast<size_t>(plen) * sizeof(uint16_t);
         if (tlen > len - pos || patch_bytes > (len - pos - tlen)) return false;
         img.types.resize(tlen);
         if (tlen > 0) {
             std::memcpy(img.types.data(), data + pos, tlen);
             pos += tlen;
+        }
+        int img_tok_cnt = 0;
+        for (int8_t t : img.types) {
+            if (t != kTokenTypeImage &&
+                t != kTokenTypeImageStart &&
+                t != kTokenTypeImageNewline &&
+                t != kTokenTypeImageEnd) {
+                return false;
+            }
+            if (t == kTokenTypeImage) ++img_tok_cnt;
+        }
+        if (img_tok_cnt != img.n_llm_h * img.n_llm_w) {
+            return false;
         }
         img.patches_bf16.resize(plen);
         if (plen > 0) {
@@ -1086,54 +1134,67 @@ void VisionEncoder::encode(const ImageInput& img,
 
     const size_t base_mark = scratch.mark();
 
-    // 1. Patch embedding: [N, 3*p*p] -> [N, Vdim]
-    auto* patches_dev = scratch.alloc<__nv_bfloat16>(static_cast<size_t>(N) * patch_dim);
-    SPARK_CUDA_CHECK(cudaMemcpyAsync(patches_dev, img.patches_bf16.data(),
-                                     img.patches_bf16.size() * sizeof(uint16_t),
-                                     cudaMemcpyHostToDevice, stream));
+    // 1. Patch embedding: [N, 3*p*p] -> [N, Vdim] (free patches_dev immediately after linear projection)
     auto* x = scratch.alloc<__nv_bfloat16>(static_cast<size_t>(N) * Vdim);
-    kernels::launch_linear(patches_dev, weights_.get("vision.patch_embed.proj.weight"), x, N, Vdim, patch_dim, false, stream);
-    apply_bias(x, "vision.patch_embed.proj.bias", N, Vdim);
-
-    // 2. Precompute 2D RoPE cos/sin [N, head_dim / 2]
-    auto* cos_2d = scratch.alloc<float>(static_cast<size_t>(N) * (head_dim / 2));
-    auto* sin_2d = scratch.alloc<float>(static_cast<size_t>(N) * (head_dim / 2));
-    kernels::launch_vision_precompute_2d_rope(cos_2d, sin_2d, n_h, n_w, head_dim, cfg_.vision_rope_theta, stream);
-
-    // 3. Allocate layer scratch buffers once for all 32 ViT blocks
-    auto* x_norm = scratch.alloc<__nv_bfloat16>(static_cast<size_t>(N) * Vdim);
-    auto* qkv    = scratch.alloc<__nv_bfloat16>(static_cast<size_t>(N) * 3 * Vdim);
-    auto* q      = scratch.alloc<__nv_bfloat16>(static_cast<size_t>(N) * Vdim);
-    auto* k      = scratch.alloc<__nv_bfloat16>(static_cast<size_t>(N) * Vdim);
-    auto* v      = scratch.alloc<__nv_bfloat16>(static_cast<size_t>(N) * Vdim);
-    auto* attn_o = scratch.alloc<__nv_bfloat16>(static_cast<size_t>(N) * Vdim);
-    auto* sub_o  = scratch.alloc<__nv_bfloat16>(static_cast<size_t>(N) * Vdim);
-    auto* mlp_gu = scratch.alloc<__nv_bfloat16>(static_cast<size_t>(N) * 2 * inter);
-    auto* mlp_a  = scratch.alloc<__nv_bfloat16>(static_cast<size_t>(N) * inter);
-    const float sdpa_scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
-
-    for (int l = 0; l < n_layers_; ++l) {
-        const std::string pfx = "vision.blocks." + std::to_string(l) + ".";
-        // Attention block
-        apply_norm(x, pfx + "norm1.weight", x_norm, N, Vdim);
-        kernels::launch_linear(x_norm, weights_.get(pfx + "attn.wqkv.weight"), qkv, N, 3 * Vdim, Vdim, false, stream);
-        apply_bias(qkv, pfx + "attn.wqkv.bias", N, 3 * Vdim);
-        kernels::launch_vision_qkv_split_2d_rope(qkv, cos_2d, sin_2d, q, k, v, N, n_heads, head_dim, stream);
-        kernels::launch_vision_sdpa(q, k, v, attn_o, N, n_heads, head_dim, sdpa_scale, stream);
-        kernels::launch_linear(attn_o, weights_.get(pfx + "attn.wo.weight"), sub_o, N, Vdim, Vdim, false, stream);
-        apply_bias(sub_o, pfx + "attn.wo.bias", N, Vdim);
-        kernels::launch_add_bf16_inplace(x, sub_o, static_cast<size_t>(N) * Vdim, stream);
-
-        // SwiGLU MLP block (no bias, no clamp)
-        apply_norm(x, pfx + "norm2.weight", x_norm, N, Vdim);
-        kernels::launch_linear(x_norm, weights_.get(pfx + "mlp.w1.weight"), mlp_gu, N, 2 * inter, Vdim, false, stream);
-        kernels::launch_vision_swiglu_chunk(mlp_gu, mlp_a, N, inter, stream);
-        kernels::launch_linear(mlp_a, weights_.get(pfx + "mlp.w2.weight"), sub_o, N, Vdim, inter, false, stream);
-        kernels::launch_add_bf16_inplace(x, sub_o, static_cast<size_t>(N) * Vdim, stream);
+    {
+        const size_t patch_mark = scratch.mark();
+        auto* patches_dev = scratch.alloc<__nv_bfloat16>(static_cast<size_t>(N) * patch_dim);
+        SPARK_CUDA_CHECK(cudaMemcpyAsync(patches_dev, img.patches_bf16.data(),
+                                         img.patches_bf16.size() * sizeof(uint16_t),
+                                         cudaMemcpyHostToDevice, stream));
+        kernels::launch_linear(patches_dev, weights_.get("vision.patch_embed.proj.weight"), x, N, Vdim, patch_dim, false, stream);
+        apply_bias(x, "vision.patch_embed.proj.bias", N, Vdim);
+        scratch.restore(patch_mark);
     }
 
-    // 4. Final ViT RMSNorm
-    apply_norm(x, "vision.norm.weight", x_norm, N, Vdim);
+    auto* x_norm = scratch.alloc<__nv_bfloat16>(static_cast<size_t>(N) * Vdim);
+    {
+        const size_t vit_mark = scratch.mark();
+        // 2. Precompute 2D RoPE cos/sin [N, head_dim / 2]
+        auto* cos_2d = scratch.alloc<float>(static_cast<size_t>(N) * (head_dim / 2));
+        auto* sin_2d = scratch.alloc<float>(static_cast<size_t>(N) * (head_dim / 2));
+        kernels::launch_vision_precompute_2d_rope(cos_2d, sin_2d, n_h, n_w, head_dim, cfg_.vision_rope_theta, stream);
+
+        auto* sub_o = scratch.alloc<__nv_bfloat16>(static_cast<size_t>(N) * Vdim);
+        const float sdpa_scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+        const size_t layer_mark = scratch.mark();
+
+        // 3. Run all ViT blocks, scoping Attention vs SwiGLU MLP temporaries independently (~50% lower peak scratch!)
+        for (int l = 0; l < n_layers_; ++l) {
+            const std::string pfx = "vision.blocks." + std::to_string(l) + ".";
+            {
+                apply_norm(x, pfx + "norm1.weight", x_norm, N, Vdim);
+                auto* qkv    = scratch.alloc<__nv_bfloat16>(static_cast<size_t>(N) * 3 * Vdim);
+                auto* q      = scratch.alloc<__nv_bfloat16>(static_cast<size_t>(N) * Vdim);
+                auto* k      = scratch.alloc<__nv_bfloat16>(static_cast<size_t>(N) * Vdim);
+                auto* v      = scratch.alloc<__nv_bfloat16>(static_cast<size_t>(N) * Vdim);
+                auto* attn_o = scratch.alloc<__nv_bfloat16>(static_cast<size_t>(N) * Vdim);
+                kernels::launch_linear(x_norm, weights_.get(pfx + "attn.wqkv.weight"), qkv, N, 3 * Vdim, Vdim, false, stream);
+                apply_bias(qkv, pfx + "attn.wqkv.bias", N, 3 * Vdim);
+                kernels::launch_vision_qkv_split_2d_rope(qkv, cos_2d, sin_2d, q, k, v, N, n_heads, head_dim, stream);
+                kernels::launch_vision_sdpa(q, k, v, attn_o, N, n_heads, head_dim, sdpa_scale, stream);
+                kernels::launch_linear(attn_o, weights_.get(pfx + "attn.wo.weight"), sub_o, N, Vdim, Vdim, false, stream);
+                apply_bias(sub_o, pfx + "attn.wo.bias", N, Vdim);
+                kernels::launch_add_bf16_inplace(x, sub_o, static_cast<size_t>(N) * Vdim, stream);
+                scratch.restore(layer_mark);
+            }
+
+            {
+                apply_norm(x, pfx + "norm2.weight", x_norm, N, Vdim);
+                auto* mlp_gu = scratch.alloc<__nv_bfloat16>(static_cast<size_t>(N) * 2 * inter);
+                auto* mlp_a  = scratch.alloc<__nv_bfloat16>(static_cast<size_t>(N) * inter);
+                kernels::launch_linear(x_norm, weights_.get(pfx + "mlp.w1.weight"), mlp_gu, N, 2 * inter, Vdim, false, stream);
+                kernels::launch_vision_swiglu_chunk(mlp_gu, mlp_a, N, inter, stream);
+                kernels::launch_linear(mlp_a, weights_.get(pfx + "mlp.w2.weight"), sub_o, N, Vdim, inter, false, stream);
+                kernels::launch_add_bf16_inplace(x, sub_o, static_cast<size_t>(N) * Vdim, stream);
+                scratch.restore(layer_mark);
+            }
+        }
+
+        // 4. Final ViT RMSNorm (writes x_norm, allowing vit_mark temporaries to be released before Aligner)
+        apply_norm(x, "vision.norm.weight", x_norm, N, Vdim);
+        scratch.restore(vit_mark);
+    }
 
     // 5. 3x3 Aligner: unfold -> w1 + bias -> exact GELU -> w2 + bias -> [n_llm, llm_dim]
     const int unfold_dim = Vdim * r * r;

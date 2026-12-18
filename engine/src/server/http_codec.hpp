@@ -40,6 +40,8 @@ void send_http_response(int fd,
                         const std::string& body,
                         const std::string& extra_headers = "");
 
+std::string build_sse_http_headers();
+
 void send_openai_error(int fd,
                        const std::string& status,
                        const std::string& message,
@@ -63,6 +65,14 @@ std::string build_sse_chunk_json(const std::string& req_id,
                                  const std::string* finish_reason,
                                  const std::string* reasoning_delta = nullptr,
                                  const std::string* tool_calls_json_delta = nullptr);
+
+std::string build_sse_usage_chunk_json(const std::string& req_id,
+                                       int64_t created_ts,
+                                       const std::string& model_name,
+                                       bool is_completion,
+                                       int prompt_tokens,
+                                       int completion_tokens,
+                                       int cached_tokens);
 
 }  // namespace http
 }  // namespace spark

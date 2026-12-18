@@ -50,7 +50,7 @@ void DeepSeekV41Model::run_dspark_prefill_seed_dev(const __nv_bfloat16* mh_dev,
                                 kvn.dtype == TensorDType::FP32 ? static_cast<const float*>(kvn.data) : nullptr,
                                 kv_norm, seqlen, cfg_.head_dim, cfg_.rms_norm_eps, stream_);
         kernels::launch_apply_rope_tail(kv_norm, rope_cos_sw_.as<float>(), rope_sin_sw_.as<float>(),
-                                        pos_dev, seqlen, 1, cfg_.head_dim, cfg_.qk_rope_head_dim, false, stream_);
+                                        pos_dev, seqlen, 1, cfg_.head_dim, cfg_.qk_rope_head_dim, false, stream_, rope_len_);
         kernels::launch_act_quant_fp8_inplace(kv_norm, seqlen, cfg_.head_dim, stream_);
 
         size_t row_b = static_cast<size_t>(cfg_.head_dim) * sizeof(__nv_bfloat16);
@@ -138,7 +138,7 @@ std::vector<int32_t> DeepSeekV41Model::run_dspark_draft_dev(int32_t last_tok,
     kernels::launch_broadcast_hc_init(emb_dev, h_d, pre_d, B, D, hc, stream_);
 
     // Positions: main token at cur_pos, draft tokens at cur_pos + 1 .. cur_pos + B
-    const int rope_max_pos = cfg_.runtime_max_seq_len + std::max(8, cfg_.dspark_block_size) - 1;
+    const int rope_max_pos = std::max(0, rope_len_ - 1);
     std::vector<int32_t> dpos_h(B);
     for (int s = 0; s < B; ++s) dpos_h[s] = std::min(cur_pos + 1 + s, rope_max_pos);
     auto* mpos_dev = scratch_.alloc<int32_t>(1);
@@ -194,7 +194,7 @@ std::vector<int32_t> DeepSeekV41Model::run_dspark_draft_dev(int32_t last_tok,
                                     kvnw.dtype == TensorDType::FP32 ? static_cast<const float*>(kvnw.data) : nullptr,
                                     mkvn, 1, cfg_.head_dim, cfg_.rms_norm_eps, stream_);
             kernels::launch_apply_rope_tail(mkvn, rope_cos_sw_.as<float>(), rope_sin_sw_.as<float>(),
-                                            mpos_dev, 1, 1, cfg_.head_dim, cfg_.qk_rope_head_dim, false, stream_);
+                                            mpos_dev, 1, 1, cfg_.head_dim, cfg_.qk_rope_head_dim, false, stream_, rope_len_);
             kernels::launch_act_quant_fp8_inplace(mkvn, 1, cfg_.head_dim, stream_);
             SPARK_CUDA_CHECK(cudaMemcpyAsync(
                 mtp_window_kv_[m].as<__nv_bfloat16>() + static_cast<size_t>(cur_pos % win) * cfg_.head_dim,
@@ -215,7 +215,7 @@ std::vector<int32_t> DeepSeekV41Model::run_dspark_draft_dev(int32_t last_tok,
                                 qrn, B, cfg_.q_lora_rank, cfg_.rms_norm_eps, stream_);
         kernels::launch_linear(qrn, weights_->get(ap + "wq_b.weight"), q, B, n_local_heads * cfg_.head_dim, cfg_.q_lora_rank, false, stream_);
         kernels::launch_apply_rope_tail(q, rope_cos_sw_.as<float>(), rope_sin_sw_.as<float>(),
-                                        dpos_dev, B, n_local_heads, cfg_.head_dim, cfg_.qk_rope_head_dim, false, stream_);
+                                        dpos_dev, B, n_local_heads, cfg_.head_dim, cfg_.qk_rope_head_dim, false, stream_, rope_len_);
 
         kernels::launch_linear(x_norm, weights_->get(ap + "wkv.weight"), dkv, B, cfg_.head_dim, D, false, stream_);
         kernels::launch_rmsnorm(dkv,
@@ -223,7 +223,7 @@ std::vector<int32_t> DeepSeekV41Model::run_dspark_draft_dev(int32_t last_tok,
                                 kvnw.dtype == TensorDType::FP32 ? static_cast<const float*>(kvnw.data) : nullptr,
                                 dkvn, B, cfg_.head_dim, cfg_.rms_norm_eps, stream_);
         kernels::launch_apply_rope_tail(dkvn, rope_cos_sw_.as<float>(), rope_sin_sw_.as<float>(),
-                                        dpos_dev, B, 1, cfg_.head_dim, cfg_.qk_rope_head_dim, false, stream_);
+                                        dpos_dev, B, 1, cfg_.head_dim, cfg_.qk_rope_head_dim, false, stream_, rope_len_);
         kernels::launch_act_quant_fp8_inplace(dkvn, B, cfg_.head_dim, stream_);
 
         SPARK_CUDA_CHECK(cudaMemcpyAsync(kv_cat, mtp_window_kv_[m].data(), static_cast<size_t>(win) * cfg_.head_dim * 2, cudaMemcpyDeviceToDevice, stream_));
@@ -236,7 +236,7 @@ std::vector<int32_t> DeepSeekV41Model::run_dspark_draft_dev(int32_t last_tok,
                                          d_idxs_dev, ao, B, n_local_heads, cfg_.head_dim, win + B, 0, total_k,
                                          1.0f / std::sqrt(static_cast<float>(cfg_.head_dim)), stream_);
         kernels::launch_apply_rope_tail(ao, rope_cos_sw_.as<float>(), rope_sin_sw_.as<float>(),
-                                        dpos_dev, B, n_local_heads, cfg_.head_dim, cfg_.qk_rope_head_dim, true, stream_);
+                                        dpos_dev, B, n_local_heads, cfg_.head_dim, cfg_.qk_rope_head_dim, true, stream_, rope_len_);
         kernels::launch_act_quant_fp8_inplace(ao, B * n_local_heads, cfg_.head_dim, stream_);
 
         int gid = (n_local_heads * cfg_.head_dim) / n_local_groups;
@@ -292,6 +292,9 @@ std::vector<int32_t> DeepSeekV41Model::run_dspark_draft_dev(int32_t last_tok,
     const auto& head_w = weights_->get("head.weight");
     int local_v = static_cast<int>(head_w.shape[0]);
     int hs = (local_v < cfg_.vocab_size) ? v_start : 0;
+    if (logits_local_.bytes() < static_cast<size_t>(B) * static_cast<size_t>(local_v) * sizeof(float)) {
+        logits_local_.allocate(static_cast<size_t>(B) * static_cast<size_t>(local_v) * sizeof(float));
+    }
     kernels::launch_linear_f32_out(x_norm, head_w, logits_local_.as<float>(), B, local_v, D, false, stream_);
 
     // Autoregressive Markov bias + Confidence gate + GPU Argmax (8-byte inline RDMA per draft token!)
@@ -388,6 +391,9 @@ std::vector<int32_t> DeepSeekV41Model::run_dspark_draft_dev(int32_t last_tok,
     // Generic fallback when markov_head sharding differs from head.weight
     std::vector<float> draft_logits(static_cast<size_t>(B) * cfg_.vocab_size);
     if (local_v < cfg_.vocab_size && comm_->world_size() > 1) {
+        if (logits_full_.bytes() < static_cast<size_t>(B) * static_cast<size_t>(cfg_.vocab_size) * sizeof(float)) {
+            logits_full_.allocate(static_cast<size_t>(B) * static_cast<size_t>(cfg_.vocab_size) * sizeof(float));
+        }
         for (int s = 0; s < B; ++s) {
             comm_->all_gather_f32(logits_local_.as<float>() + static_cast<size_t>(s) * local_v,
                                   logits_full_.as<float>() + static_cast<size_t>(s) * cfg_.vocab_size,
@@ -415,6 +421,9 @@ std::vector<int32_t> DeepSeekV41Model::run_dspark_draft_dev(int32_t last_tok,
                 comm_->all_reduce_sum_bf16(reinterpret_cast<uint16_t*>(mk_e_dev), mr, stream_);
             }
             int mlv = static_cast<int>(mk_head->shape[0]);
+            if (logits_local_.bytes() < static_cast<size_t>(mlv) * sizeof(float)) {
+                logits_local_.allocate(static_cast<size_t>(mlv) * sizeof(float));
+            }
             kernels::launch_linear_f32_out(mk_e_dev, *mk_head, logits_local_.as<float>(), 1, mlv, mr, false, stream_);
             std::vector<float> mk_bias(cfg_.vocab_size);
             if (mlv < cfg_.vocab_size && comm_->world_size() > 1) {
@@ -516,7 +525,7 @@ void DeepSeekV41Model::run_dspark_prefill_seed_batch_dev(const std::vector<SeedS
                                 kvn.dtype == TensorDType::FP32 ? static_cast<const float*>(kvn.data) : nullptr,
                                 kv_norm, total, cfg_.head_dim, cfg_.rms_norm_eps, stream_);
         kernels::launch_apply_rope_tail(kv_norm, rope_cos_sw_.as<float>(), rope_sin_sw_.as<float>(),
-                                        pos_dev, total, 1, cfg_.head_dim, cfg_.qk_rope_head_dim, false, stream_);
+                                        pos_dev, total, 1, cfg_.head_dim, cfg_.qk_rope_head_dim, false, stream_, rope_len_);
         kernels::launch_act_quant_fp8_inplace(kv_norm, total, cfg_.head_dim, stream_);
         for (const auto& it : items) {
             auto* dst = batch_slots_[it.slot_idx].mtp_window_kv[m].as<__nv_bfloat16>();
@@ -607,7 +616,7 @@ bool DeepSeekV41Model::run_dspark_draft_batch_dev(const std::vector<DraftSlotReq
     std::vector<int> idx_offs(C);
     std::vector<int32_t> all_d_idxs;
     all_d_idxs.reserve(static_cast<size_t>(C) * B * (win + B));
-    const int rope_max_pos = cfg_.runtime_max_seq_len + std::max(8, cfg_.dspark_block_size) - 1;
+    const int rope_max_pos = std::max(0, rope_len_ - 1);
     for (int si = 0; si < C; ++si) {
         for (int s = 0; s < B; ++s) dpos_h[si * B + s] = std::min(reqs[si].cur_pos + 1 + s, rope_max_pos);
         int valid_w = std::min(win, reqs[si].cur_pos + 1);
@@ -667,7 +676,7 @@ bool DeepSeekV41Model::run_dspark_draft_batch_dev(const std::vector<DraftSlotReq
                                 qrn, M_d, cfg_.q_lora_rank, cfg_.rms_norm_eps, stream_);
         kernels::launch_linear(qrn, weights_->get(ap + "wq_b.weight"), q, M_d, n_local_heads * cfg_.head_dim, cfg_.q_lora_rank, false, stream_);
         kernels::launch_apply_rope_tail(q, rope_cos_sw_.as<float>(), rope_sin_sw_.as<float>(),
-                                        dpos_dev, M_d, n_local_heads, cfg_.head_dim, cfg_.qk_rope_head_dim, false, stream_);
+                                        dpos_dev, M_d, n_local_heads, cfg_.head_dim, cfg_.qk_rope_head_dim, false, stream_, rope_len_);
 
         kernels::launch_linear(x_norm, weights_->get(ap + "wkv.weight"), dkv, M_d, cfg_.head_dim, D, false, stream_);
         const auto& kvnw = weights_->get(ap + "kv_norm.weight");
@@ -676,7 +685,7 @@ bool DeepSeekV41Model::run_dspark_draft_batch_dev(const std::vector<DraftSlotReq
                                 kvnw.dtype == TensorDType::FP32 ? static_cast<const float*>(kvnw.data) : nullptr,
                                 dkvn, M_d, cfg_.head_dim, cfg_.rms_norm_eps, stream_);
         kernels::launch_apply_rope_tail(dkvn, rope_cos_sw_.as<float>(), rope_sin_sw_.as<float>(),
-                                        dpos_dev, M_d, 1, cfg_.head_dim, cfg_.qk_rope_head_dim, false, stream_);
+                                        dpos_dev, M_d, 1, cfg_.head_dim, cfg_.qk_rope_head_dim, false, stream_, rope_len_);
         kernels::launch_act_quant_fp8_inplace(dkvn, M_d, cfg_.head_dim, stream_);
 
         const auto* sink_t = weights_->find(ap + "attn_sink");
@@ -696,7 +705,7 @@ bool DeepSeekV41Model::run_dspark_draft_batch_dev(const std::vector<DraftSlotReq
         }
 
         kernels::launch_apply_rope_tail(ao, rope_cos_sw_.as<float>(), rope_sin_sw_.as<float>(),
-                                        dpos_dev, M_d, n_local_heads, cfg_.head_dim, cfg_.qk_rope_head_dim, true, stream_);
+                                        dpos_dev, M_d, n_local_heads, cfg_.head_dim, cfg_.qk_rope_head_dim, true, stream_, rope_len_);
         kernels::launch_act_quant_fp8_inplace(ao, M_d * n_local_heads, cfg_.head_dim, stream_);
         int gid = (n_local_heads * cfg_.head_dim) / n_local_groups;
         auto* wom = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(M_d) * n_local_groups * cfg_.o_lora_rank);

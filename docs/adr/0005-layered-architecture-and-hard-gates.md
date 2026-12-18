@@ -56,7 +56,7 @@ Python `tools/` 侧同步确立 `tools/common/`（共享 `.spkw/.spko/.spke` I/O
 ### 二、沉淀 8 条核心架构工程经验（GB10 + 多机推理实战）
 
 1. **统一内存即显存，零双倍拷贝 + 主动驱逐 Page Cache**：
-   - GB10 121.7 GiB 可用统一内存中，权重必须 `mmap` + `cudaHostRegister` 零拷贝映射；`.spko` 融合后立即 `munmap` + `POSIX_FADV_DONTNEED`。
+   - GB10 121.7 GiB 可用统一内存中，权重采用单块 `cudaMalloc` 统一内存 Slab + `pread` 顺序载入并立即调用 `POSIX_FADV_DONTNEED` 驱逐 Page Cache（纯 CPU 模式走只读 `mmap`）；`.spko` 强制校验 `KL <= 0.02` 并在现有 GPU Slab 原地覆写融合后立即 `munmap` + `POSIX_FADV_DONTNEED`。
    - 离线打包 286 GiB Native TP=3 权重与运行时读 190 GiB Engram `.spke` 均需周期性 `POSIX_FADV_DONTNEED`，防止 Linux page cache 挤爆统一内存。
    - **真机实测基准（3× DGX Spark Native MXFP4 TP=3）**：每节点常驻 `100.29 GiB`，峰值 `109.20 / 121.69 GiB`（余量 `12.48 GiB`），DSpark 实测 **44–50.3 tok/s**（`plain-M1` 23.7 tok/s）。
 2. **3 机无交换机三角 RoCE v2 必须按子网 GID 自动配对**：
@@ -77,21 +77,22 @@ Python `tools/` 侧同步确立 `tools/common/`（共享 `.spkw/.spko/.spke` I/O
 8. **配置集中化 + 跨机一致性哈希**：
    - 全引擎所有 `SPARK_*` 环境变量只允许在 `runtime_config.cpp` 解析并校验合法范围；多机启动时通过 `verify_cluster_consistency(*comm, rcfg.cluster_consistency_hash())` 强制 fast-fail，彻底杜绝节点间隐式参数漂移。
 
-### 三、确立 7 道自动化硬门禁（`scripts/arch_gate.py` + CI + `wing check --strict`）
+### 三、确立 8 道自动化架构与脱敏硬门禁（`scripts/arch_gate.py` + CI + `wing check --strict`）
 
 所有硬门禁不再停留在口头规范，由 `scripts/arch_gate.py`（纯 Python 标准库，< 100ms）与 CI 自动拦截：
 
 | 门禁编号 | 检查项 | 拦截条件 | 执行位置 |
 |---|---|---|---|
-| **Gate 1** | C++ 模块分层 DAG 零循环 | 出现任何跨模块环或违反允许边矩阵的 `#include` | `scripts/arch_gate.py` + CMake 链接器 |
-| **Gate 2** | 纯 CPU 层零 CUDA 污染 | `spark_base` 源码/头或 `repack_ep_to_tp.cpp` 引入 `<cuda*>` / `memory.hpp` / `spkw_format.hpp` / `model.hpp` / `server.hpp` | `scripts/arch_gate.py` + CMake 头文件隔离 |
+| **Gate 1** | C++ 模块分层 DAG 零循环 | 出现任何跨模块环、未分类源文件或违反允许边矩阵的 `#include`（含 `"..."` 与 `<spark/...>`） | `scripts/arch_gate.py` + CMake 链接器 |
+| **Gate 2** | 纯 CPU 层零 CUDA 污染 | `spark_base`（含传递头文件闭包）或 `repack_ep_to_tp.cpp` 引入 `<cuda*>` / `*.cuh` / `memory.hpp` / `spkw_format.hpp` / `model.hpp` / `server.hpp` | `scripts/arch_gate.py` + CMake 头文件隔离 |
 | **Gate 3** | 环境变量单一入口 | `engine/src/runtime_config.cpp` 之外出现 `getenv()` / `std::getenv()` | `scripts/arch_gate.py` |
-| **Gate 4** | 二进制 ABI & C-ABI 单一真源 | 在 `spkw_abi.hpp` 外复制 `Spkw*/Spko*/Spke*` struct、C++/Python 结构体字节数漂移、或在 `exl3_quant_capi.h` 外手写 `extern "C" spark_exl3_quantize_*` | `scripts/arch_gate.py` |
-| **Gate 5** | 禁全局 `--use_fast_math` | `CMakeLists.txt` / `CMakePresets.json` 出现 `--use_fast_math` / `-ffast-math` | `scripts/arch_gate.py` |
-| **Gate 6** | Python 工具域边界隔离 | `tools/abliterate/` 导入 `tools.quantizer*`，或生产脚本永久 `sys.path.insert` 无清理 | `scripts/arch_gate.py` |
-| **Gate 7** | CMake 7 层静态库锁死 | 重新引入单体 `spark_core`、缺失任一分层库、或将 `IBVERBS`/`ZLIB` 泄露为 `PUBLIC` | `scripts/arch_gate.py` |
-| **Gate 8** | 文档与 Skill 治理 | `wing check --strict` 出现任意 Error 或 Warning | CI & 本地提交前 |
-| **Gate 9** | 真机硬件数值与回归 | `ctest` 6/6 全通过（含算子、ABI/Engram、E2E、Viterbi、HTTP/Tokenizer、Tools/Schema/Vision）+ `pytest` + `ruff` | CI & `build_and_test_spark.sh` |
+| **Gate 4** | 二进制 ABI & C-ABI 单一真源 | 在 `spkw_abi.hpp` 外复制 `Spkw*/Spko*/Spke*` struct、C++/Python 字段类型或 `TensorDType`/`ParallelMode` 枚举值漂移、或在 `exl3_quant_capi.h` 外手写 `extern "C" spark_exl3_quantize_*` | `scripts/arch_gate.py` |
+| **Gate 5** | 禁全局 `--use_fast_math` / FTZ | `CMakeLists.txt` / `CMakePresets.json` / `scripts/*.sh` 出现 `--use_fast_math` / `-ffast-math` / `-Ofast` / `--ftz=true` | `scripts/arch_gate.py` |
+| **Gate 6** | Python 工具域边界隔离 | `tools/abliterate/` 导入 `tools.quantizer*`，或生产脚本 AST 出现未包裹 `try...finally` 清理的 `sys.path.insert/append` | `scripts/arch_gate.py` |
+| **Gate 7** | CMake 7 层静态库锁死 | 重新引入单体 `spark_core`、缺失任一分层库、或将 `IBVERBS`/`ZLIB` 泄露为 `PUBLIC`/`INTERFACE` | `scripts/arch_gate.py` |
+| **Gate 8** | 公开仓库脱敏门禁 | 全仓代码、脚本、Web 前端与文档出现内网私网 IP（`192.168.x.x`）或内部机器名 | `scripts/arch_gate.py` |
+| **Gate 9** | 文档与 Skill 治理 | `wing check --strict` 出现任意 Error 或 Warning | CI & 本地提交前 |
+| **Gate 10** | 真机硬件数值与回归 | `ctest` 全通过（算子、ABI/Engram、E2E、Viterbi、HTTP/Tokenizer、Tools/Schema/Vision）+ `pytest` + `ruff` | CI & `build_and_test_spark.sh` |
 
 ## 不采用的方案
 

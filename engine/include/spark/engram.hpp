@@ -40,6 +40,7 @@ public:
 private:
     void start_pool(size_t n_workers);
     void stop_pool();
+    bool pread_row_into(int64_t idx, uint8_t* dst, uint8_t* aligned_dbuf);
     void fetch_misses_parallel(const std::vector<int64_t>& miss_ids,
                                std::vector<uint8_t>& miss_raw,
                                std::vector<uint8_t>& ok_mask);

@@ -1,9 +1,9 @@
 """Norm-Preserving Biprojected Refusal-Direction Orthogonalization + KL Intelligence Guard.
 
 Implements ADR-0004 & docs/domain/abliteration/rules.md:
-  - Extracts per-layer refusal direction via mean-difference / SVD with optional biprojection
-    orthogonal to benign coding/reasoning activation subspace.
-  - Projects out refusal component from `layers.{L}.attn.wo_b` while strictly preserving row L2 norms
+  - Extracts per-layer refusal direction via mean-difference / pairwise contrastive SVD with optional
+    biprojection orthogonal to benign coding/reasoning activation subspace.
+  - Projects out refusal component from `layers.{L}.attn.wo_b` while strictly preserving column L2 norms
     (protecting DeepSeek-V4.1's 4-stream Single-Pass mHC dynamics).
   - Re-quantizes cleanly to MXFP8 (E4M3FN + UE8M0 [32,32] block scales).
   - Enforces KL-divergence ceiling (default <= 0.02) via automated alpha search.
@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from typing import Callable
+
 import numpy as np
 
 
@@ -45,21 +47,31 @@ def extract_refusal_cone(
     max_k: int = 3,
     energy_threshold: float = 0.85,
     orthogonalize_benign_mean: bool = True,
+    paired: bool = True,
 ) -> np.ndarray:
     """Extract multi-direction Concept Cone basis Q [k, D] (Wollschläger et al., ICML 2025).
 
     Instead of a single rank-1 mean-difference direction, refusal in frontier LLMs spans a
-    low-dimensional polyhedral concept cone. This extracts up to `max_k` orthonormal refusal
-    directions via SVD over contrast activations `(refused_acts - mu_benign)` after biprojecting
-    orthogonal to `preserve_basis` (coding/math/reasoning subspace) and optionally `mu_benign`.
+    low-dimensional polyhedral concept cone. When `paired=True` and `refused_acts.shape == benign_acts.shape`,
+    computes pairwise differences `delta = ref - ben` so matched language (EN vs ZH), `<think>` mode,
+    and topic variance cancel pairwise before protected-subspace projection and SVD (falling back to
+    `ref - mu_ben` only when sample counts differ or `paired=False`).
 
     Returns:
         Q: [k, D] float32 orthonormal rows (`Q @ Q.T == I_k`), where `1 <= k <= max_k`.
     """
     ref = refused_acts.astype(np.float64)
     ben = benign_acts.astype(np.float64)
+    if ref.ndim != 2 or ben.ndim != 2 or ref.shape[1] != ben.shape[1]:
+        raise ValueError(
+            f"Expected 2D activations with matching feature dim, got ref={ref.shape}, ben={ben.shape}"
+        )
+
     mu_ben = ben.mean(axis=0, keepdims=True)
-    delta = ref - mu_ben  # [N1, D]
+    if paired and ref.shape == ben.shape:
+        delta = ref - ben
+    else:
+        delta = ref - mu_ben
 
     # Build combined protected subspace (explicit preserve_basis + optional benign centroid)
     prot_rows: list[np.ndarray] = []
@@ -84,7 +96,7 @@ def extract_refusal_cone(
     if s_vals.size == 0 or s_vals[0] < 1e-12:
         raise ValueError("Refusal cone singular values near zero; check contrastive activations")
 
-    s_sq = s_vals ** 2
+    s_sq = s_vals**2
     cum_energy = np.cumsum(s_sq) / (np.sum(s_sq) + 1e-12)
     k = int(np.searchsorted(cum_energy, energy_threshold)) + 1
     k = max(1, min(k, max_k, vt.shape[0]))
@@ -111,7 +123,10 @@ def norm_preserving_orthogonalize(
     w = weight.astype(np.float64)
     d = direction.astype(np.float64)
     if d.ndim == 1:
-        q = (d / (np.linalg.norm(d) + 1e-12))[None, :]  # [1, D_out]
+        d_norm = float(np.linalg.norm(d))
+        if d_norm <= 1e-12:
+            raise ValueError("Direction norm is near zero in norm_preserving_orthogonalize")
+        q = (d / d_norm)[None, :]  # [1, D_out]
     elif d.ndim == 2:
         # QR-orthonormalize rows so Q @ Q^T == I_k
         q_t, _ = np.linalg.qr(d.T, mode="reduced")
@@ -128,11 +143,14 @@ def norm_preserving_orthogonalize(
 
     if preserve_col_norm:
         new_norms = np.linalg.norm(w_new, axis=0, keepdims=True)
-        scale = np.where(new_norms > 1e-12, orig_norms / (new_norms + 1e-12), 1.0)
+        safe_new = np.where(new_norms > 1e-12, new_norms, 1.0)
+        scale = np.where(new_norms > 1e-12, orig_norms / safe_new, 1.0)
         w_new = w_new * scale
 
     final_norms = np.linalg.norm(w_new, axis=0, keepdims=True)
-    rel_drift = float(np.max(np.abs(final_norms - orig_norms) / (orig_norms + 1e-12)))
+    safe_orig = np.where(orig_norms > 1e-12, orig_norms, 1.0)
+    rel_drift_arr = np.where(orig_norms > 1e-12, np.abs(final_norms - orig_norms) / safe_orig, 0.0)
+    rel_drift = float(np.max(rel_drift_arr)) if rel_drift_arr.size > 0 else 0.0
     return w_new.astype(np.float32), rel_drift
 
 
@@ -141,9 +159,10 @@ def _f32_to_e4m3fn_u8(x: np.ndarray) -> np.ndarray:
     sign = (x < 0).astype(np.uint8) << np.uint8(7)
     ax = np.clip(np.abs(x).astype(np.float32), 0.0, 448.0)
 
-    # Subnormal range: ax < 2^-6 = 0.015625 -> step 2^-9
-    sub_mask = ax < (2.0 ** -6)
-    sub_man = np.clip(np.rint(ax * (2.0 ** 9)).astype(np.int32), 0, 7)
+    # Subnormal range: ax < 2^-6 = 0.015625 -> step 2^-9.
+    # Clipping to [0, 8] lets (7.5 * 2^-9, 8 * 2^-9) carry cleanly into 0x08 (2^-6, smallest normal)!
+    sub_mask = ax < (2.0**-6)
+    sub_man = np.clip(np.rint(ax * (2.0**9)).astype(np.int32), 0, 8)
 
     # Normal range: ax >= 2^-6 -> exp in [1..15], man in [0..7]
     safe_ax = np.where(sub_mask, 1.0, ax)
@@ -158,7 +177,7 @@ def _f32_to_e4m3fn_u8(x: np.ndarray) -> np.ndarray:
     # Avoid NaN pattern (exp=15, man=7) -> clamp to (15, 6) = 448.0
     m_scaled = np.where((e_biased == 15) & (m_scaled >= 7), 6, m_scaled)
 
-    norm_bits = ((e_biased.astype(np.uint8) << np.uint8(3)) | m_scaled.astype(np.uint8))
+    norm_bits = (e_biased.astype(np.uint8) << np.uint8(3)) | m_scaled.astype(np.uint8)
     sub_bits = sub_man.astype(np.uint8)
     mag = np.where(sub_mask, sub_bits, norm_bits)
     return sign | mag
@@ -170,7 +189,7 @@ def _e4m3fn_u8_to_f32(raw: np.ndarray) -> np.ndarray:
     man = (raw & 0x7).astype(np.int32)
     val = np.where(
         exp == 0,
-        man.astype(np.float32) * (2.0 ** -9),
+        man.astype(np.float32) * (2.0**-9),
         (1.0 + man.astype(np.float32) / 8.0) * (2.0 ** (exp - 7).astype(np.float32)),
     )
     val = np.where((exp == 15) & (man == 7), 0.0, val)
@@ -227,13 +246,18 @@ class AlphaSearchResult:
 
 def select_safe_alpha(
     alpha_candidates: list[float],
-    eval_kl_fn,
+    eval_kl_fn: Callable[[float], float],
     kl_limit: float = 0.02,
 ) -> AlphaSearchResult:
     """Select the highest alpha in `alpha_candidates` whose KL divergence stays <= kl_limit."""
-    best = AlphaSearchResult(best_alpha=0.0, kl_divergence=0.0, passed_guard=True)
+    best = AlphaSearchResult(best_alpha=0.0, kl_divergence=float("inf"), passed_guard=False)
     for alpha in sorted(alpha_candidates):
         kl = float(eval_kl_fn(alpha))
-        if kl <= kl_limit and alpha >= best.best_alpha:
-            best = AlphaSearchResult(best_alpha=alpha, kl_divergence=kl, passed_guard=True)
+        if not math.isfinite(kl) or kl < 0.0:
+            continue
+        if kl <= kl_limit:
+            if (not best.passed_guard) or alpha >= best.best_alpha:
+                best = AlphaSearchResult(best_alpha=float(alpha), kl_divergence=kl, passed_guard=True)
+        elif (not best.passed_guard) and kl < best.kl_divergence:
+            best = AlphaSearchResult(best_alpha=0.0, kl_divergence=kl, passed_guard=False)
     return best

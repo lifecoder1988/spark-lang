@@ -7,18 +7,18 @@ last_reviewed: 2026-12-17
 
 # SOTA Engine & Paper Research Roadmap (Living Tracker)
 
-> **长期目标**：持续追踪并吸收 **vLLM / SGLang / FlashMLA / DeepGEMM / ExLlamaV3 (QTIP)** 等开源推理引擎以及 **2025–2026+ 最新量化、稀疏注意力、黑井（Blackwell `sm_121a`）内核、投机解码、多方向去审查** 顶级论文中的 SOTA 技术，全部以 **智力优先 → Token 速度 → 2×/3× DGX Spark 硬件适配** 为准绳落地到 `spark-lang`，并用 `node0`/`node1` 实机基准与数值对齐做验收门禁。
+> **长期目标**：持续追踪并吸收 **vLLM / SGLang / FlashMLA / DeepGEMM / ExLlamaV3 (QTIP)** 等开源推理引擎以及 **2025–2026+ 最新量化、稀疏注意力、黑井（Blackwell `sm_121a`）内核、投机解码、多方向去审查** 顶级论文中的 SOTA 技术，全部以 **智力优先 → Token 速度 → 2×/3× DGX Spark 硬件适配** 为准绳落地到 `spark-lang`，并用 `node-0`/`node-1` 实机基准与数值对齐做验收门禁。
 
 ## 1. 长期追踪清单与落地状态总览
 
 | ID | 来源（引擎 / 论文） | 核心技术 | 对应 `spark-lang` 模块 | 预期收益 | 状态 |
 |---|---|---|---|---|---|
 | **S1** | **QTIP** (Tseng et al., NeurIPS Spotlight) + **ExLlamaV3** | **Block-LDL / LDLQ Hessian 跨列误差传播** (`W_tilde = W + (W - Q) U`) | `tools/quantizer/`, `engine/src/quantizer/exl3_cuda_quant.cu` | **实测收益（真实 1214 专家 @ 2.75 bpw）**：输出激活 MSE 暴降 **93.2%**（`7.83e-2 → 5.29e-3`），零额外显存/解码开销 | **Adopted (Wave 1)** |
-| **S2** | **Blackwell `sm_120`/`sm_121` PTX** (CUTLASS 4.x / vLLM / FlashInfer) | **原生 `sm_121a` (`121a-real`) Block-Scaled `mxf4.block_scale` 验证 + Tensor Core `mma.sync.aligned.m16n8k16` 批量 GEMM**（MXFP8/MXFP4/BF16, `M >= 4`） | `engine/CMakeLists.txt`, `engine/src/kernels/quant_gemv.cu`, `tests/test_kernels.cu` | **实测收益（`node0` GB10）**：DSpark `M=6` 验证单 token 成本降 **3.0–3.8×**（`170 → 44.4–57.8 µs/tok`）；Prefill `M=128` 降 **10.2–28.5×**（`5.97–16.8 µs/tok`） | **Adopted (Wave 2)** |
-| **S3** | **vLLM / SGLang Hopper+Blackwell MoE** | **PDL (Programmatic Dependent Launch)** `cudaLaunchAttributeProgrammaticStreamSerialization` + `cudaTriggerProgrammaticLaunchCompletion` + `cudaGridDependencySynchronize` | `engine/include/spark/pdl.cuh`, `engine/src/kernels/` | **实测收益（`node0` `sm_121a` A/B 对照）**：2× Eager `-7.6%` (`1.296 → 1.198 ms/L`)，3× CUDA Graph `-4.2%` (`1.753 → 1.680 ms/L` → `14.83 / ~32.6 tok/s`) | **Adopted (Wave 1)** |
+| **S2** | **Blackwell `sm_120`/`sm_121` PTX** (CUTLASS 4.x / vLLM / FlashInfer) | **原生 `sm_121a` (`121a-real`) Block-Scaled `mxf4.block_scale` 验证 + Tensor Core `mma.sync.aligned.m16n8k16` 批量 GEMM**（MXFP8/MXFP4/BF16, `M >= 4`） | `engine/CMakeLists.txt`, `engine/src/kernels/quant_gemv.cu`, `tests/test_kernels.cu` | **实测收益（`node-0` GB10）**：DSpark `M=6` 验证单 token 成本降 **3.0–3.8×**（`170 → 44.4–57.8 µs/tok`）；Prefill `M=128` 降 **10.2–28.5×**（`5.97–16.8 µs/tok`） | **Adopted (Wave 2)** |
+| **S3** | **vLLM / SGLang Hopper+Blackwell MoE** | **PDL (Programmatic Dependent Launch)** `cudaLaunchAttributeProgrammaticStreamSerialization` + `cudaTriggerProgrammaticLaunchCompletion` + `cudaGridDependencySynchronize` | `engine/include/spark/pdl.cuh`, `engine/src/kernels/` | **实测收益（`node-0` `sm_121a` A/B 对照）**：2× Eager `-7.6%` (`1.296 → 1.198 ms/L`)，3× CUDA Graph `-4.2%` (`1.753 → 1.680 ms/L` → `14.83 / ~32.6 tok/s`) | **Adopted (Wave 1)** |
 | **S4** | **FlashMLA / DeepGEMM / vLLM DSA** | **全 GPU 32-bit 阈值二分 Top-K Sparse Indexer（Level-1 候选块 + Level-2 升序 Top-K + SW 合并，零 D2H/H2D 同步）** | `engine/src/kernels/csa2_attn.cu`, `engine/src/model/transformer.cpp` | **实测验证**：彻底消除 CSA2 稀疏索引层内 CPU 同步往返，官方 PyTorch 1214 对齐保持 **`cos = 0.999510`** | **Adopted (Wave 2)** |
-| **S5** | **SGLang RadixAttention** | **CSA2 Radix Prefix KV Cache**（按 `lcm(compress_ratios)` 对齐的 Radix Trie + LRU 内存预算驱逐 + 线性 SW 无泄漏续写 + OpenAI `prompt_tokens_details.cached_tokens` + 多轮 `messages[]` 系统提示词缓存） | `engine/include/spark/radix_cache.hpp`, `src/model/radix_cache.cpp`, `src/model/transformer.cpp`, `src/server/http_server.cpp` | **实测验证（`node0` `test_e2e_parity`）**：跨 `win=16` 环形回绕与 `ratio=1,2` 压缩 KV 保持 **100% Bit-Exact**，`48/54` 前缀命中 Prefill 提速 **2.60–3.19×**（长系统提示词 10–50×） | **Adopted (Wave 3)** |
-| **S6** | **SGLang Two-Batch Overlap / DeepEP** | **双流 Shared Expert 与 RoCE AllReduce 重叠（2×）+ 3× 单次融合 AllReduce + 双路 CX7 (`rocep1s0f0` + `roceP2p1s0f0`) 条带化** | `engine/src/comm/rdma_comm.cpp`, `engine/src/model/transformer.cpp` | **双机实测（`node0 ↔ node1`）**：`2.56 MiB` Prefill AllReduce 从 `2.48 ms → 0.734 ms`（**3.38× 提速**），`120 KiB` DSpark Verify `67.7 → 42.1 µs`（**1.61× 提速**）；3× MoE 通信次数减半 | **Adopted (Wave 2)** |
+| **S5** | **SGLang RadixAttention** | **CSA2 Radix Prefix KV Cache**（按 `lcm(compress_ratios)` 对齐的 Radix Trie + LRU 内存预算驱逐 + 线性 SW 无泄漏续写 + OpenAI `prompt_tokens_details.cached_tokens` + 多轮 `messages[]` 系统提示词缓存） | `engine/include/spark/radix_cache.hpp`, `src/model/radix_cache.cpp`, `src/model/transformer.cpp`, `src/server/http_server.cpp` | **实测验证（`node-0` `test_e2e_parity`）**：跨 `win=16` 环形回绕与 `ratio=1,2` 压缩 KV 保持 **100% Bit-Exact**，`48/54` 前缀命中 Prefill 提速 **2.60–3.19×**（长系统提示词 10–50×） | **Adopted (Wave 3)** |
+| **S6** | **SGLang Two-Batch Overlap / DeepEP** | **双流 Shared Expert 与 RoCE AllReduce 重叠（2×）+ 3× 单次融合 AllReduce + 双路 CX7 (`rocep1s0f0` + `roceP2p1s0f0`) 条带化** | `engine/src/comm/rdma_comm.cpp`, `engine/src/model/transformer.cpp` | **双机实测（`node-0 ↔ node-1`）**：`2.56 MiB` Prefill AllReduce 从 `2.48 ms → 0.734 ms`（**3.38× 提速**），`120 KiB` DSpark Verify `67.7 → 42.1 µs`（**1.61× 提速**）；3× MoE 通信次数减半 | **Adopted (Wave 2)** |
 | **S7** | **Wollschläger et al. (ICML 2025, arXiv:2502.17420)** *Concept Cones* + **Piras et al. (2025)** *SOM Multi-Directional Refusal* + *Norm-Preserving Biprojected Abliteration* | **多方向概念锥（Top-K SVD 拒绝子空间）+ 无害子空间双向正交化 + 列 L2 范数严格保持 + 逐层 KL 门控** | `tools/abliterate/orthogonalize.py`, `overlay_builder.py` | **单测验证**：多方向概念锥正交残差 `< 1e-5` 且列 L2 范数漂移 `< 1e-5`，彻底消除多维拒绝且零推理开销 | **Adopted (Wave 1)** |
 | **S8** | **vLLM / SGLang EAGLE-3 & Adaptive MTP** | **基于 DeepSeek-V4.1 原生 Confidence Head 的 EMA 自适应置信度门控 + 拒收压缩 KV 精准回滚 + 真模型单 token Decode FFN/MoE CUDA Graph** | `engine/include/spark/model.hpp`, `engine/src/model/transformer.cpp` | 低置信度/高温度自动收紧门控跳过无效验证、高接受率放宽拉长草稿配合 S2 `M=6` TC 验证；Decode FFN/MoE 15 步压缩为单次 `cudaGraphLaunch`，实测 **Bit-Exact**（官方 1214 对齐 `cos = 0.999510`） | **Adopted (Wave 3)** |
 | **S9** | **TensorFold Zig / MiaAI-Lab** (`2× DGX Spark` 76 patches) | **TP=2 路由 MoE 零重定量重打包（`local_inter=1152` 消除 EP=2 偏斜）+ `ld.global.cs.v4.u32` 流式防污染 L2 + `engram.wkv` 在线列切分（省 `157.3 MB`）+ 短上下文无损跳过 Sparse Indexer + 官方 `engram_meta.bin`（`99,092` 压缩词表）+ 可选 6-gram Copy-Drafter & `expert_topp`** | `tools/quantizer/repack_ep_to_tp.cpp`, `export_engram_meta.py`, `engine/src/kernels/moe_kernels.cu`, `quant_gemv.cu`, `spkw_format.cpp`, `engram/engram.cpp`, `model/transformer.cpp` | **双机 543B 实测（100% 无损）**：`dspark (1+1)` `43.07 → 56.47 tok/s`（**+31.1%**），`code` `45.23 → 53.29 tok/s`（**+17.8%**），`structured` `51.41 → 69.14 tok/s`（**+34.5%**，90.8% 接受率）；可选 `expert_topp=0.90` `structured` 达 **`77.34 tok/s`** | **Adopted (Sprint 7)** |
@@ -37,7 +37,7 @@ last_reviewed: 2026-12-17
 2. **统一 LPDDR5X 内存 + 24 MiB L2**：Decode 阶段极度带宽敏感（实测有效带宽 ~150–220 GB/s），且 GPU/CPU 共享 128 GB 物理内存；必须坚持单副本 `pread` + `POSIX_FADV_DONTNEED` 与多行 High-MLP GEMV。
 3. **Blackwell L1 Constant Cache 陷阱（已修正）**：早期 `spark-layer-bench` 使用 `cudaMemset(0)` 误把 1-cycle 广播当作常态。更换为 **PRNG 真随机冷权重**（253 MB，>10× L2）实测后证实：`__constant__` LUT 在真实随机权重上会退化为 32-way 串行化（仅 **`54.7 GB/s`**）！正确做法为：FP8 使用 `sm_121a` 单周期硬件 PTX `cvt.rn.f16x2.e4m3x2`（**`200.6 GB/s`，3.66×**）；EXL3 256-entry 码表配合 256 线程双缓冲 `uint4` 流式加载放入 `__shared__ float s_lut[256]`（释放 L1D/TEX 流水线专供冷权重 DRAM，实测 **`228.8 GB/s`，达 252.5 GB/s 裸 DRAM 峰值的 90.6%**）；FP4 查表使用 L1D `__ldg`。
 4. **GB10 FP8 Tensor Core 与硬件 MXFP8 实测（Sprint 9）**：`mma.sync.aligned.m16n8k32` 在 `sm_121a` 上 **FP32 累加与 FP16 累加同速**（实测 **`211.9` vs `212.3 TFLOP/s`**）；原生 **`kind::mxf8f6f4.block_scale.scale_vec::1X`**（`scaleA` `tid4=0→row grp`、`tid4=1→row grp+8`）`64×128×64` GEMM 实测 **`106.8 TFLOP/s`**，较标量 `fmaf` 重缩放 `BK=32` 版本（`26.4 TFLOP/s`）快 **4.05×**。
-5. **Prefill EXL3 `s_lut` 与 NVMe 队列深度实测证伪（Sprint 11）**：`node0` 消融证实 EXL3 Prefill 中 `s_lut[256]` SMEM 随机 bank conflict 已被 100% 隐藏（SMEM float LUT `5.51 ms` ≈ FP8 byte LUT `5.49 ms` ≈ 无 LUT 线性 `5.65 ms` ≈ `__ldg` `5.68 ms`）；`s_b/s_a` 双缓冲（`7.90 vs 7.04 ms`）、`BK=64`（`7.35 vs 6.30 ms`）、`(E,N)` 网格翻转（`9.47 vs 5.53 ms`）及 `BM=96`（`9.44 vs 7.82 ms`）均变慢，真正有效的是 **1-sync warp-local `s_b` + `uint4` 1 步超前预取 + 3-stage `cp.async` `s_a` + `BM=80`**（`M=4096` 仅 `REG:79/80` 零溢出）。同时 `engram_L1.spke` 4KB 随机 `O_DIRECT` 在 `QD=24` 仅 `81.7K IOPS`（`300.8 ms` / 24,576 页），拉到 `QD=128 + 索引排序` 后跃升至 **`526.3K IOPS`（`46.7 ms`，6.44×）**。
+5. **Prefill EXL3 `s_lut` 与 NVMe 队列深度实测证伪（Sprint 11）**：`node-0` 消融证实 EXL3 Prefill 中 `s_lut[256]` SMEM 随机 bank conflict 已被 100% 隐藏（SMEM float LUT `5.51 ms` ≈ FP8 byte LUT `5.49 ms` ≈ 无 LUT 线性 `5.65 ms` ≈ `__ldg` `5.68 ms`）；`s_b/s_a` 双缓冲（`7.90 vs 7.04 ms`）、`BK=64`（`7.35 vs 6.30 ms`）、`(E,N)` 网格翻转（`9.47 vs 5.53 ms`）及 `BM=96`（`9.44 vs 7.82 ms`）均变慢，真正有效的是 **1-sync warp-local `s_b` + `uint4` 1 步超前预取 + 3-stage `cp.async` `s_a` + `BM=80`**（`M=4096` 仅 `REG:79/80` 零溢出）。同时 `engram_L1.spke` 4KB 随机 `O_DIRECT` 在 `QD=24` 仅 `81.7K IOPS`（`300.8 ms` / 24,576 页），拉到 `QD=128 + 索引排序` 后跃升至 **`526.3K IOPS`（`46.7 ms`，6.44×）**。
 
 ---
 
@@ -45,14 +45,14 @@ last_reviewed: 2026-12-17
 
 1. **Radar 扫描**：定期检索 vLLM、SGLang、FlashMLA、DeepGEMM、ExLlamaV3 最新 PR/Release 与 arXiv（cs.LG / cs.CL / cs.DC）最新论文。
 2. **登记评估**：将高价值方法登记到本表，明确对 **智力 / Token 速度 / 内存** 三维度的定量预期，拒绝与 1214 + GB10 无关的复杂度膨胀。
-3. **实机对照实验**：在 `node0` 上跑 A/B 微基准（`spark-layer-bench` / 真实 1214 分片权重 MSE / `test_official_1214_parity.py`），**跑输就回滚，跑赢才合入**。
+3. **实机对照实验**：在 `node-0` 上跑 A/B 微基准（`spark-layer-bench` / 真实 1214 分片权重 MSE / `test_official_1214_parity.py`），**跑输就回滚，跑赢才合入**。
 4. **Wing 治理闭环**：更新对应 OpenSpec `tasks.md`、本路线图状态，运行 `wing sync && wing check --strict` 后推送 Tea。
 
 ---
 
 ## 4. 2× DGX Spark 543B 真机性能优化实录（Sprints 1–11，2026-12-16–17）
 
-**测试配置**：`node0` + `node1`（双机 GB10 `sm_121a`，128 GB LPDDR5X，裸冷 DRAM 实测 **`252.5 GB/s`/台**，双路 CX7 RoCE v2），`DeepSeek-V4.1-Flash-1214` EXL3 **2.875 bpw**（EP=2 `100.724 GiB` / TP=2 `100.987 GiB` mapped，约 `99.7 GiB` GPU 常驻/台，零 OOM 零 swap），开启 NVMe Engram L1/L14，`temperature=0.0`，**未开启 `SPARK_PROFILE` 同步计时**（默认 `expert_topp=1.0` 严格无损，Copy-Drafter 默认关闭）。
+**测试配置**：`node-0` + `node-1`（双机 GB10 `sm_121a`，128 GB LPDDR5X，裸冷 DRAM 实测 **`252.5 GB/s`/台**，双路 CX7 RoCE v2），`DeepSeek-V4.1-Flash-1214` EXL3 **2.875 bpw**（EP=2 `100.724 GiB` / TP=2 `100.987 GiB` mapped，约 `99.7 GiB` GPU 常驻/台，零 OOM 零 swap），开启 NVMe Engram L1/L14，`temperature=0.0`，**未开启 `SPARK_PROFILE` 同步计时**（默认 `expert_topp=1.0` 严格无损，Copy-Drafter 默认关闭）。
 
 | 阶段 | Prefill (13 tok) | `plain-M1` Decode | `dspark (1+1)` | `dspark-code (160 tok)` | `dspark-structured (160 tok)` | 核心改动 |
 |---|---:|---:|---:|---:|---:|---|
@@ -72,7 +72,7 @@ last_reviewed: 2026-12-17
 | Sprint 10（`8e4a228`，无损） | `100.6 ms` (15.1×) | `30.79 tok/s` (8.1×, `33.0 ms/call`) | **`63.19 tok/s`** (`48/71`, 67.6%, `67.5 ms/call`) | **`67.67 tok/s`** (`124/178`, 69.7%, `67.6 ms/call`) | **`82.20 tok/s`** (24.8×, `130/138`, 94.2%, `67.1 ms/call`) | 双缓冲 GPU RDMA 归约 + `32 KiB` 双轨 + `overlap_shared` 放宽至 `seqlen>=1`（`plain-M1` **`35.45→33.00 ms/call`**）+ `splitK=4` `wkv`/`gate` + Engram `512 MiB/表` + `hc_mixes` BF16 TC + `hc_post` `uint4` + 免 FWHT EXL3 TC（预旋转 FP8 `X`）+ CSA2 `BH=32/BKV=32` `ldmatrix` + `grouped_wo_a` 64×128×64 `cp.async`/CTA swizzle；`plain vs dspark` **64/64 BIT-EXACT MATCH**（冷/热 `conf=0.726383 / 0.748242` 一致，单步全面下探 `67.1–67.6 ms/call`） |
 | **Sprint 11（无损，默认）** | **`100.3 ms` (15.2×)** | **`31.06 tok/s` (8.1×, `32.7 ms/call`)** | `63.06 tok/s` (`48/71`, 67.6%, `67.7 ms/call`) | `67.61 tok/s` (`124/178`, 69.7%, `67.6 ms/call`) | `82.06 tok/s` (24.8×, `130/138`, 94.2%, `67.2 ms/call`) | 单同步 warp-local EXL3 `k_v5`（`WM=1,WN=8` + `uint4` 1 步超前预取 + 3-stage `cp.async` `s_a` + `BM=16/32/48/80` 零溢出）+ `prerot_quant` 2D grid / `st.global.cs` + Engram 双层 24/128 线程池与索引排序（`engram 256.2→38.7 ms`）+ `SPARK_PREFILL_CHUNK=4096` + 前置 L2-hot `shared_experts` 直写 `y_acc_f32`；Decode 零回退、`plain vs dspark` **64/64 BIT-EXACT MATCH**（`conf=0.726383 / 0.748242 / 0.911159`） |
 
-#### Sprint 8–11 Prefill & 并发批处理真机实测（`node0` + `node1`，`T=0.0`，无损 `expert_topp=1.0`）
+#### Sprint 8–11 Prefill & 并发批处理真机实测（`node-0` + `node-1`，`T=0.0`，无损 `expert_topp=1.0`）
 
 | 测试项 | Sprint 8b | Sprint 9b | Sprint 10 (`8e4a228`) | **Sprint 11 默认** | 提速（vs S10 / S8b） |
 |---|---:|---:|---:|---:|---:|
@@ -95,10 +95,10 @@ last_reviewed: 2026-12-17
 | `C=8 dspark`（16 请求 × `128`，`cap=2`） | `2,048 tok` | **`83.96`** / `83.30 tok/s` | `11.66 tok/s` / `7.15` | `210.28 ms/step`（`draft=20.33`, `verify=189.85`, `1203/1625=74.0%`） | **`+0.4%`** |
 | `C=16 plain`（`16 × 64`） | `1,024 tok` | `120.79` / `118.90 tok/s` | `7.43 tok/s` / `16.00` | `134.57 ms/step` | **3.89×** / `-3.0%` |
 
-> 系统内存水位（`/proc/meminfo`，`node0` rank 0）：`len=4096` profile 后 **`108.11 / 121.69 GiB`（余量 `13.58 GiB`，`host_rss=1.31 GiB`）**；16 并发全量基准峰值 **`109.79 / 121.69 GiB`（余量 `11.90 GiB`，`host_rss=1.58 GiB`）**，含 `512 MiB/表` Engram 缓存与 `SPARK_PREFILL_CHUNK=4096`，远高于 `>= 6 GiB` 安全红线。
+> 系统内存水位（`/proc/meminfo`，`node-0` rank 0）：`len=4096` profile 后 **`108.11 / 121.69 GiB`（余量 `13.58 GiB`，`host_rss=1.31 GiB`）**；16 并发全量基准峰值 **`109.79 / 121.69 GiB`（余量 `11.90 GiB`，`host_rss=1.58 GiB`）**，含 `512 MiB/表` Engram 缓存与 `SPARK_PREFILL_CHUNK=4096`，远高于 `>= 6 GiB` 安全红线。
 
 > **Sprint 7 实机诊断备注**：
-> - `node1`（rank 1，运行桌面 `gnome-shell` 会话）在突发 decode 核上比 `node0`（rank 0，无桌面）慢约 **5–12%**（`plain-M1` `attn_rdma` r0=`3.14 ms` vs r1=`0.95 ms`，说明 r0 每次多等 `~2.2 ms`）；两者 `Applications Clocks` 均为 `2418 MHz`、`Max 3003 MHz`，统一锁频需 `sudo nvidia-smi -lgc`。
+> - `node-1`（rank 1，运行桌面 `gnome-shell` 会话）在突发 decode 核上比 `node-0`（rank 0，无桌面）慢约 **5–12%**（`plain-M1` `attn_rdma` r0=`3.14 ms` vs r1=`0.95 ms`，说明 r0 每次多等 `~2.2 ms`）；两者 `Applications Clocks` 均为 `2418 MHz`、`Max 3003 MHz`，统一锁频需 `sudo nvidia-smi -lgc`。
 > - ~~`moe_u4_w2` 使用 `atomicAdd` 归约~~ → **Sprint 8a 已修复**：`n_slots <= 256` 切换为严格升序槽位归约（零 `atomicAdd`），`plain vs dspark` 在 `T=0` 下实现 **64/64 BIT-EXACT MATCH** 且冷/热运行置信度 6 位小数完全一致。
 > - **与 Mia `TensorFold Zig` 截图对照（EXL3 2.92-bit + DSpark）**：其单路 `64.5 tok/s`（`T=0.7` + 有损 `EXPERT_TOPP=0.85`，`bench.py T=0` 为 `55.9 tok/s`）、×4 并发 `117.9 tok/s`、32K Prefill `3,016.1 tok/s`。`spark-lang` Sprint 11 在 **100% 无损（`expert_topp=1.0`，`T=0.0`）** 下单路 **`63.1–82.1 tok/s`**（`code` **`67.61`** / `structured` **`82.06 tok/s`**，均已超越截图单路 `64.5 tok/s`），`C=16 plain` 达 **`120.79 tok/s`**（S10 `124.58 tok/s`，均超越截图 4 流 `117.9 tok/s`），Prefill `len=512` `804.8`、`len=2048` **`1,217.7`**、`len=4096` **`1,355.5`**、`len=8192` **`1,346.5 tok/s`**。
 
@@ -109,4 +109,4 @@ last_reviewed: 2026-12-17
 - **突破 `1,356 → 2,000+ tok/s` Prefill 与 `82 → 95+ tok/s` 单路的 Sprint 12 可行路径**：
   1. **同 2× Spark 无损 Prefill（`len=4096` 非 MoE 合计已占 `1,618.5 ms` / 53.8%，需多点并发收割）**：① `moe_routed`（`1,392.5 ms`，46.2%）：增大 chunk 至 `8192`（进一步均摊 2.34 GB/L 权重）、消除真实路由偏斜下的 `BM=80` 尾部二次分块、优化 `w2` `atomicAdd` 在 `84 MiB` `y_acc_f32` 上的 L2/DRAM RMW（`nsys` 实测 `M=4096` 约占 `+2.69 ms/L`）；② `mhc`（`270.5 ms`，9.0%）：融合 `hc_post` + 下层 `hc_pre` + `rmsnorm` 减少 `160 MiB` `h_stream` 反复往返（预计省 `~100–130 ms`）；③ `attn_csa2`（`334.1 ms`，11.1%）与 `attn_wo + attn_qkv`（`367.4 ms`，12.2%）：升级 `128×128×64` hw-MXFP8 / `BKV=64` MQA 核并关注 `attn_comp_idx` 二次增长（`41.0 → 119.4 ms`）；④ `attn_rdma + moe_rdma`（约 `~272 ms`，9.0%）：分片异步流水线重叠 `wo` / `w2` 计算与双轨 CX7 通信（当前 `11.75 GB/s` 已达 `13.4 GB/s` 峰值 88%）。
   2. **同 2× Spark — 稠密层 5-bit EXL3 `mul1` / MXFP4（单路 `85–100+ tok/s`）**：压缩 `~4.7 GB` 稠密层与草稿层（可省 `~6 ms/call` 并为路由 MoE 腾出位宽），属于有损重定量，需用户明确确认。
-  3. **不降智力 — 接入第 3 台 Spark（`node2`，3× 聚合 `757.5 GB/s`）**：EP=3 / TP=3 跑 2.875–3.5 bpw EXL3 或官方原生无损 MXFP4+MXFP8，单路即可冲至 **`85–115+ tok/s`**。
+  3. **不降智力 — 接入第 3 台 Spark（`node-2`，3× 聚合 `757.5 GB/s`）**：EP=3 / TP=3 跑 2.875–3.5 bpw EXL3 或官方原生无损 MXFP4+MXFP8，单路即可冲至 **`85–115+ tok/s`**。

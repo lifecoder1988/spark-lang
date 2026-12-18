@@ -5,6 +5,7 @@
 #include <cuda_runtime.h>
 
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iostream>
@@ -72,6 +73,40 @@ int test_spke_and_hasher() {
         return 1;
     }
 
+    // Regression test: unaligned .spke tail page with single-row (n == 1) serial lookup
+    // File size = 4096 + 17 * 264 = 8584 (not 4096-aligned -> direct_limit_ = 8192).
+    // Row 15 [8056..8320) straddles 8192, and row 16 [8320..8584) lies strictly inside the tail!
+    {
+        const std::string tail_path = "/tmp/spark_test_engram_unaligned_tail.spke";
+        const uint64_t tail_rows = 17;
+        SpkeHeader thdr = hdr;
+        thdr.num_embeddings = tail_rows;
+        std::vector<uint8_t> tbuf(4096 + tail_rows * stride, 0);
+        std::memcpy(tbuf.data(), &thdr, sizeof(thdr));
+        for (uint64_t r : {uint64_t(15), uint64_t(16)}) {
+            uint8_t* rp = tbuf.data() + 4096 + r * stride;
+            std::memset(rp, 0x38, head_dim);            // FP8 1.0
+            std::memset(rp + head_dim, 128, head_dim / blk);  // UE8M0 2.0 -> 2.0f
+        }
+        std::ofstream tofs(tail_path, std::ios::binary);
+        tofs.write(reinterpret_cast<const char*>(tbuf.data()), tbuf.size());
+        tofs.close();
+
+        EngramTableNVMe tail_tbl;
+        tail_tbl.open(tail_path, 4);
+        for (int64_t r : {int64_t(15), int64_t(16)}) {
+            std::vector<float> tout(head_dim, -1.0f);
+            tail_tbl.lookup_f32(&r, 1, tout.data());  // n == 1 exercises serial path!
+            for (int i = 0; i < 256; ++i) {
+                if (!(std::abs(tout[i] - 2.0f) <= 1e-4f)) {
+                    std::cerr << "FAIL: Unaligned tail Engram n=1 lookup failed on row " << r
+                              << " at dim " << i << ": got " << tout[i] << "\n";
+                    return 1;
+                }
+            }
+        }
+    }
+
     ModelConfig cfg;
     cfg.vocab_size = 1024;
     cfg.engram_vocab_size = 100;
@@ -127,12 +162,13 @@ int test_spkw_and_spko_overlay() {
     std::ofstream(spkw_path, std::ios::binary).write(reinterpret_cast<const char*>(spkw_buf.data()), spkw_buf.size());
 
     // Write full-width .spko overlay [64, 64] where col 32..63 == 7.5f and col 0..31 == 1.0f
+    const std::string ok_meta = "{\"kl_divergence\":0.005}";
     SpkoHeader oh{};
     std::memcpy(oh.magic, SPKO_MAGIC, 8);
     oh.version = 1;
     oh.n_tensors = 1;
     oh.meta_json_offset = sizeof(SpkoHeader);
-    oh.meta_json_len = 2;  // "{}"
+    oh.meta_json_len = ok_meta.size();
     oh.table_offset = align4k(oh.meta_json_offset + oh.meta_json_len);
     oh.data_offset = align4k(oh.table_offset + sizeof(SpkwTensorEntry));
 
@@ -145,9 +181,12 @@ int test_spkw_and_spko_overlay() {
     oent.data_offset = oh.data_offset;
     oent.data_bytes = 64 * 64 * sizeof(float);
 
+    oh.reserved[0] = spk_crc32_nonzero(
+        spk_crc32_update(spk_crc32_update(0u, ok_meta.data(), ok_meta.size()), &oent, sizeof(oent)));
+
     std::vector<uint8_t> spko_buf(oh.data_offset + oent.data_bytes, 0);
     std::memcpy(spko_buf.data(), &oh, sizeof(oh));
-    std::memcpy(spko_buf.data() + oh.meta_json_offset, "{}", 2);
+    std::memcpy(spko_buf.data() + oh.meta_json_offset, ok_meta.data(), ok_meta.size());
     std::memcpy(spko_buf.data() + oh.table_offset, &oent, sizeof(oent));
     float* ov = reinterpret_cast<float*>(spko_buf.data() + oh.data_offset);
     for (int r = 0; r < 64; ++r) {
@@ -228,12 +267,13 @@ int test_spkw_bounds_and_mxfp8_overlay() {
         std::ofstream(spkw_path, std::ios::binary).write(reinterpret_cast<const char*>(spkw_buf.data()), spkw_buf.size());
 
         // Overlay .spko: full [64, 128] MXFP8 where cols 0..63 = 0x11 / scale 120, cols 64..127 = 0x38 / scale 129
+        const std::string ok_meta = "{\"kl_divergence\":0.004}";
         SpkoHeader oh{};
         std::memcpy(oh.magic, SPKO_MAGIC, 8);
         oh.version = 1;
         oh.n_tensors = 1;
         oh.meta_json_offset = sizeof(SpkoHeader);
-        oh.meta_json_len = 2;
+        oh.meta_json_len = ok_meta.size();
         oh.table_offset = align4k(oh.meta_json_offset + oh.meta_json_len);
         oh.data_offset = align4k(oh.table_offset + sizeof(SpkwTensorEntry));
 
@@ -250,7 +290,7 @@ int test_spkw_bounds_and_mxfp8_overlay() {
 
         std::vector<uint8_t> spko_buf(oent.scale_offset + oent.scale_bytes, 0);
         std::memcpy(spko_buf.data(), &oh, sizeof(oh));
-        std::memcpy(spko_buf.data() + oh.meta_json_offset, "{}", 2);
+        std::memcpy(spko_buf.data() + oh.meta_json_offset, ok_meta.data(), ok_meta.size());
         std::memcpy(spko_buf.data() + oh.table_offset, &oent, sizeof(oent));
         for (int r = 0; r < 64; ++r) {
             std::memset(spko_buf.data() + oent.data_offset + r * 128, 0x11, 64);
@@ -316,6 +356,82 @@ int test_spkw_bounds_and_mxfp8_overlay() {
             }
         }
 
+        // 3b. Reject .spko overlay missing kl_divergence ("{}") or null unless allow_unverified_kl=true
+        for (const std::string& unverified_meta : {std::string("{}"), std::string("{\"kl_divergence\":null}")}) {
+            const std::string unv_path = "/tmp/spark_test_unverified_kl.spko";
+            SpkoHeader uh = oh;
+            uh.meta_json_offset = sizeof(SpkoHeader);
+            uh.meta_json_len = unverified_meta.size();
+            uh.table_offset = align4k(uh.meta_json_offset + uh.meta_json_len);
+            uh.data_offset = align4k(uh.table_offset + sizeof(SpkwTensorEntry));
+            SpkwTensorEntry ue = oent;
+            ue.data_offset = uh.data_offset;
+            ue.scale_offset = align4k(ue.data_offset + ue.data_bytes);
+            std::vector<uint8_t> buf(ue.scale_offset + ue.scale_bytes, 0);
+            std::memcpy(buf.data(), &uh, sizeof(uh));
+            std::memcpy(buf.data() + uh.meta_json_offset, unverified_meta.data(), unverified_meta.size());
+            std::memcpy(buf.data() + uh.table_offset, &ue, sizeof(ue));
+            std::ofstream(unv_path, std::ios::binary).write(reinterpret_cast<const char*>(buf.data()), buf.size());
+            bool rejected = false;
+            try {
+                WeightStore ws_strict;
+                ws_strict.load_spkw(spkw_path, false);
+                ws_strict.apply_overlay(unv_path, false);
+            } catch (const std::exception&) {
+                rejected = true;
+            }
+            if (!rejected) {
+                std::cerr << "FAIL: .spko with meta=" << unverified_meta << " was not rejected by default\n";
+                return 1;
+            }
+            // Explicit allow_unverified_kl=true override must succeed
+            WeightStore ws_allow;
+            ws_allow.load_spkw(spkw_path, false);
+            ws_allow.apply_overlay(unv_path, false, /*allow_unverified_kl=*/true);
+        }
+
+        // 3c. Zero-allocation in-place GPU slab .spko fusion + IEEE CRC-32 corruption detection
+        {
+            WeightStore ws_gpu;
+            ws_gpu.load_spkw(spkw_path, true);
+            const size_t before_bytes = ws_gpu.total_mapped_bytes();
+            const void* before_ptr = ws_gpu.get("layers.0.attn.wo_b.weight").data;
+            ws_gpu.apply_overlay(spko_path, true);
+            if (ws_gpu.total_mapped_bytes() != before_bytes ||
+                ws_gpu.get("layers.0.attn.wo_b.weight").data != before_ptr) {
+                std::cerr << "FAIL: GPU slab .spko overlay allocated extra memory instead of in-place overwrite ("
+                          << before_bytes << " -> " << ws_gpu.total_mapped_bytes() << ")\n";
+                return 1;
+            }
+
+            // Write CRC32-protected .spkw, verify valid load, then corrupt 1 byte in table and verify rejection!
+            const std::string crc_spkw = "/tmp/spark_test_crc.spkw";
+            SpkwHeader ch = hdr;
+            uint32_t crc = spk_crc32_update(0u, cfg_json.data(), cfg_json.size());
+            crc = spk_crc32_update(crc, &ent, sizeof(ent));
+            ch.reserved = spk_crc32_nonzero(crc);
+            std::vector<uint8_t> cbuf = spkw_buf;
+            std::memcpy(cbuf.data(), &ch, sizeof(ch));
+            std::ofstream(crc_spkw, std::ios::binary).write(reinterpret_cast<const char*>(cbuf.data()), cbuf.size());
+            {
+                WeightStore ws_crc_ok;
+                ws_crc_ok.load_spkw(crc_spkw, false);
+            }
+            cbuf[ch.table_offset + 4] ^= 0x01u;  // 1-bit corruption in tensor name
+            std::ofstream(crc_spkw, std::ios::binary).write(reinterpret_cast<const char*>(cbuf.data()), cbuf.size());
+            bool crc_caught = false;
+            try {
+                WeightStore ws_crc_bad;
+                ws_crc_bad.load_spkw(crc_spkw, false);
+            } catch (const std::exception&) {
+                crc_caught = true;
+            }
+            if (!crc_caught) {
+                std::cerr << "FAIL: 1-bit corrupted .spkw table was not caught by CRC32\n";
+                return 1;
+            }
+        }
+
         // 4. Reject .spko overlay targeting forbidden mtp.* tensor
         {
             const std::string bad_t_path = "/tmp/spark_test_bad_tensor.spko";
@@ -325,7 +441,7 @@ int test_spkw_bounds_and_mxfp8_overlay() {
             std::strncpy(be.name, "mtp.0.attn.wo_b.weight", sizeof(be.name) - 1);
             std::vector<uint8_t> buf(be.scale_offset + be.scale_bytes, 0);
             std::memcpy(buf.data(), &bh, sizeof(bh));
-            std::memcpy(buf.data() + bh.meta_json_offset, "{}", 2);
+            std::memcpy(buf.data() + bh.meta_json_offset, ok_meta.data(), ok_meta.size());
             std::memcpy(buf.data() + bh.table_offset, &be, sizeof(be));
             std::ofstream(bad_t_path, std::ios::binary).write(reinterpret_cast<const char*>(buf.data()), buf.size());
             bool rejected = false;
@@ -368,12 +484,13 @@ int test_ep3x_uneven_attn_and_engram_sharding() {
     // Build shared full-width .spko overlay for layers.0.attn.wo_b.weight [64, 256]
     const std::string spko_path = "/tmp/spark_test_ep3x_ov.spko";
     {
+        const std::string ok_meta = "{\"kl_divergence\":0.003}";
         SpkoHeader oh{};
         std::memcpy(oh.magic, SPKO_MAGIC, 8);
         oh.version = 1;
         oh.n_tensors = 1;
         oh.meta_json_offset = sizeof(SpkoHeader);
-        oh.meta_json_len = 2;
+        oh.meta_json_len = ok_meta.size();
         oh.table_offset = align4k(oh.meta_json_offset + oh.meta_json_len);
         oh.data_offset = align4k(oh.table_offset + sizeof(SpkwTensorEntry));
 
@@ -390,7 +507,7 @@ int test_ep3x_uneven_attn_and_engram_sharding() {
 
         std::vector<uint8_t> obuf(oe.scale_offset + oe.scale_bytes, 0);
         std::memcpy(obuf.data(), &oh, sizeof(oh));
-        std::memcpy(obuf.data() + oh.meta_json_offset, "{}", 2);
+        std::memcpy(obuf.data() + oh.meta_json_offset, ok_meta.data(), ok_meta.size());
         std::memcpy(obuf.data() + oh.table_offset, &oe, sizeof(oe));
         for (int r = 0; r < 64; ++r) {
             for (int c = 0; c < full_wo_d; ++c) {
@@ -575,14 +692,111 @@ int test_ep3x_uneven_attn_and_engram_sharding() {
     return 0;
 }
 
+int test_spark_repack_cli(const char* repack_bin) {
+    if (!repack_bin || repack_bin[0] == '\0') return 0;
+    const std::string in0 = "/tmp/spark_test_repack_ep0.spkw";
+    const std::string in1 = "/tmp/spark_test_repack_ep1.spkw";
+    const std::string out0 = "/tmp/spark_test_repack_tp0.spkw";
+    const std::string out1 = "/tmp/spark_test_repack_tp1.spkw";
+
+    ModelConfig cfg;
+    cfg.hidden_size = 32;
+    cfg.moe_intermediate_size = 32;
+    cfg.num_hidden_layers = 1;
+    cfg.n_routed_experts = 2;
+    const std::string cfg_json = cfg.to_json_string();
+
+    auto write_ep_rank = [&](const std::string& p, uint32_t rank, int exp_id, uint8_t fill_tag) {
+        std::vector<SpkwTensorEntry> ents(3);
+        std::memset(ents.data(), 0, ents.size() * sizeof(SpkwTensorEntry));
+        const int tb = (256 * 275 / 100) / 8;  // 88 bytes per 16x16 tile
+        const char* wnames[3] = {"w1.weight", "w3.weight", "w2.weight"};
+        uint64_t table_off = align4k(sizeof(SpkwHeader) + cfg_json.size());
+        uint64_t cur = align4k(table_off + ents.size() * sizeof(SpkwTensorEntry));
+        SpkwHeader h{};
+        std::memcpy(h.magic, SPKW_MAGIC, 8);
+        h.version = 1;
+        h.world_size = 2;
+        h.rank = rank;
+        h.parallel_mode = static_cast<uint32_t>(ParallelMode::TP_EP_2X);
+        h.n_tensors = 3;
+        h.config_json_offset = sizeof(SpkwHeader);
+        h.config_json_len = cfg_json.size();
+        h.table_offset = table_off;
+        h.data_offset = cur;
+        for (int i = 0; i < 3; ++i) {
+            std::string nm = "layers.0.ffn.experts." + std::to_string(exp_id) + "." + wnames[i];
+            std::strncpy(ents[i].name, nm.c_str(), sizeof(ents[i].name) - 1);
+            ents[i].dtype = static_cast<uint32_t>(TensorDType::EXL3_TRELLIS);
+            ents[i].ndims = 2;
+            ents[i].shape[0] = 32;
+            ents[i].shape[1] = 32;
+            ents[i].bpw_x100 = 275;
+            ents[i].flags = 1;
+            ents[i].data_offset = cur;
+            ents[i].data_bytes = 4 * tb;
+            cur = align4k(cur + ents[i].data_bytes);
+            ents[i].scale_offset = cur;
+            ents[i].scale_bytes = 4 * 2;
+            cur = align4k(cur + ents[i].scale_bytes);
+            ents[i].aux_offset = cur;
+            ents[i].aux_bytes = 32 + 32;
+            cur = align4k(cur + ents[i].aux_bytes);
+        }
+        uint32_t crc = spk_crc32_update(0u, cfg_json.data(), cfg_json.size());
+        crc = spk_crc32_update(crc, ents.data(), ents.size() * sizeof(SpkwTensorEntry));
+        h.reserved = spk_crc32_nonzero(crc);
+
+        std::vector<uint8_t> buf(cur, 0);
+        std::memcpy(buf.data(), &h, sizeof(h));
+        std::memcpy(buf.data() + h.config_json_offset, cfg_json.data(), cfg_json.size());
+        std::memcpy(buf.data() + h.table_offset, ents.data(), ents.size() * sizeof(SpkwTensorEntry));
+        for (int i = 0; i < 3; ++i) {
+            std::memset(buf.data() + ents[i].data_offset, static_cast<uint8_t>(fill_tag + i), ents[i].data_bytes);
+            std::memset(buf.data() + ents[i].aux_offset, 1, ents[i].aux_bytes);
+        }
+        std::ofstream(p, std::ios::binary).write(reinterpret_cast<const char*>(buf.data()), buf.size());
+    };
+
+    write_ep_rank(in0, 0, 0, 0x20);
+    write_ep_rank(in1, 1, 1, 0x40);
+
+    std::string cmd = std::string("\"") + repack_bin + "\" --in0 " + in0 + " --in1 " + in1 +
+                      " --out0 " + out0 + " --out1 " + out1 + " >/dev/null";
+    if (std::system(cmd.c_str()) != 0) {
+        std::cerr << "FAIL: spark-repack command failed\n";
+        return 1;
+    }
+
+    WeightStore ws0, ws1;
+    ws0.load_spkw(out0, false);
+    ws1.load_spkw(out1, false);
+    if (ws0.num_tensors() != 6 || ws1.num_tensors() != 6) {
+        std::cerr << "FAIL: spark-repack output tensor count mismatch\n";
+        return 1;
+    }
+    // Both TP=2 ranks must now hold half-width shards of BOTH experts 0 and 1 (and pass CRC32 verification)!
+    for (int e : {0, 1}) {
+        const auto& w1_0 = ws0.get("layers.0.ffn.experts." + std::to_string(e) + ".w1.weight");
+        const auto& w2_1 = ws1.get("layers.0.ffn.experts." + std::to_string(e) + ".w2.weight");
+        if (w1_0.shape[0] != 16 || w1_0.shape[1] != 32 || w2_1.shape[0] != 32 || w2_1.shape[1] != 16) {
+            std::cerr << "FAIL: spark-repack TP=2 sliced expert shape mismatch on expert " << e << "\n";
+            return 1;
+        }
+    }
+    std::cout << "[PASS] test_spark_repack_cli (EP=2 -> TP=2 roundtrip + CRC32 verified)\n";
+    return 0;
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     int rc = 0;
     rc |= test_spke_and_hasher();
     rc |= test_spkw_and_spko_overlay();
     rc |= test_spkw_bounds_and_mxfp8_overlay();
     rc |= test_ep3x_uneven_attn_and_engram_sharding();
+    rc |= test_spark_repack_cli(argc > 1 ? argv[1] : nullptr);
     if (rc == 0) std::cout << "ALL SPKW & ENGRAM TESTS PASSED!\n";
     return rc;
 }

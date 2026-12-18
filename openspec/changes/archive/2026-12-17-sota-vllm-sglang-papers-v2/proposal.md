@@ -20,4 +20,4 @@ To make `spark-lang` stay at the frontier of **intelligence**, **token throughpu
 ## Impact
 
 - Zero regression on hard constraints (`<= 104 GiB/Spark` resident weights, official 1214 numerical parity `cos >= 0.999`, `KL <= 0.02` abliteration guard).
-- Every SOTA adoption is gated by A/B hardware benchmarks on `node0` (`sm_121a`).
+- Every SOTA adoption is gated by A/B hardware benchmarks on `node-0` (`sm_121a`).

@@ -3,9 +3,32 @@
 // Pure C++20 POD binary ABI for .spkw v1, .spko v1, and .spke v1 containers.
 // Zero CUDA / host-runtime dependencies — safe for CPU-only tools (spark-repack, Engram NVMe).
 
+#include <bit>
+#include <cstddef>
 #include <cstdint>
 
 namespace spark {
+
+static_assert(std::endian::native == std::endian::little,
+              "spark-lang binary containers (.spkw/.spko/.spke) require a little-endian host");
+
+// Pure C++20 IEEE 802.3 CRC-32 (polynomial 0xEDB88320, bit-identical to Python zlib.crc32).
+// Stored in header `reserved` fields as `crc ? crc : 1u` so `0` unambiguously denotes legacy v1 files.
+inline uint32_t spk_crc32_update(uint32_t crc, const void* data, size_t len) noexcept {
+    const auto* p = static_cast<const uint8_t*>(data);
+    uint32_t c = ~crc;
+    for (size_t i = 0; i < len; ++i) {
+        c ^= static_cast<uint32_t>(p[i]);
+        for (int b = 0; b < 8; ++b) {
+            c = (c >> 1) ^ (0xEDB88320u & (0u - (c & 1u)));
+        }
+    }
+    return ~c;
+}
+
+inline uint32_t spk_crc32_nonzero(uint32_t crc) noexcept {
+    return crc != 0u ? crc : 1u;
+}
 
 // Unified weight storage dtypes in .spkw v1 and .spko v1.
 enum class TensorDType : uint32_t {

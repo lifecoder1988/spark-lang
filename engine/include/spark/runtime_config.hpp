@@ -40,10 +40,11 @@ struct RuntimeConfig {
     // Multi-rank collectives & RDMA
     bool rdma_fp32 = false;              // SPARK_RDMA_FP32
     size_t rdma_dual_kb = 32;            // SPARK_RDMA_DUAL_KB (>= 4)
+    int ctrl_timeout_sec = 30;           // SPARK_CTRL_TIMEOUT_SEC [0, 86400] (0 = infinite)
 
     // HTTP/SSE OpenAI server (rank 0)
     int max_batch = 4;                   // SPARK_MAX_BATCH [1, 16]
-    int max_conns = 64;                  // SPARK_MAX_CONNS [4, 1024]
+    int max_conns = 160;                 // SPARK_MAX_CONNS [4, 4096] (>= max_queue + probe headroom)
     size_t max_queue = 128;              // SPARK_MAX_QUEUE [4, 4096]
     std::string api_key;                 // SPARK_API_KEY (masked in summary)
 

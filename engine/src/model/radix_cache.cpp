@@ -25,7 +25,8 @@ void RadixPrefixCache::clear() {
 
 std::pair<int, std::shared_ptr<const RadixKVSnapshot>> RadixPrefixCache::match_prefix(
     const std::vector<int32_t>& tokens,
-    bool require_mtp) {
+    bool require_mtp,
+    int mtp_sliding_window) {
     std::lock_guard<std::mutex> lk(mu_);
     if (tokens.size() <= static_cast<size_t>(block_tokens_) || max_bytes_ == 0) {
         ++misses_;
@@ -59,7 +60,9 @@ std::pair<int, std::shared_ptr<const RadixKVSnapshot>> RadixPrefixCache::match_p
         cur->last_access = clock_;
         if (cur->snapshot &&
             cur->snapshot->prefix_len == static_cast<int>(pos) &&
-            (!require_mtp || cur->snapshot->has_mtp_kv)) {
+            (!require_mtp || cur->snapshot->has_mtp_kv ||
+             (mtp_sliding_window > 0 &&
+              static_cast<int>(tokens.size()) - static_cast<int>(pos) >= mtp_sliding_window))) {
             best_node = cur;
             best_len = static_cast<int>(pos);
         }
@@ -141,6 +144,10 @@ void RadixPrefixCache::insert_prefix(const std::vector<int32_t>& tokens, RadixKV
     }
 
     if (cur->snapshot) {
+        if (cur->snapshot->has_mtp_kv && !snap.has_mtp_kv) {
+            cur->last_access = clock_;
+            return;
+        }
         current_bytes_ -= cur->snap_bytes;
     } else {
         ++num_entries_;

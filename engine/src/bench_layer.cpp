@@ -161,11 +161,11 @@ void bench_one_topology(const char* label,
             kernels::launch_moe_decode_w13_swiglu_mxfp4(
                 x_norm.as<__nv_bfloat16>(), d_descs.as<kernels::ExpertWeightDesc>(),
                 d_eids.as<int32_t>(), d_ewts.as<float>(), inter_act.as<__nv_bfloat16>(),
-                0, local_active_experts, topk, D, I, 10.0f, stream);
+                0, local_active_experts, topk, D, I, 10.0f, stream, 1);
             kernels::launch_moe_decode_w2_reduce_mxfp4(
                 inter_act.as<__nv_bfloat16>(), d_descs.as<kernels::ExpertWeightDesc>(),
                 d_eids.as<int32_t>(), y_moe.as<float>(),
-                0, local_active_experts, topk, D, I, stream);
+                0, local_active_experts, topk, D, I, stream, 1);
         }
     };
 
@@ -204,12 +204,12 @@ void bench_one_topology(const char* label,
             kernels::launch_moe_decode_w13_swiglu(
                 x_norm.as<__nv_bfloat16>(), d_descs.as<kernels::ExpertWeightDesc>(),
                 d_eids.as<int32_t>(), d_ewts.as<float>(), inter_act.as<__nv_bfloat16>(),
-                0, local_active_experts, topk, D, I, 10.0f, stream);
+                0, local_active_experts, topk, D, I, 10.0f, stream, 1, bpw_x100);
         } else {
             kernels::launch_moe_decode_w13_swiglu_mxfp4(
                 x_norm.as<__nv_bfloat16>(), d_descs.as<kernels::ExpertWeightDesc>(),
                 d_eids.as<int32_t>(), d_ewts.as<float>(), inter_act.as<__nv_bfloat16>(),
-                0, local_active_experts, topk, D, I, 10.0f, stream);
+                0, local_active_experts, topk, D, I, 10.0f, stream, 1);
         }
     });
     time_op("moe_w2_red  ", [&]() {
@@ -218,12 +218,12 @@ void bench_one_topology(const char* label,
             kernels::launch_moe_decode_w2_reduce(
                 inter_act.as<__nv_bfloat16>(), d_descs.as<kernels::ExpertWeightDesc>(),
                 d_eids.as<int32_t>(), y_moe.as<float>(),
-                0, local_active_experts, topk, D, I, stream);
+                0, local_active_experts, topk, D, I, stream, 1, bpw_x100);
         } else {
             kernels::launch_moe_decode_w2_reduce_mxfp4(
                 inter_act.as<__nv_bfloat16>(), d_descs.as<kernels::ExpertWeightDesc>(),
                 d_eids.as<int32_t>(), y_moe.as<float>(),
-                0, local_active_experts, topk, D, I, stream);
+                0, local_active_experts, topk, D, I, stream, 1);
         }
     });
 
@@ -265,6 +265,7 @@ void bench_one_topology(const char* label,
 
     cudaGraphExecDestroy(graph_exec);
     cudaGraphDestroy(graph);
+    kernels::release_stream_scratch(stream);
     cudaStreamDestroy(stream);
 }
 
@@ -307,6 +308,7 @@ void bench_sm121a_tc_prefill_verify() {
         std::cout << "  M=" << M << " | wq_b MXFP8 [16384x1280]: " << u8 << " us (" << (u8 / M) << " us/tok)"
                   << " | expert MXFP4 [2304x5120]: " << u4 << " us (" << (u4 / M) << " us/tok)\n";
     }
+    kernels::release_stream_scratch(stream);
     cudaStreamDestroy(stream);
 }
 

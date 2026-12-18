@@ -159,6 +159,10 @@ int main(int argc, char** argv) {
             if (ts.size() < 2) throw std::runtime_error("dump-logits requires --tokens with >= 2 token IDs");
             for (const auto& s : ts) (void)parse_int_strict("--tokens", s);
         }
+        if (cmd == "serve" && ((rank_specified && topo.rank == 0) || (world_size_specified && topo.world_size <= 1)) &&
+            tokenizer_path.empty()) {
+            throw std::runtime_error("serve on rank 0 requires --tokenizer <tokenizer.json>");
+        }
         // Validate all SPARK_* environment variables upfront before allocating GPU weights
         spark::RuntimeConfig::reload_from_env();
         if (!expert_topp_specified) {
@@ -211,18 +215,26 @@ int main(int argc, char** argv) {
                        << " comm=" << comm->backend_name() << " " << rcfg.summary());
 
         spark::DeepSeekV41Model model(store, comm);
-        if (expert_topp > 0.0f && expert_topp < 1.0f) {
+        if (expert_topp_specified) {
+            model.set_default_expert_topp(expert_topp);
             model.set_expert_topp(expert_topp);
         }
         if (!engram_csv.empty()) {
             model.attach_engram_tables(split_csv(engram_csv));
         }
+        // Verify cross-rank parity of runtime features (--engram, --overlay, --vision-spkw, --expert-topp)
+        spark::verify_cluster_consistency(*comm, model.runtime_feature_hash());
 
         if (cmd == "dump-logits") {
             if (out_path.empty()) throw std::runtime_error("dump-logits requires --out <path>");
             std::vector<int32_t> toks;
-            for (const auto& s : split_csv(tokens_csv)) toks.push_back(std::stoi(s));
+            for (const auto& s : split_csv(tokens_csv)) toks.push_back(parse_int_strict("--tokens", s));
             if (toks.size() < 2) throw std::runtime_error("dump-logits requires >= 2 tokens");
+            if (static_cast<int>(toks.size()) > model.config().runtime_max_seq_len) {
+                throw std::runtime_error("dump-logits token count (" + std::to_string(toks.size()) +
+                                         ") exceeds model runtime_max_seq_len (" +
+                                         std::to_string(model.config().runtime_max_seq_len) + ")");
+            }
             model.reset_kv_cache();
             std::vector<int32_t> prefill(toks.begin(), toks.end() - 1);
             model.forward_logits(prefill, 0);
@@ -293,6 +305,9 @@ int main(int argc, char** argv) {
                 throw std::runtime_error("Failed to load tokenizer: " + tokenizer_path);
             }
             if (comm->rank() == 0) {
+                if (tokenizer_path.empty() || !tok.is_loaded()) {
+                    throw std::runtime_error("serve on rank 0 requires a valid --tokenizer <tokenizer.json>");
+                }
                 spark::OpenAIServer srv(model, tok, comm, model_name);
                 srv.serve(host, port);
             } else {

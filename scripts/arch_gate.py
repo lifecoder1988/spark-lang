@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Automated Architecture & Dependency Hard Gate for spark-lang.
 
-Enforces the 7 hard architectural invariants documented in:
+Enforces the 8 hard architectural and repository invariants documented in:
   - docs/adr/0005-layered-architecture-and-hard-gates.md
   - docs/engineering/constraints.md
 
@@ -21,6 +21,14 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 
+APP_ENTRYPOINTS = {
+    "engine/src/main.cpp",
+    "engine/src/bench_runner.hpp",
+    "engine/src/bench_runner.cpp",
+    "engine/src/bench_rdma.cpp",
+    "engine/src/bench_layer.cpp",
+}
+
 
 def _rel(p: Path | str) -> str:
     return os.path.relpath(str(p), str(ROOT)).replace("\\", "/")
@@ -28,60 +36,87 @@ def _rel(p: Path | str) -> str:
 
 def _mod_of(rel_or_inc: str) -> str:
     p = rel_or_inc.replace("\\", "/")
-    if "spkw_abi.hpp" in p:
+    if p in APP_ENTRYPOINTS:
+        return "app"
+    if p.endswith("spkw_abi.hpp"):
         return "abi"
-    if "spkw_format" in p:
+    if "spkw_format." in p:
         return "storage"
-    if "kernels_elem" in p or "elem_kernels" in p:
+    if "kernels_elem.cuh" in p or "elem_kernels.cu" in p:
         return "kernels_elem"
+    if p.endswith("memory.hpp") or p.endswith("exl3_codebook.cuh") or p.endswith("pdl.cuh"):
+        return "cuda_base"
     if any(
-        k in p
+        p.endswith(k)
         for k in (
-            "runtime_config",
+            "runtime_config.hpp",
+            "runtime_config.cpp",
             "config.hpp",
             "config.cpp",
             "log.hpp",
-            "json_lite",
-            "memory.hpp",
-            "exl3_codebook",
-            "exl3_quant_capi",
+            "json_lite.hpp",
+            "exl3_quant_capi.h",
         )
     ):
         return "base"
-    if "/comm/" in p or p.endswith("comm.hpp") or "comm_internal.hpp" in p:
+    if p.endswith("radix_cache.hpp") or p.endswith("radix_cache.cpp"):
+        return "radix_cache"
+    if "/comm/" in p or p.endswith("comm.hpp") or p.endswith("comm_internal.hpp"):
         return "comm"
     if "/engram/" in p or p.endswith("engram.hpp"):
         return "engram"
-    if "/kernels/" in p or "kernels.cuh" in p or "pdl.cuh" in p or "device_primitives.cuh" in p or "_internal.cuh" in p:
+    if (
+        "/kernels/" in p
+        or p.endswith("kernels.cuh")
+        or p.endswith("device_primitives.cuh")
+        or p.endswith("_internal.cuh")
+    ):
         return "kernels"
-    if "/model/" in p or p.endswith("model.hpp") or p.endswith("vision.hpp") or p.endswith("radix_cache.hpp"):
+    if "/model/" in p or p.endswith("model.hpp") or p.endswith("vision.hpp"):
         return "model"
-    if any(k in p for k in ("tokenizer.", "tool_parser.", "constrained_decoder.")):
+    if any(p.endswith(k) for k in ("tokenizer.hpp", "tokenizer.cpp", "tool_parser.hpp", "tool_parser.cpp", "constrained_decoder.hpp", "constrained_decoder.cpp")):
         return "tokenizer_tools"
-    if "cluster_control." in p:
+    if p.endswith("cluster_control.hpp") or p.endswith("cluster_control.cpp"):
         return "cluster_control"
-    if p.endswith("server.hpp") or "http_" in p:
+    if p.endswith("server.hpp") or "http_codec." in p or "http_server." in p:
         return "http_server"
-    if "quantizer/" in p:
+    if "/quantizer/" in p:
         return "quantizer"
-    return "app"
+    return "unknown"
+
+
+def _resolve_repo_header(including_rel: str, inc: str) -> str | None:
+    inc_norm = inc.replace("\\", "/")
+    candidates = [
+        ROOT / "engine/include" / inc_norm,
+        (ROOT / including_rel).parent / inc_norm,
+        ROOT / "engine/src" / inc_norm,
+    ]
+    for c in candidates:
+        if c.is_file():
+            return _rel(c.resolve())
+    if inc_norm.startswith("spark/"):
+        return f"engine/include/{inc_norm}"
+    return None
 
 
 def gate1_cpp_module_dag() -> list[str]:
     """Gate 1: C++ module dependency graph must be strictly acyclic and obey allowed layer edges."""
     allowed: dict[str, set[str]] = {
         "abi": set(),
-        "base": set(),
-        "kernels_elem": set(),
+        "base": {"abi"},
+        "cuda_base": {"abi", "base"},
+        "radix_cache": {"base"},
+        "kernels_elem": {"base", "cuda_base"},
         "engram": {"abi", "base"},
         "tokenizer_tools": {"base"},
-        "storage": {"abi", "base"},
-        "comm": {"base", "kernels_elem"},
-        "kernels": {"base", "kernels_elem", "storage"},
-        "model": {"base", "storage", "comm", "engram", "kernels"},
-        "cluster_control": {"base", "comm", "model"},
-        "http_server": {"base", "comm", "model", "tokenizer_tools", "cluster_control"},
-        "quantizer": {"base"},
+        "storage": {"abi", "base", "cuda_base"},
+        "comm": {"base", "cuda_base", "kernels_elem"},
+        "kernels": {"abi", "base", "cuda_base", "kernels_elem", "storage"},
+        "quantizer": {"base", "cuda_base"},
+        "model": {"abi", "base", "cuda_base", "radix_cache", "storage", "comm", "engram", "kernels"},
+        "cluster_control": {"base", "cuda_base", "comm", "model"},
+        "http_server": {"base", "cuda_base", "radix_cache", "comm", "model", "tokenizer_tools", "cluster_control"},
     }
 
     patterns = [
@@ -90,6 +125,7 @@ def gate1_cpp_module_dag() -> list[str]:
         "engine/src/**/*.cu",
         "engine/src/**/*.cuh",
         "engine/src/**/*.hpp",
+        "engine/src/**/*.h",
     ]
     files: list[str] = []
     for pat in patterns:
@@ -97,26 +133,46 @@ def gate1_cpp_module_dag() -> list[str]:
 
     edges: dict[str, set[str]] = defaultdict(set)
     errors: list[str] = []
+    inc_re = re.compile(r'^\s*#include\s+([<"])([^">]+)[">]')
 
     for f in sorted(set(files)):
+        if os.path.isdir(f):
+            continue
         rel = _rel(f)
         u = _mod_of(rel)
+        if u == "unknown":
+            errors.append(f"{rel}: unclassified engine source/header (register its layer in scripts/arch_gate.py)")
+            continue
         if u == "app":
             continue
-        with open(f, "r", encoding="utf-8", errors="ignore") as fh:
+        with open(f, encoding="utf-8", errors="ignore") as fh:
             for lineno, line in enumerate(fh, 1):
-                m = re.match(r'^\s*#include\s+"([^"]+)"', line)
+                m = inc_re.match(line)
                 if not m:
                     continue
-                inc = m.group(1)
-                v = _mod_of(inc)
-                if v == u or v == "app":
+                delim, inc = m.group(1), m.group(2)
+                resolved = _resolve_repo_header(rel, inc)
+                if resolved is None:
+                    # System/external angle-bracket header
+                    if delim == '"':
+                        v = _mod_of(inc)
+                        if v == "unknown":
+                            errors.append(f'{rel}:{lineno}: unresolved local include "{inc}"')
+                    continue
+                v = _mod_of(resolved)
+                if v == "unknown":
+                    errors.append(f"{rel}:{lineno}: include `{inc}` resolved to unclassified `{resolved}`")
+                    continue
+                if v == u:
+                    continue
+                if v == "app":
+                    errors.append(f"{rel}:{lineno}: library module `{u}` must not include app file `{resolved}`")
                     continue
                 edges[u].add(v)
                 if v not in allowed.get(u, set()):
-                    errors.append(f"{rel}:{lineno}: forbidden layer edge `{u} -> {v}` via `#include \"{inc}\"`")
+                    close_delim = ">" if delim == "<" else '"'
+                    errors.append(f"{rel}:{lineno}: forbidden layer edge `{u} -> {v}` via `#include {delim}{inc}{close_delim}`")
 
-    # Cycle detection via 3-color DFS
     color: dict[str, int] = {}
 
     def dfs(node: str, stack: list[str]) -> None:
@@ -138,8 +194,15 @@ def gate1_cpp_module_dag() -> list[str]:
 
 
 def gate2_pure_cpu_zero_cuda() -> list[str]:
-    """Gate 2: Pure-CPU spark_base files and standalone repacker must never include CUDA or memory.hpp."""
-    pure_cpu_files = [
+    """Gate 2: All spark_base sources (parsed from CMakeLists.txt), transitive headers, and repacker must have zero CUDA."""
+    errors: list[str] = []
+    cm_path = ROOT / "engine/CMakeLists.txt"
+    cm_txt = cm_path.read_text(encoding="utf-8")
+    m = re.search(r"add_library\s*\(\s*spark_base\s+STATIC\s+([^)]+)\)", cm_txt, re.S)
+    if not m:
+        return ["engine/CMakeLists.txt: could not locate `add_library(spark_base STATIC ...)`"]
+
+    seeds: list[str] = [
         "engine/include/spark/spkw_abi.hpp",
         "engine/include/spark/config.hpp",
         "engine/include/spark/log.hpp",
@@ -150,27 +213,51 @@ def gate2_pure_cpu_zero_cuda() -> list[str]:
         "engine/include/spark/tokenizer.hpp",
         "engine/include/spark/tool_parser.hpp",
         "engine/include/spark/constrained_decoder.hpp",
-        "engine/src/config.cpp",
-        "engine/src/runtime_config.cpp",
-        "engine/src/engram/engram.cpp",
-        "engine/src/model/radix_cache.cpp",
-        "engine/src/server/tokenizer.cpp",
-        "engine/src/server/tool_parser.cpp",
-        "engine/src/server/constrained_decoder.cpp",
+        "engine/include/spark/exl3_quant_capi.h",
         "tools/quantizer/repack_ep_to_tp.cpp",
     ]
-    forbidden_re = re.compile(r'^\s*#include\s+[<"](cuda[^">]*|spark/memory\.hpp|spark/spkw_format\.hpp|spark/model\.hpp|spark/server\.hpp)[">]')
-    errors: list[str] = []
-    for rel in pure_cpu_files:
+    for tok in m.group(1).split():
+        tok = tok.strip()
+        if tok and not tok.startswith("#"):
+            seeds.append(f"engine/{tok}")
+
+    forbidden_re = re.compile(
+        r"^(?:"
+        r"cuda.*|nvfunctional|mma\.h|cooperative_groups.*|"
+        r".*\.cuh|"
+        r"spark/(?:memory|spkw_format|model|vision|server|comm|cluster_control)\.hpp"
+        r")$"
+    )
+    inc_re = re.compile(r'^\s*#include\s+[<"]([^">]+)[">]')
+
+    visited: set[str] = set()
+    queue: list[str] = list(dict.fromkeys(seeds))
+    while queue:
+        rel = queue.pop(0)
+        if rel in visited:
+            continue
+        visited.add(rel)
         fp = ROOT / rel
         if not fp.exists():
             errors.append(f"missing expected pure-CPU file: {rel}")
             continue
-        with open(fp, "r", encoding="utf-8") as fh:
+        with open(fp, encoding="utf-8") as fh:
             for lineno, line in enumerate(fh, 1):
-                m = forbidden_re.match(line)
-                if m:
-                    errors.append(f"{rel}:{lineno}: pure-CPU file includes forbidden CUDA/upper-layer header `{m.group(1)}`")
+                im = inc_re.match(line)
+                if not im:
+                    continue
+                inc = im.group(1).replace("\\", "/")
+                if forbidden_re.match(inc):
+                    errors.append(f"{rel}:{lineno}: pure-CPU file includes forbidden CUDA/upper-layer header `{inc}`")
+                    continue
+                resolved = _resolve_repo_header(rel, inc)
+                if resolved is not None:
+                    if forbidden_re.match(resolved) or resolved.endswith(".cuh"):
+                        errors.append(
+                            f"{rel}:{lineno}: pure-CPU file transitively includes forbidden header `{resolved}`"
+                        )
+                    elif resolved not in visited:
+                        queue.append(resolved)
     return errors
 
 
@@ -193,7 +280,7 @@ def gate3_single_getenv_entrypoint() -> list[str]:
         rel = _rel(f)
         if rel == allowed_file:
             continue
-        with open(f, "r", encoding="utf-8", errors="ignore") as fh:
+        with open(f, encoding="utf-8", errors="ignore") as fh:
             for lineno, line in enumerate(fh, 1):
                 code = line.split("//", 1)[0]
                 if getenv_re.search(code):
@@ -201,29 +288,107 @@ def gate3_single_getenv_entrypoint() -> list[str]:
     return errors
 
 
+def _cpp_struct_to_pack_tokens(abi_txt: str, struct_name: str) -> list[str] | None:
+    m = re.search(rf"struct\s+{struct_name}\s*\{{([^}}]+)\}};", abi_txt, re.S)
+    if not m:
+        return None
+    type_map = {
+        "char": "s",
+        "uint32_t": "I",
+        "int32_t": "i",
+        "uint64_t": "Q",
+        "int64_t": "q",
+    }
+    tokens: list[str] = []
+    for raw_line in m.group(1).splitlines():
+        line = raw_line.split("//", 1)[0].strip()
+        if not line:
+            continue
+        fm = re.match(r"^(\w+)\s+\w+(?:\[(\d+)\])?\s*;$", line)
+        if not fm:
+            return None
+        ctype, arr_n = fm.group(1), fm.group(2)
+        code = type_map.get(ctype)
+        if code is None:
+            return None
+        cnt = int(arr_n) if arr_n else 1
+        if code == "s":
+            tokens.append(f"{cnt}s")
+        else:
+            tokens.extend([code] * cnt)
+    return tokens
+
+
+def _expand_py_fmt_tokens(fmt: str) -> list[str]:
+    if not fmt.startswith("<"):
+        return [fmt]
+    tokens: list[str] = []
+    for m in re.finditer(r"(\d*)([a-zA-Z])", fmt[1:]):
+        cnt_s, code = m.group(1), m.group(2)
+        cnt = int(cnt_s) if cnt_s else 1
+        if code == "s":
+            tokens.append(f"{cnt}s")
+        else:
+            tokens.extend([code] * cnt)
+    return tokens
+
+
+def _parse_cpp_enum(txt: str, enum_name: str) -> dict[str, int]:
+    m = re.search(rf"enum\s+class\s+{enum_name}\s*(?::\s*\w+)?\s*\{{([^}}]+)\}}", txt, re.S)
+    if not m:
+        return {}
+    out: dict[str, int] = {}
+    for raw in m.group(1).splitlines():
+        line = raw.split("//", 1)[0].strip().rstrip(",")
+        if not line:
+            continue
+        em = re.match(r"^(\w+)\s*=\s*(\d+)$", line)
+        if em:
+            out[em.group(1)] = int(em.group(2))
+    return out
+
+
+def _parse_py_int_enum(py_txt: str, class_name: str) -> dict[str, int]:
+    tree = ast.parse(py_txt)
+    out: dict[str, int] = {}
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef) and node.name == class_name:
+            for stmt in node.body:
+                if (
+                    isinstance(stmt, ast.Assign)
+                    and len(stmt.targets) == 1
+                    and isinstance(stmt.targets[0], ast.Name)
+                    and isinstance(stmt.value, ast.Constant)
+                    and isinstance(stmt.value.value, int)
+                ):
+                    out[stmt.targets[0].id] = int(stmt.value.value)
+    return out
+
+
 def gate4_single_source_abi() -> list[str]:
-    """Gate 4: Binary container structs (.spkw/.spko/.spke) and libspark_quant C-ABI have single sources of truth."""
+    """Gate 4: Binary container structs/enums (.spkw/.spko/.spke) and libspark_quant C-ABI match field-for-field."""
     errors: list[str] = []
 
-    # 4a: Struct definitions only in spkw_abi.hpp
     struct_re = re.compile(r"^\s*struct\s+(SpkwHeader|SpkwTensorEntry|SpkoHeader|SpkeHeader)\s*\{")
-    scan_files = (
-        glob.glob(str(ROOT / "engine/**/*.[ch]*"), recursive=True)
-        + glob.glob(str(ROOT / "tools/**/*.[ch]*"), recursive=True)
+    scan_files = glob.glob(str(ROOT / "engine/**/*.[ch]*"), recursive=True) + glob.glob(
+        str(ROOT / "tools/**/*.[ch]*"), recursive=True
     )
     for f in sorted(set(scan_files)):
         rel = _rel(f)
         if rel == "engine/include/spark/spkw_abi.hpp":
             continue
-        with open(f, "r", encoding="utf-8", errors="ignore") as fh:
+        with open(f, encoding="utf-8", errors="ignore") as fh:
             for lineno, line in enumerate(fh, 1):
                 m = struct_re.match(line)
                 if m:
-                    errors.append(f"{rel}:{lineno}: duplicated binary ABI struct `{m.group(1)}` (must include spark/spkw_abi.hpp)")
+                    errors.append(
+                        f"{rel}:{lineno}: duplicated binary ABI struct `{m.group(1)}` (must include spark/spkw_abi.hpp)"
+                    )
 
-    # 4b: Cross-check C++ static_assert sizes vs Python struct.calcsize in tools/common/spkw_io.py
     abi_txt = (ROOT / "engine/include/spark/spkw_abi.hpp").read_text(encoding="utf-8")
+    cfg_txt = (ROOT / "engine/include/spark/config.hpp").read_text(encoding="utf-8")
     py_txt = (ROOT / "tools/common/spkw_io.py").read_text(encoding="utf-8")
+
     cpp_sizes = {
         m.group(1): int(m.group(2))
         for m in re.finditer(r"static_assert\(sizeof\((\w+)\)\s*==\s*(\d+)", abi_txt)
@@ -245,34 +410,61 @@ def gate4_single_source_abi() -> list[str]:
         if py_name not in py_fmts:
             errors.append(f"tools/common/spkw_io.py missing {py_name}")
             continue
-        py_sz = struct.calcsize(py_fmts[py_name])
+        py_fmt = py_fmts[py_name]
+        if not py_fmt.startswith("<"):
+            errors.append(f"tools/common/spkw_io.py {py_name} must force little-endian `<` prefix, got `{py_fmt}`")
+        py_sz = struct.calcsize(py_fmt)
         if cpp_sizes[cpp_name] != py_sz:
+            errors.append(f"ABI size drift: C++ sizeof({cpp_name})={cpp_sizes[cpp_name]} vs Python {py_name}={py_sz}")
+        cpp_tokens = _cpp_struct_to_pack_tokens(abi_txt, cpp_name)
+        py_tokens = _expand_py_fmt_tokens(py_fmt)
+        if cpp_tokens is None:
+            errors.append(f"spkw_abi.hpp: failed to parse exact field layout of `{cpp_name}`")
+        elif cpp_tokens != py_tokens:
             errors.append(
-                f"ABI size drift: C++ sizeof({cpp_name})={cpp_sizes[cpp_name]} vs Python {py_name}={py_sz}"
+                f"ABI field-type drift on {cpp_name}: C++ fields={cpp_tokens} vs Python {py_name}={py_tokens}"
             )
 
-    # 4c: No hand-written extern "C" spark_exl3_quantize_* outside exl3_quant_capi.h / exl3_cuda_quant.cu
+    cpp_dtypes = _parse_cpp_enum(abi_txt, "TensorDType")
+    py_dtypes = _parse_py_int_enum(py_txt, "TensorDType")
+    if not cpp_dtypes or cpp_dtypes != py_dtypes:
+        errors.append(f"TensorDType enum drift: C++={cpp_dtypes} vs Python={py_dtypes}")
+
+    cpp_pmodes = _parse_cpp_enum(cfg_txt, "ParallelMode")
+    py_pmodes = _parse_py_int_enum(py_txt, "ParallelMode")
+    if not cpp_pmodes or cpp_pmodes != py_pmodes:
+        errors.append(f"ParallelMode enum drift: C++={cpp_pmodes} vs Python={py_pmodes}")
+
     capi_re = re.compile(r'extern\s+"C"\s+.*spark_exl3_quantize_')
     for f in sorted(set(scan_files)):
         rel = _rel(f)
         if rel in ("engine/include/spark/exl3_quant_capi.h", "engine/src/quantizer/exl3_cuda_quant.cu"):
             continue
-        with open(f, "r", encoding="utf-8", errors="ignore") as fh:
+        with open(f, encoding="utf-8", errors="ignore") as fh:
             for lineno, line in enumerate(fh, 1):
                 if capi_re.search(line):
-                    errors.append(f"{rel}:{lineno}: hand-written extern \"C\" declaration (must include spark/exl3_quant_capi.h)")
+                    errors.append(
+                        f'{rel}:{lineno}: hand-written extern "C" declaration (must include spark/exl3_quant_capi.h)'
+                    )
 
     return errors
 
 
 def gate5_no_fast_math() -> list[str]:
-    """Gate 5: Never enable global --use_fast_math / -ffast-math (breaks eps=1e-20 & FP64 RoPE parity)."""
+    """Gate 5: Never enable fast-math / FTZ / approx-div flags (breaks eps=1e-20 & FP64 RoPE parity)."""
     errors: list[str] = []
-    bad_re = re.compile(r"(--use_fast_math|-use_fast_math|-ffast-math)")
-    for rel in ("engine/CMakeLists.txt", "engine/CMakePresets.json"):
-        fp = ROOT / rel
+    bad_re = re.compile(
+        r"(--use_fast_math|-use_fast_math|-ffast-math|-Ofast\b|--ftz\s*=\s*true|--prec-div\s*=\s*false|--prec-sqrt\s*=\s*false)"
+    )
+    targets = [
+        ROOT / "engine/CMakeLists.txt",
+        ROOT / "engine/CMakePresets.json",
+        *[Path(p) for p in sorted(glob.glob(str(ROOT / "scripts/*.sh")))],
+    ]
+    for fp in targets:
         if not fp.exists():
             continue
+        rel = _rel(fp)
         for lineno, line in enumerate(fp.read_text(encoding="utf-8").splitlines(), 1):
             code = line.split("#", 1)[0]
             if bad_re.search(code):
@@ -280,8 +472,20 @@ def gate5_no_fast_math() -> list[str]:
     return errors
 
 
+def _is_sys_path_mut(call: ast.Call, names: set[str]) -> bool:
+    fn = call.func
+    return (
+        isinstance(fn, ast.Attribute)
+        and fn.attr in names
+        and isinstance(fn.value, ast.Attribute)
+        and fn.value.attr == "path"
+        and isinstance(fn.value.value, ast.Name)
+        and fn.value.value.id == "sys"
+    )
+
+
 def gate6_python_domain_isolation() -> list[str]:
-    """Gate 6: tools/abliterate must not import tools.quantizer; no unguarded global sys.path.insert in tools/."""
+    """Gate 6: tools/abliterate must not import tools.quantizer; AST-verified cleanup on any sys.path mutation."""
     errors: list[str] = []
     for f in sorted(glob.glob(str(ROOT / "tools/abliterate/*.py"))):
         rel = _rel(f)
@@ -292,20 +496,51 @@ def gate6_python_domain_isolation() -> list[str]:
             elif isinstance(node, ast.Import):
                 for alias in node.names:
                     if alias.name.startswith("tools.quantizer"):
-                        errors.append(f"{rel}:{node.lineno}: abliterate imports `{alias.name}` (use `tools.common.*` instead)")
+                        errors.append(
+                            f"{rel}:{node.lineno}: abliterate imports `{alias.name}` (use `tools.common.*` instead)"
+                        )
 
     for f in sorted(glob.glob(str(ROOT / "tools/**/*.py"), recursive=True)):
         rel = _rel(f)
         if "/tests/" in rel:
             continue
-        txt = Path(f).read_text(encoding="utf-8")
-        if "sys.path.insert" in txt and "sys.path.remove" not in txt:
-            errors.append(f"{rel}: permanent sys.path.insert without matching cleanup (use importlib + try/finally)")
+        tree = ast.parse(Path(f).read_text(encoding="utf-8"), filename=rel)
+        all_muts: list[ast.Call] = [
+            n for n in ast.walk(tree) if isinstance(n, ast.Call) and _is_sys_path_mut(n, {"insert", "append"})
+        ]
+        if not all_muts:
+            continue
+        guarded_muts: set[int] = set()
+        for parent in ast.walk(tree):
+            for field_val in ast.iter_fields(parent):
+                stmts = field_val[1]
+                if not isinstance(stmts, list) or not all(isinstance(x, ast.stmt) for x in stmts):
+                    continue
+                for idx, stmt in enumerate(stmts):
+                    if isinstance(stmt, ast.Try) and stmt.finalbody:
+                        has_cleanup = any(
+                            isinstance(sub, ast.Call) and _is_sys_path_mut(sub, {"remove", "pop"})
+                            for fstmt in stmt.finalbody
+                            for sub in ast.walk(fstmt)
+                        )
+                        if has_cleanup:
+                            scope_stmts = list(stmt.body)
+                            if idx > 0:
+                                scope_stmts.append(stmts[idx - 1])
+                            for s in scope_stmts:
+                                for sub in ast.walk(s):
+                                    if isinstance(sub, ast.Call) and _is_sys_path_mut(sub, {"insert", "append"}):
+                                        guarded_muts.add(id(sub))
+        for call in all_muts:
+            if id(call) not in guarded_muts:
+                errors.append(
+                    f"{rel}:{call.lineno}: sys.path.{call.func.attr}() outside try...finally sys.path cleanup"  # type: ignore[attr-defined]
+                )
     return errors
 
 
 def gate7_cmake_layered_targets() -> list[str]:
-    """Gate 7: engine/CMakeLists.txt must enforce 7 layered static libraries and keep IBVERBS/ZLIB private."""
+    """Gate 7: engine/CMakeLists.txt must enforce 7 layered static libraries and keep IBVERBS/ZLIB strictly PRIVATE."""
     errors: list[str] = []
     cm = (ROOT / "engine/CMakeLists.txt").read_text(encoding="utf-8")
     if re.search(r"add_library\s*\(\s*spark_core\b", cm):
@@ -324,10 +559,80 @@ def gate7_cmake_layered_targets() -> list[str]:
         if not re.search(rf"add_library\s*\(\s*{lib}\s+STATIC", cm):
             errors.append(f"engine/CMakeLists.txt: missing required layered static library `{lib}`")
 
-    if re.search(r"target_link_libraries\s*\([^)]*PUBLIC[^)]*IBVERBS_LIBRARY", cm, re.S):
-        errors.append("engine/CMakeLists.txt: IBVERBS_LIBRARY must be PRIVATE to spark_comm, not PUBLIC")
-    if re.search(r"target_link_libraries\s*\([^)]*PUBLIC[^)]*ZLIB::ZLIB", cm, re.S):
-        errors.append("engine/CMakeLists.txt: ZLIB::ZLIB must be PRIVATE to spark_model, not PUBLIC")
+    if re.search(r"target_link_libraries\s*\([^)]*(?:PUBLIC|INTERFACE)[^)]*IBVERBS_LIBRARY", cm, re.S):
+        errors.append("engine/CMakeLists.txt: IBVERBS_LIBRARY must be PRIVATE to spark_comm, not PUBLIC/INTERFACE")
+    if re.search(r"target_link_libraries\s*\([^)]*(?:PUBLIC|INTERFACE)[^)]*ZLIB::ZLIB", cm, re.S):
+        errors.append("engine/CMakeLists.txt: ZLIB::ZLIB must be PRIVATE to spark_model, not PUBLIC/INTERFACE")
+
+    return errors
+
+
+def gate8_public_repo_sanitization() -> list[str]:
+    """Gate 8: Zero private LAN IPv4s (192.168.*.*) or internal cluster hostnames in public repository files."""
+    errors: list[str] = []
+    # Constructed without literal self-match so arch_gate.py scans itself cleanly too.
+    lan_ip_re = re.compile(r"\b192\.168\.\d{1,3}\.\d{1,3}\b")
+    host_re = re.compile(r"\bspark" + r"(?:50|244|85)\b", re.I)
+
+    scan_roots = [
+        "README.md",
+        "AGENTS.md",
+        "pyproject.toml",
+        ".claude/skills/spark-lang-dev",
+        "engine",
+        "tools",
+        "scripts",
+        "web",
+        "docs",
+        "openspec",
+    ]
+    skip_dirs = {"build", "__pycache__", ".pytest_cache", ".ruff_cache", ".venv", ".ckpt_cache"}
+    text_exts = {
+        ".md",
+        ".txt",
+        ".py",
+        ".sh",
+        ".cpp",
+        ".hpp",
+        ".h",
+        ".cu",
+        ".cuh",
+        ".json",
+        ".yaml",
+        ".yml",
+        ".toml",
+        ".html",
+        ".js",
+        ".css",
+        ".cmake",
+    }
+
+    candidates: list[Path] = []
+    for item in scan_roots:
+        p = ROOT / item
+        if p.is_file():
+            candidates.append(p)
+        elif p.is_dir():
+            for dirpath, dirnames, filenames in os.walk(p):
+                dirnames[:] = [d for d in dirnames if d not in skip_dirs]
+                for fn in filenames:
+                    fp = Path(dirpath) / fn
+                    if fp.suffix.lower() in text_exts or fn == "CMakeLists.txt":
+                        candidates.append(fp)
+
+    for fp in sorted(set(candidates)):
+        rel = _rel(fp)
+        try:
+            lines = fp.read_text(encoding="utf-8").splitlines()
+        except UnicodeDecodeError:
+            continue
+        for lineno, line in enumerate(lines, 1):
+            m_ip = lan_ip_re.search(line)
+            if m_ip:
+                errors.append(f"{rel}:{lineno}: private LAN IP `{m_ip.group(0)}` forbidden in public repo")
+            m_host = host_re.search(line)
+            if m_host:
+                errors.append(f"{rel}:{lineno}: internal hostname `{m_host.group(0)}` forbidden in public repo")
 
     return errors
 
@@ -338,9 +643,10 @@ def main() -> int:
         ("Gate 2: Pure-CPU Zero-CUDA Isolation", gate2_pure_cpu_zero_cuda),
         ("Gate 3: Single std::getenv() Entry Point", gate3_single_getenv_entrypoint),
         ("Gate 4: Single-Source Binary ABI & C-ABI", gate4_single_source_abi),
-        ("Gate 5: No Global --use_fast_math", gate5_no_fast_math),
+        ("Gate 5: No Fast-Math / FTZ Flags", gate5_no_fast_math),
         ("Gate 6: Python Tools Domain Isolation", gate6_python_domain_isolation),
         ("Gate 7: CMake 7-Layer Static Library DAG", gate7_cmake_layered_targets),
+        ("Gate 8: Public Repo Sanitization (No LAN IPs/Hosts)", gate8_public_repo_sanitization),
     ]
 
     total_errors = 0
@@ -357,7 +663,7 @@ def main() -> int:
     if total_errors > 0:
         print(f"\nArchitecture Hard Gate FAILED ({total_errors} violation(s)).")
         return 1
-    print("\nAll 7 Architecture Hard Gates PASSED.")
+    print(f"\nAll {len(gates)} Architecture Hard Gates PASSED.")
     return 0
 
 

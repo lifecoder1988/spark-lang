@@ -30,4 +30,4 @@ applies_to:
 
 ## 工程治理
 
-- **规范与测试**：OpenSpec 基线规格 + CTest + Pytest + GitHub Actions CI
+- **规范与测试**：OpenSpec 基线规格 + 8 项架构与依赖硬门禁（`scripts/arch_gate.py`） + CTest + Pytest + GitHub Actions CI

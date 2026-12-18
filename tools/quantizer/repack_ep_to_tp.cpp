@@ -3,7 +3,7 @@
 // along the intermediate dimension (2304 -> 1152), eliminating 100% of EP=2 load-imbalance skew!
 //
 // Usage:
-//   g++ -O3 -std=c++20 -pthread tools/quantizer/repack_ep_to_tp.cpp -o /tmp/repack_ep_to_tp
+//   g++ -O3 -std=c++20 -pthread -Iengine/include tools/quantizer/repack_ep_to_tp.cpp -o /tmp/repack_ep_to_tp
 //   /tmp/repack_ep_to_tp --in0 rank0-ws2.spkw --in1 rank1-ws2.spkw
 //                        --out0 rank0-tp2-ws2.spkw --out1 tcp:10.0.0.2:29600
 //
@@ -12,8 +12,8 @@
 
 #include "spark/spkw_abi.hpp"
 
-#include <arpa/inet.h>
 #include <fcntl.h>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
@@ -21,6 +21,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
@@ -28,7 +29,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
-#include <regex>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -44,9 +44,33 @@ using spark::SpkwTensorEntry;
 constexpr uint32_t EXL3_TRELLIS = static_cast<uint32_t>(spark::TensorDType::EXL3_TRELLIS);
 constexpr uint32_t MXFP4_UE8M0 = static_cast<uint32_t>(spark::TensorDType::MXFP4_UE8M0);
 
+int parse_valid_tcp_port(const std::string& port_str) {
+    if (port_str.empty()) {
+        throw std::runtime_error("Empty TCP port");
+    }
+    for (unsigned char ch : port_str) {
+        if (!std::isdigit(ch)) {
+            throw std::runtime_error("Invalid TCP port (non-digit): " + port_str);
+        }
+    }
+    long long port = 0;
+    try {
+        port = std::stoll(port_str);
+    } catch (...) {
+        throw std::runtime_error("Invalid TCP port: " + port_str);
+    }
+    if (port < 1 || port > 65535) {
+        throw std::runtime_error("TCP port out of range [1, 65535]: " + port_str);
+    }
+    return static_cast<int>(port);
+}
+
 struct SeqWriter {
     int fd = -1;
     bool is_sock = false;
+    bool finished = false;
+    std::string final_path;
+    std::string tmp_path;
     std::vector<uint8_t> buf;
     size_t pos = 0;
     uint64_t total_written = 0;
@@ -59,40 +83,73 @@ struct SeqWriter {
             auto col = hp.rfind(':');
             if (col == std::string::npos) throw std::runtime_error("Bad tcp spec: " + spec);
             std::string host = hp.substr(0, col);
-            int port = std::stoi(hp.substr(col + 1));
-            fd = ::socket(AF_INET, SOCK_STREAM, 0);
-            if (fd < 0) throw std::runtime_error("socket() failed");
-            int one = 1;
-            int sndbuf = 16 * 1024 * 1024;
-            setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-            setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
-            sockaddr_in addr{};
-            addr.sin_family = AF_INET;
-            addr.sin_port = htons(static_cast<uint16_t>(port));
-            if (inet_pton(AF_INET, host.c_str(), &addr.sin_addr) != 1) {
-                ::close(fd);
-                fd = -1;
-                throw std::runtime_error("Invalid IP: " + host);
+            std::string port_str = hp.substr(col + 1);
+            if (host.size() >= 2 && host.front() == '[' && host.back() == ']') {
+                host = host.substr(1, host.size() - 2);
             }
-            if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
-                ::close(fd);
-                fd = -1;
-                throw std::runtime_error("connect() failed to " + hp);
+            if (host.empty()) throw std::runtime_error("Empty host in tcp spec: " + spec);
+            (void)parse_valid_tcp_port(port_str);
+
+            addrinfo hints{};
+            hints.ai_family = AF_UNSPEC;
+            hints.ai_socktype = SOCK_STREAM;
+            addrinfo* res = nullptr;
+            int gai_rc = ::getaddrinfo(host.c_str(), port_str.c_str(), &hints, &res);
+            if (gai_rc != 0 || res == nullptr) {
+                throw std::runtime_error("getaddrinfo() failed for " + hp + ": " + ::gai_strerror(gai_rc));
+            }
+            int last_err = 0;
+            for (addrinfo* rp = res; rp != nullptr; rp = rp->ai_next) {
+                int s = ::socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
+                if (s < 0) {
+                    last_err = errno;
+                    continue;
+                }
+                int one = 1;
+                int sndbuf = 16 * 1024 * 1024;
+                ::setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+                ::setsockopt(s, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
+#ifdef SO_NOSIGPIPE
+                ::setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+                if (::connect(s, rp->ai_addr, rp->ai_addrlen) == 0) {
+                    fd = s;
+                    break;
+                }
+                last_err = errno;
+                ::close(s);
+            }
+            ::freeaddrinfo(res);
+            if (fd < 0) {
+                throw std::runtime_error("connect() failed to " + hp + ": " + std::string(std::strerror(last_err)));
             }
         } else {
-            fd = ::open(spec.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
-            if (fd < 0) throw std::runtime_error("open() failed for write: " + spec);
+            final_path = spec;
+            tmp_path = spec + ".tmp";
+            fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            if (fd < 0) throw std::runtime_error("open() failed for write: " + tmp_path);
         }
     }
 
     ~SeqWriter() {
-        if (fd >= 0) ::close(fd);
+        if (fd >= 0) {
+            ::close(fd);
+            fd = -1;
+        }
+        if (!is_sock && !finished && !tmp_path.empty()) {
+            ::unlink(tmp_path.c_str());
+        }
     }
 
     void write_raw_fd(const uint8_t* p, size_t n) {
         size_t done = 0;
         while (done < n) {
-            ssize_t r = is_sock ? ::send(fd, p + done, n - done, MSG_NOSIGNAL)
+#ifdef MSG_NOSIGNAL
+            constexpr int kSendFlags = MSG_NOSIGNAL;
+#else
+            constexpr int kSendFlags = 0;
+#endif
+            ssize_t r = is_sock ? ::send(fd, p + done, n - done, kSendFlags)
                                 : ::write(fd, p + done, n - done);
             if (r < 0) {
                 if (errno == EINTR) continue;
@@ -109,7 +166,11 @@ struct SeqWriter {
             ::sync_file_range(fd, static_cast<off64_t>(fadvise_done), static_cast<off64_t>(len),
                               SYNC_FILE_RANGE_WAIT_BEFORE | SYNC_FILE_RANGE_WRITE | SYNC_FILE_RANGE_WAIT_AFTER);
 #endif
+#if defined(POSIX_FADV_DONTNEED)
             ::posix_fadvise(fd, static_cast<off_t>(fadvise_done), static_cast<off_t>(len), POSIX_FADV_DONTNEED);
+#else
+            (void)len;
+#endif
             fadvise_done = total_written;
         }
     }
@@ -154,10 +215,27 @@ struct SeqWriter {
     void finish() {
         flush();
         if (!is_sock && fd >= 0) {
-            ::fsync(fd);
+            if (::fsync(fd) != 0) {
+                throw std::runtime_error("fsync() failed on " + tmp_path + ": " + std::string(std::strerror(errno)));
+            }
+#if defined(POSIX_FADV_DONTNEED)
             ::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+#endif
         }
-        if (fd >= 0) { ::close(fd); fd = -1; }
+        if (fd >= 0) {
+            int rc = ::close(fd);
+            fd = -1;
+            if (rc != 0) {
+                throw std::runtime_error("close() failed: " + std::string(std::strerror(errno)));
+            }
+        }
+        if (!is_sock) {
+            if (std::rename(tmp_path.c_str(), final_path.c_str()) != 0) {
+                throw std::runtime_error("rename() failed from " + tmp_path + " to " + final_path + ": " +
+                                         std::string(std::strerror(errno)));
+            }
+        }
+        finished = true;
     }
 };
 
@@ -190,9 +268,21 @@ struct SpkwInput {
                 throw std::runtime_error("SPKW table range out of bounds: " + path);
             }
             cfg_json.resize(hdr.config_json_len);
-            read_exact(hdr.config_json_offset, cfg_json.data(), hdr.config_json_len);
+            if (hdr.config_json_len > 0) {
+                read_exact(hdr.config_json_offset, cfg_json.data(), hdr.config_json_len);
+            }
             entries.resize(hdr.n_tensors);
-            read_exact(hdr.table_offset, entries.data(), tbl_bytes);
+            if (tbl_bytes > 0) {
+                read_exact(hdr.table_offset, entries.data(), tbl_bytes);
+            }
+            if (hdr.reserved != 0) {
+                uint32_t crc = spark::spk_crc32_update(0, cfg_json.data(), cfg_json.size());
+                crc = spark::spk_crc32_update(crc, entries.data(), tbl_bytes);
+                uint32_t expected = spark::spk_crc32_nonzero(crc);
+                if (hdr.reserved != expected) {
+                    throw std::runtime_error("SPKW header CRC32 mismatch in: " + path);
+                }
+            }
             name_to_idx.reserve(hdr.n_tensors * 2);
             for (size_t i = 0; i < entries.size(); ++i) {
                 std::string nm(entries[i].name, strnlen(entries[i].name, sizeof(entries[i].name)));
@@ -225,7 +315,9 @@ struct SpkwInput {
         }
         fadvise_bytes += n;
         if (fadvise_bytes >= (512ULL * 1024 * 1024)) {
+#if defined(POSIX_FADV_DONTNEED)
             ::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+#endif
             fadvise_bytes = 0;
         }
     }
@@ -305,7 +397,7 @@ int main(int argc, char** argv) try {
         else throw std::runtime_error("Unknown arg: " + a);
     }
     if (in0_path.empty() || in1_path.empty() || out0_spec.empty() || out1_spec.empty()) {
-        std::cerr << "Usage: repack_ep_to_tp --in0 <r0> --in1 <r1> --out0 <out0> --out1 <out1|tcp:ip:port>\n";
+        std::cerr << "Usage: repack_ep_to_tp --in0 <r0> --in1 <r1> --out0 <out0> --out1 <out1|tcp:host:port>\n";
         return 1;
     }
 
@@ -346,7 +438,11 @@ int main(int argc, char** argv) try {
         const auto& e = in1.entries[i];
         std::string nm(e.name, strnlen(e.name, sizeof(e.name)));
         auto ek = classify_expert(nm);
-        if (ek.is_expert && in0.name_to_idx.find(nm) == in0.name_to_idx.end()) {
+        if (!ek.is_expert) {
+            if (in0.name_to_idx.find(nm) == in0.name_to_idx.end()) {
+                throw std::runtime_error("Missing non-expert tensor in in0: " + nm);
+            }
+        } else if (in0.name_to_idx.find(nm) == in0.name_to_idx.end()) {
             PlanItem pi;
             pi.name = nm; pi.kind = 1; pi.src_rank = 1; pi.idx0 = i; pi.is_w2 = ek.is_w2;
             exp_from_1.push_back(std::move(pi));
@@ -427,6 +523,8 @@ int main(int argc, char** argv) try {
     SpkwHeader h0 = in0.hdr, h1 = in1.hdr;
     h0.n_tensors = h1.n_tensors = static_cast<uint32_t>(plan.size());
     h0.config_json_offset = h1.config_json_offset = sizeof(SpkwHeader);
+    h0.config_json_len = in0.cfg_json.size();
+    h1.config_json_len = in1.cfg_json.size();
     h0.table_offset = align4k(sizeof(SpkwHeader) + in0.cfg_json.size());
     h1.table_offset = align4k(sizeof(SpkwHeader) + in1.cfg_json.size());
     uint64_t tbl_bytes = plan.size() * sizeof(SpkwTensorEntry);
@@ -439,15 +537,30 @@ int main(int argc, char** argv) try {
         if (e.aux_bytes > 0) { cur = align4k(cur); e.aux_offset = cur; cur += e.aux_bytes; } else e.aux_offset = 0;
     };
     uint64_t cur0 = h0.data_offset, cur1 = h1.data_offset;
-    for (auto& pi : plan) {
-        assign_offs(cur0, pi.out0);
-        assign_offs(cur1, pi.out1);
+    std::vector<SpkwTensorEntry> out0_entries(plan.size());
+    std::vector<SpkwTensorEntry> out1_entries(plan.size());
+    for (size_t i = 0; i < plan.size(); ++i) {
+        assign_offs(cur0, plan[i].out0);
+        assign_offs(cur1, plan[i].out1);
+        out0_entries[i] = plan[i].out0;
+        out1_entries[i] = plan[i].out1;
     }
     uint64_t total0 = align4k(cur0), total1 = align4k(cur1);
     constexpr uint64_t kMaxRankBytes = 103ULL * 1024 * 1024 * 1024;
     if (total0 > kMaxRankBytes || total1 > kMaxRankBytes) {
         throw std::runtime_error("Repacked per-rank .spkw exceeds 103 GiB memory budget!");
     }
+
+    h0.reserved = spark::spk_crc32_nonzero(
+        spark::spk_crc32_update(
+            spark::spk_crc32_update(0, in0.cfg_json.data(), in0.cfg_json.size()),
+            out0_entries.data(),
+            tbl_bytes));
+    h1.reserved = spark::spk_crc32_nonzero(
+        spark::spk_crc32_update(
+            spark::spk_crc32_update(0, in1.cfg_json.data(), in1.cfg_json.size()),
+            out1_entries.data(),
+            tbl_bytes));
 
     std::cout << "[repack] non_exp=" << non_exp.size()
               << " exp_from_0=" << exp_from_0.size()
@@ -463,13 +576,13 @@ int main(int argc, char** argv) try {
     out0.write(&h0, sizeof(h0));
     out0.write(in0.cfg_json.data(), in0.cfg_json.size());
     out0.pad_to(h0.table_offset);
-    for (const auto& pi : plan) out0.write(&pi.out0, sizeof(SpkwTensorEntry));
+    if (tbl_bytes > 0) out0.write(out0_entries.data(), tbl_bytes);
     out0.pad_to(h0.data_offset);
 
     out1.write(&h1, sizeof(h1));
     out1.write(in1.cfg_json.data(), in1.cfg_json.size());
     out1.pad_to(h1.table_offset);
-    for (const auto& pi : plan) out1.write(&pi.out1, sizeof(SpkwTensorEntry));
+    if (tbl_bytes > 0) out1.write(out1_entries.data(), tbl_bytes);
     out1.pad_to(h1.data_offset);
 
     std::vector<uint8_t> tmp, full_buf, hb0, hb1;

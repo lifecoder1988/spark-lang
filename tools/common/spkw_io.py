@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import os
 import struct
+import zlib
 from dataclasses import dataclass
 from enum import IntEnum
 from typing import Any
@@ -17,8 +18,8 @@ SPKE_MAGIC = b"SPKE0001"
 PAGE_ALIGN = 4096
 
 # C++ struct layouts (#pragma pack(push, 1))
-SPKW_HEADER_FMT = "<8sIIIIIIQQQQ"   # 64 bytes
-SPKW_ENTRY_FMT  = "<80sII4qIIQQQQQQ" # 176 bytes
+SPKW_HEADER_FMT = "<8sIIIIIIQQQQ"    # 64 bytes
+SPKW_ENTRY_FMT = "<80sII4qIIQQQQQQ"  # 176 bytes
 SPKO_HEADER_FMT = "<8sIIQQQQ2Q"      # 64 bytes
 SPKE_HEADER_FMT = "<8sIIQIIIIQ2Q"    # 64 bytes
 
@@ -49,6 +50,12 @@ def align4k(n: int) -> int:
     return (n + PAGE_ALIGN - 1) & ~(PAGE_ALIGN - 1)
 
 
+def compute_header_crc32(meta_or_cfg_bytes: bytes, table_bytes: bytes) -> int:
+    """Compute IEEE 802.3 CRC-32 over JSON config/meta + tensor entry table, forced non-zero (1 if 0)."""
+    crc = zlib.crc32(table_bytes, zlib.crc32(meta_or_cfg_bytes, 0)) & 0xFFFFFFFF
+    return crc if crc != 0 else 1
+
+
 @dataclass
 class TensorRecord:
     name: str
@@ -59,6 +66,31 @@ class TensorRecord:
     aux: bytes = b""
     bpw_x100: int = 0
     flags: int = 0
+
+
+@dataclass
+class SpkwContainer:
+    config: dict[str, Any]
+    records: list[TensorRecord]
+    world_size: int
+    rank: int
+    parallel_mode: ParallelMode
+    crc32: int
+
+    @property
+    def tensor_map(self) -> dict[str, TensorRecord]:
+        return {r.name: r for r in self.records}
+
+
+@dataclass
+class SpkoContainer:
+    meta: dict[str, Any]
+    records: list[TensorRecord]
+    crc32: int
+
+    @property
+    def tensor_map(self) -> dict[str, TensorRecord]:
+        return {r.name: r for r in self.records}
 
 
 def _pack_entry(
@@ -79,7 +111,10 @@ def _pack_entry(
         name_padded,
         int(rec.dtype),
         len(rec.shape),
-        shape4[0], shape4[1], shape4[2], shape4[3],
+        shape4[0],
+        shape4[1],
+        shape4[2],
+        shape4[3],
         int(rec.bpw_x100),
         int(rec.flags),
         data_off,
@@ -91,6 +126,57 @@ def _pack_entry(
     )
 
 
+def _unpack_entries(
+    f: Any,
+    table_bytes: bytes,
+    n_tensors: int,
+    file_size: int,
+    load_data: bool,
+) -> list[TensorRecord]:
+    records: list[TensorRecord] = []
+    for idx in range(n_tensors):
+        ent = struct.unpack_from(SPKW_ENTRY_FMT, table_bytes, idx * 176)
+        raw_name, dt, ndims, s0, s1, s2, s3, bpw_x100, flags, d_off, d_len, s_off, s_len, a_off, a_len = ent
+        if ndims > 4:
+            raise ValueError(f"Corrupt tensor entry {idx}: ndims={ndims} > 4")
+        name = raw_name.split(b"\x00", 1)[0].decode("utf-8")
+        shape = (s0, s1, s2, s3)[:ndims]
+        if d_len > 0 and (d_off > file_size or d_len > file_size - d_off):
+            raise ValueError(f"Tensor '{name}' data range [{d_off}, {d_off + d_len}) exceeds file size {file_size}")
+        if s_len > 0 and (s_off == 0 or s_off > file_size or s_len > file_size - s_off):
+            raise ValueError(f"Tensor '{name}' scale range [{s_off}, {s_off + s_len}) exceeds file size {file_size}")
+        if a_len > 0 and (a_off == 0 or a_off > file_size or a_len > file_size - a_off):
+            raise ValueError(f"Tensor '{name}' aux range [{a_off}, {a_off + a_len}) exceeds file size {file_size}")
+
+        data_b = b""
+        scale_b = b""
+        aux_b = b""
+        if load_data:
+            if d_len > 0:
+                f.seek(d_off)
+                data_b = f.read(d_len)
+            if s_len > 0:
+                f.seek(s_off)
+                scale_b = f.read(s_len)
+            if a_len > 0:
+                f.seek(a_off)
+                aux_b = f.read(a_len)
+
+        records.append(
+            TensorRecord(
+                name=name,
+                dtype=TensorDType(dt),
+                shape=shape,
+                data=data_b,
+                scale=scale_b,
+                aux=aux_b,
+                bpw_x100=int(bpw_x100),
+                flags=int(flags),
+            )
+        )
+    return records
+
+
 def write_spkw(
     path: str,
     config: dict[str, Any],
@@ -99,7 +185,7 @@ def write_spkw(
     rank: int,
     parallel_mode: ParallelMode,
 ) -> int:
-    """Write a 4096B page-aligned .spkw v1 rank weight file. Returns total bytes written."""
+    """Write a 4096B page-aligned .spkw v1 rank weight file atomically. Returns total bytes written."""
     cfg_bytes = json.dumps(config, separators=(",", ":")).encode("utf-8")
     cfg_off = 64
     table_off = align4k(cfg_off + len(cfg_bytes))
@@ -127,15 +213,17 @@ def write_spkw(
 
         entries.append(_pack_entry(rec, d_off, s_off, a_off))
 
+    table_bytes = b"".join(entries)
+    crc = compute_header_crc32(cfg_bytes, table_bytes)
     header = struct.pack(
         SPKW_HEADER_FMT,
         SPKW_MAGIC,
         1,
-        world_size,
-        rank,
+        int(world_size),
+        int(rank),
         int(parallel_mode),
         len(records),
-        0,
+        crc,
         cfg_off,
         len(cfg_bytes),
         table_off,
@@ -143,18 +231,73 @@ def write_spkw(
     )
 
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-    with open(path, "wb") as f:
-        f.write(header)
-        f.write(cfg_bytes)
-        f.seek(table_off)
-        for ent in entries:
-            f.write(ent)
-        for off, blob in layout:
-            f.seek(off)
-            f.write(blob)
-        if cur > f.tell():
+    tmp_path = path + ".tmp"
+    try:
+        with open(tmp_path, "wb") as f:
+            f.write(header)
+            f.write(cfg_bytes)
+            f.seek(table_off)
+            f.write(table_bytes)
+            for off, blob in layout:
+                f.seek(off)
+                f.write(blob)
             f.truncate(cur)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        raise
     return cur
+
+
+def read_spkw(path: str, load_data: bool = True) -> SpkwContainer:
+    """Read a .spkw v1 rank weight file and verify its header CRC32 checksum when present."""
+    file_size = os.path.getsize(path)
+    if file_size < 64:
+        raise ValueError(f"Truncated .spkw file ({file_size} bytes < 64): {path}")
+
+    with open(path, "rb") as f:
+        hdr = struct.unpack(SPKW_HEADER_FMT, f.read(64))
+        magic, version, world_size, rank, pmode, n_tensors, reserved, cfg_off, cfg_len, table_off, data_off = hdr
+        if magic != SPKW_MAGIC or version != 1:
+            raise ValueError(f"Invalid .spkw magic/version ({magic!r}, v={version}): {path}")
+        if cfg_off > file_size or cfg_len > file_size - cfg_off:
+            raise ValueError(f".spkw config_json range out of bounds in {path}")
+        tbl_len = n_tensors * 176
+        if table_off > file_size or tbl_len > file_size - table_off:
+            raise ValueError(f".spkw tensor table range out of bounds in {path}")
+        if data_off > file_size:
+            raise ValueError(f".spkw data_offset={data_off} exceeds file size {file_size} in {path}")
+
+        f.seek(cfg_off)
+        cfg_bytes = f.read(cfg_len)
+        f.seek(table_off)
+        table_bytes = f.read(tbl_len)
+
+        if reserved != 0:
+            expected_crc = compute_header_crc32(cfg_bytes, table_bytes)
+            if reserved != expected_crc:
+                raise ValueError(
+                    f"SPKW header CRC32 mismatch in {path}: "
+                    f"header=0x{reserved:08x} vs computed=0x{expected_crc:08x}"
+                )
+
+        config = json.loads(cfg_bytes.decode("utf-8"))
+        records = _unpack_entries(f, table_bytes, n_tensors, file_size, load_data=load_data)
+
+    return SpkwContainer(
+        config=config,
+        records=records,
+        world_size=int(world_size),
+        rank=int(rank),
+        parallel_mode=ParallelMode(pmode),
+        crc32=int(reserved),
+    )
 
 
 class StreamingSpkwWriter:
@@ -247,8 +390,8 @@ class StreamingSpkwWriter:
     def close(self) -> int:
         if self._f is None:
             return self.cur
-        if self.cur > self._f.tell():
-            self._f.truncate(self.cur)
+        table_bytes = b"".join(self.entries)
+        crc = compute_header_crc32(self.cfg_bytes, table_bytes)
         header = struct.pack(
             SPKW_HEADER_FMT,
             SPKW_MAGIC,
@@ -257,7 +400,7 @@ class StreamingSpkwWriter:
             self.rank,
             int(self.parallel_mode),
             len(self.entries),
-            0,
+            crc,
             self.cfg_off,
             len(self.cfg_bytes),
             self.table_off,
@@ -266,10 +409,11 @@ class StreamingSpkwWriter:
         self._f.seek(0)
         self._f.write(header)
         self._f.seek(self.table_off)
-        for ent in self.entries:
-            self._f.write(ent)
-        self._maybe_drop_page_cache(force=True)
+        self._f.write(table_bytes)
+        self._f.truncate(self.cur)
         self._f.flush()
+        os.fsync(self._f.fileno())
+        self._maybe_drop_page_cache(force=True)
         self._f.close()
         self._f = None
         os.replace(self._tmp_path, self.path)
@@ -292,7 +436,7 @@ def write_spko(
     meta: dict[str, Any],
     records: list[TensorRecord],
 ) -> int:
-    """Write a portable .spko v1 abliteration overlay file (2x & 3x Spark compatible)."""
+    """Write a portable .spko v1 abliteration overlay file atomically (2x & 3x Spark compatible)."""
     meta_bytes = json.dumps(meta, separators=(",", ":")).encode("utf-8")
     meta_off = 64
     table_off = align4k(meta_off + len(meta_bytes))
@@ -314,6 +458,8 @@ def write_spko(
 
         entries.append(_pack_entry(rec, d_off, s_off, 0))
 
+    table_bytes = b"".join(entries)
+    crc = compute_header_crc32(meta_bytes, table_bytes)
     header = struct.pack(
         SPKO_HEADER_FMT,
         SPKO_MAGIC,
@@ -323,27 +469,75 @@ def write_spko(
         len(meta_bytes),
         table_off,
         data_off,
-        0,
+        crc,
         0,
     )
 
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-    with open(path, "wb") as f:
-        f.write(header)
-        f.write(meta_bytes)
-        f.seek(table_off)
-        for ent in entries:
-            f.write(ent)
-        for off, blob in layout:
-            f.seek(off)
-            f.write(blob)
-        if cur > f.tell():
+    tmp_path = path + ".tmp"
+    try:
+        with open(tmp_path, "wb") as f:
+            f.write(header)
+            f.write(meta_bytes)
+            f.seek(table_off)
+            f.write(table_bytes)
+            for off, blob in layout:
+                f.seek(off)
+                f.write(blob)
             f.truncate(cur)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        raise
     return cur
 
 
+def read_spko(path: str, load_data: bool = True) -> SpkoContainer:
+    """Read a .spko v1 abliteration overlay file and verify its header CRC32 checksum when present."""
+    file_size = os.path.getsize(path)
+    if file_size < 64:
+        raise ValueError(f"Truncated .spko file ({file_size} bytes < 64): {path}")
+
+    with open(path, "rb") as f:
+        hdr = struct.unpack(SPKO_HEADER_FMT, f.read(64))
+        magic, version, n_tensors, meta_off, meta_len, table_off, data_off, reserved0, _reserved1 = hdr
+        if magic != SPKO_MAGIC or version != 1:
+            raise ValueError(f"Invalid .spko magic/version ({magic!r}, v={version}): {path}")
+        if meta_off > file_size or meta_len > file_size - meta_off:
+            raise ValueError(f".spko meta_json range out of bounds in {path}")
+        tbl_len = n_tensors * 176
+        if table_off > file_size or tbl_len > file_size - table_off:
+            raise ValueError(f".spko tensor table range out of bounds in {path}")
+        if data_off > file_size:
+            raise ValueError(f".spko data_offset={data_off} exceeds file size {file_size} in {path}")
+
+        f.seek(meta_off)
+        meta_bytes = f.read(meta_len)
+        f.seek(table_off)
+        table_bytes = f.read(tbl_len)
+
+        if reserved0 != 0:
+            expected_crc = compute_header_crc32(meta_bytes, table_bytes)
+            if reserved0 != expected_crc:
+                raise ValueError(
+                    f"SPKO header CRC32 mismatch in {path}: "
+                    f"header=0x{reserved0:08x} vs computed=0x{expected_crc:08x}"
+                )
+
+        meta = json.loads(meta_bytes.decode("utf-8"))
+        records = _unpack_entries(f, table_bytes, n_tensors, file_size, load_data=load_data)
+
+    return SpkoContainer(meta=meta, records=records, crc32=int(reserved0))
+
+
 def write_spke_header(
-    f,
+    f: Any,
     layer_id: int,
     num_embeddings: int,
     head_dim: int = 256,

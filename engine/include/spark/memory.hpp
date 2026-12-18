@@ -17,6 +17,9 @@ inline void cuda_check(cudaError_t err, const char* expr, const char* file, int 
 }
 
 #define SPARK_CUDA_CHECK(expr) ::spark::cuda_check((expr), #expr, __FILE__, __LINE__)
+#ifndef SPARK_KERNEL_CHECK
+#define SPARK_KERNEL_CHECK() SPARK_CUDA_CHECK(::cudaGetLastError())
+#endif
 
 // Unified / Device RAII buffer optimized for NVIDIA GB10 unified memory.
 // Supports both cudaMalloc (fast device-local pages) and cudaMallocManaged (zero-copy CPU/GPU).

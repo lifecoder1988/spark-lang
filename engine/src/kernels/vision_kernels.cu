@@ -1,5 +1,7 @@
 #include "spark/kernels.cuh"
+#include "spark/pdl.cuh"
 
+#include <algorithm>
 #include <cmath>
 #include <stdexcept>
 
@@ -283,12 +285,12 @@ __global__ void vision_precompute_2d_rope_kernel(
     float theta) {
     int half_d = head_dim / 2;
     int quarter_d = half_d / 2;
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    int total = n_h * n_w * half_d;
+    size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    size_t total = static_cast<size_t>(n_h) * static_cast<size_t>(n_w) * static_cast<size_t>(half_d);
     if (idx >= total) return;
 
-    int d = idx % half_d;
-    int patch = idx / half_d;
+    int d = static_cast<int>(idx % static_cast<size_t>(half_d));
+    int patch = static_cast<int>(idx / static_cast<size_t>(half_d));
     int py = patch / n_w;
     int px = patch % n_w;
 
@@ -312,14 +314,14 @@ __global__ void vision_qkv_split_2d_rope_kernel(
     int n_heads,
     int head_dim) {
     int half_d = head_dim / 2;
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    int total = n_tokens * n_heads * half_d;
+    size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    size_t total = static_cast<size_t>(n_tokens) * static_cast<size_t>(n_heads) * static_cast<size_t>(half_d);
     if (idx >= total) return;
 
-    int d = idx % half_d;
-    int th = idx / half_d;
-    int h = th % n_heads;
-    int n = th / n_heads;
+    int d = static_cast<int>(idx % static_cast<size_t>(half_d));
+    size_t th = idx / static_cast<size_t>(half_d);
+    int h = static_cast<int>(th % static_cast<size_t>(n_heads));
+    int n = static_cast<int>(th / static_cast<size_t>(n_heads));
 
     int hd_total = n_heads * head_dim;
     const __nv_bfloat16* row = qkv + static_cast<size_t>(n) * 3 * hd_total;
@@ -361,68 +363,69 @@ __global__ void vision_sdpa_kernel(
     int head_dim,
     float scale) {
     int h = blockIdx.x;
-    int qi = blockIdx.y;
     int tid = threadIdx.x;
-    if (h >= n_heads || qi >= n_tokens) return;
-
-    int stride_t = n_heads * head_dim;
-    const __nv_bfloat16* q_ptr = q + static_cast<size_t>(qi) * stride_t + h * head_dim;
-
-    // Support head_dim up to 256 (max 4 elements/thread with blockDim=64)
-    float q_reg[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    int n_elems = 0;
-    for (int d = tid; d < head_dim; d += blockDim.x) {
-        q_reg[n_elems++] = __bfloat162float(q_ptr[d]);
-    }
+    if (h >= n_heads) return;
 
     __shared__ float s_warp[2];
     __shared__ float s_dot_bcast;
     int lane = tid & 31;
     int wid = tid >> 5;
+    int stride_t = n_heads * head_dim;
 
-    float m_val = -1e30f;
-    float l_val = 0.0f;
+    for (int qi = blockIdx.y; qi < n_tokens; qi += gridDim.y) {
+        const __nv_bfloat16* q_ptr = q + static_cast<size_t>(qi) * stride_t + h * head_dim;
 
-    for (int ki = 0; ki < n_tokens; ++ki) {
-        const __nv_bfloat16* k_ptr = k + static_cast<size_t>(ki) * stride_t + h * head_dim;
-        float part = 0.0f;
+        // Support head_dim up to 256 (max 4 elements/thread with blockDim=64)
+        float q_reg[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        int n_elems = 0;
+        for (int d = tid; d < head_dim; d += blockDim.x) {
+            q_reg[n_elems++] = __bfloat162float(q_ptr[d]);
+        }
+
+        float m_val = -INFINITY;
+        float l_val = 0.0f;
+
+        for (int ki = 0; ki < n_tokens; ++ki) {
+            const __nv_bfloat16* k_ptr = k + static_cast<size_t>(ki) * stride_t + h * head_dim;
+            float part = 0.0f;
+            int idx_e = 0;
+            for (int d = tid; d < head_dim; d += blockDim.x) {
+                part = fmaf(q_reg[idx_e++], __bfloat162float(k_ptr[d]), part);
+            }
+            // 64-thread block reduction
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                part += __shfl_down_sync(0xffffffff, part, off);
+            }
+            if (lane == 0) s_warp[wid] = part;
+            __syncthreads();
+            if (tid == 0) {
+                s_dot_bcast = (s_warp[0] + s_warp[1]) * scale;
+            }
+            __syncthreads();
+
+            float score = s_dot_bcast;
+            float new_m = fmaxf(m_val, score);
+            float alpha = (l_val > 0.0f && m_val > -INFINITY) ? expf(m_val - new_m) : 0.0f;
+            float p = (score > -INFINITY) ? expf(score - new_m) : 0.0f;
+            l_val = l_val * alpha + p;
+            m_val = new_m;
+
+            const __nv_bfloat16* v_ptr = v + static_cast<size_t>(ki) * stride_t + h * head_dim;
+            idx_e = 0;
+            for (int d = tid; d < head_dim; d += blockDim.x) {
+                acc[idx_e] = fmaf(p, __bfloat162float(v_ptr[d]), acc[idx_e] * alpha);
+                ++idx_e;
+            }
+        }
+
+        float inv_l = (l_val > 0.0f) ? (1.0f / l_val) : 0.0f;
+        __nv_bfloat16* o_ptr = out + static_cast<size_t>(qi) * stride_t + h * head_dim;
         int idx_e = 0;
         for (int d = tid; d < head_dim; d += blockDim.x) {
-            part = fmaf(q_reg[idx_e++], __bfloat162float(k_ptr[d]), part);
+            o_ptr[d] = __float2bfloat16(acc[idx_e++] * inv_l);
         }
-        // 64-thread block reduction
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            part += __shfl_down_sync(0xffffffff, part, off);
-        }
-        if (lane == 0) s_warp[wid] = part;
-        __syncthreads();
-        if (tid == 0) {
-            s_dot_bcast = (s_warp[0] + s_warp[1]) * scale;
-        }
-        __syncthreads();
-
-        float score = s_dot_bcast;
-        float new_m = fmaxf(m_val, score);
-        float alpha = (m_val > -1e29f) ? expf(m_val - new_m) : 0.0f;
-        float p = expf(score - new_m);
-        l_val = l_val * alpha + p;
-        m_val = new_m;
-
-        const __nv_bfloat16* v_ptr = v + static_cast<size_t>(ki) * stride_t + h * head_dim;
-        idx_e = 0;
-        for (int d = tid; d < head_dim; d += blockDim.x) {
-            acc[idx_e] = fmaf(p, __bfloat162float(v_ptr[d]), acc[idx_e] * alpha);
-            ++idx_e;
-        }
-    }
-
-    float inv_l = (l_val > 0.0f) ? (1.0f / l_val) : 0.0f;
-    __nv_bfloat16* o_ptr = out + static_cast<size_t>(qi) * stride_t + h * head_dim;
-    int idx_e = 0;
-    for (int d = tid; d < head_dim; d += blockDim.x) {
-        o_ptr[d] = __float2bfloat16(acc[idx_e++] * inv_l);
     }
 }
 
@@ -532,6 +535,7 @@ void launch_add_bias_bf16(
     int threads = 256;
     int blocks = static_cast<int>((total + threads - 1) / threads);
     add_bias_bf16_kernel<<<blocks, threads, 0, stream>>>(x, bias_bf16, bias_f32, rows, dim);
+    SPARK_KERNEL_CHECK();
 }
 
 void launch_vision_precompute_2d_rope(
@@ -542,12 +546,13 @@ void launch_vision_precompute_2d_rope(
     int head_dim,
     float theta,
     cudaStream_t stream) {
-    if (n_h <= 0 || n_w <= 0 || head_dim <= 0) return;
-    int total = n_h * n_w * (head_dim / 2);
+    if (n_h <= 0 || n_w <= 0 || head_dim < 2) return;
+    size_t total = static_cast<size_t>(n_h) * static_cast<size_t>(n_w) * static_cast<size_t>(head_dim / 2);
     int threads = 256;
-    int blocks = (total + threads - 1) / threads;
+    int blocks = static_cast<int>((total + threads - 1) / threads);
     vision_precompute_2d_rope_kernel<<<blocks, threads, 0, stream>>>(
         cos_out, sin_out, n_h, n_w, head_dim, theta);
+    SPARK_KERNEL_CHECK();
 }
 
 void launch_vision_qkv_split_2d_rope(
@@ -561,12 +566,13 @@ void launch_vision_qkv_split_2d_rope(
     int n_heads,
     int head_dim,
     cudaStream_t stream) {
-    if (n_tokens <= 0 || n_heads <= 0 || head_dim <= 0) return;
-    int total = n_tokens * n_heads * (head_dim / 2);
+    if (n_tokens <= 0 || n_heads <= 0 || head_dim < 2) return;
+    size_t total = static_cast<size_t>(n_tokens) * static_cast<size_t>(n_heads) * static_cast<size_t>(head_dim / 2);
     int threads = 256;
-    int blocks = (total + threads - 1) / threads;
+    int blocks = static_cast<int>((total + threads - 1) / threads);
     vision_qkv_split_2d_rope_kernel<<<blocks, threads, 0, stream>>>(
         qkv, cos_tbl, sin_tbl, q_out, k_out, v_out, n_tokens, n_heads, head_dim);
+    SPARK_KERNEL_CHECK();
 }
 
 void launch_vision_sdpa(
@@ -580,17 +586,19 @@ void launch_vision_sdpa(
     float scale,
     cudaStream_t stream) {
     if (n_tokens <= 0 || n_heads <= 0 || head_dim <= 0) return;
-    if (head_dim == 64 &&
+    if (head_dim == 64 && n_heads <= 65535 &&
         (((reinterpret_cast<uintptr_t>(q) | reinterpret_cast<uintptr_t>(k) | reinterpret_cast<uintptr_t>(v)) & 15u) == 0)) {
         dim3 grid((n_tokens + 63) / 64, n_heads);
         vision_sdpa_fa2_tc64_kernel<<<grid, 128, 0, stream>>>(q, k, v, out, n_tokens, n_heads, scale);
+        SPARK_KERNEL_CHECK();
         return;
     }
     if (head_dim > 256) {
         throw std::invalid_argument("launch_vision_sdpa: head_dim > 256 not supported");
     }
-    dim3 grid(n_heads, n_tokens);
+    dim3 grid(n_heads, std::min(n_tokens, 65535));
     vision_sdpa_kernel<<<grid, 64, 0, stream>>>(q, k, v, out, n_tokens, n_heads, head_dim, scale);
+    SPARK_KERNEL_CHECK();
 }
 
 void launch_vision_swiglu_chunk(
@@ -604,6 +612,7 @@ void launch_vision_swiglu_chunk(
     int threads = 256;
     int blocks = static_cast<int>((total + threads - 1) / threads);
     vision_swiglu_chunk_kernel<<<blocks, threads, 0, stream>>>(w1_out, out, n_tokens, inter_dim);
+    SPARK_KERNEL_CHECK();
 }
 
 void launch_vision_aligner_unfold(
@@ -617,10 +626,12 @@ void launch_vision_aligner_unfold(
     if (n_h <= 0 || n_w <= 0 || dim <= 0 || r <= 0) return;
     int n_llm_h = (n_h + r - 1) / r;
     int n_llm_w = (n_w + r - 1) / r;
-    size_t total = static_cast<size_t>(n_llm_h * n_llm_w) * static_cast<size_t>(dim * r * r);
+    size_t total = static_cast<size_t>(n_llm_h) * static_cast<size_t>(n_llm_w) *
+                   static_cast<size_t>(dim) * static_cast<size_t>(r) * static_cast<size_t>(r);
     int threads = 256;
     int blocks = static_cast<int>((total + threads - 1) / threads);
     vision_aligner_unfold_kernel<<<blocks, threads, 0, stream>>>(x, out, n_h, n_w, dim, r);
+    SPARK_KERNEL_CHECK();
 }
 
 void launch_gelu_exact_bf16(__nv_bfloat16* x, size_t n, cudaStream_t stream) {
@@ -628,6 +639,7 @@ void launch_gelu_exact_bf16(__nv_bfloat16* x, size_t n, cudaStream_t stream) {
     int threads = 256;
     int blocks = static_cast<int>((n + threads - 1) / threads);
     gelu_exact_bf16_kernel<<<blocks, threads, 0, stream>>>(x, n);
+    SPARK_KERNEL_CHECK();
 }
 
 void launch_splice_image_embeddings(
@@ -647,6 +659,7 @@ void launch_splice_image_embeddings(
     int blocks = static_cast<int>((total + threads - 1) / threads);
     splice_image_embeddings_kernel<<<blocks, threads, 0, stream>>>(
         emb_span, types, aligner_idx, aligner_out, image_start, image_newline, image_end, span_len, dim);
+    SPARK_KERNEL_CHECK();
 }
 
 }  // namespace kernels

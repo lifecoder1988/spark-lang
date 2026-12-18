@@ -168,7 +168,7 @@ __global__ void moe_grouped_w2_reduce_mxfp4_kernel(
     pdl_trigger_next();
 }
 
-// Single-pass fused w1 + w3 MXFP4 M=1 Decode kernel (reads x_tok ONCE for both w1 and w3!).
+// Single-pass fused w1 + w3 MXFP4 M=1 Decode / large-slot fallback kernel (reads x_tok ONCE for both w1 and w3!).
 __global__ void moe_decode_w13_swiglu_mxfp4_kernel(
     const __nv_bfloat16* __restrict__ x,
     const ExpertWeightDesc* __restrict__ local_experts,
@@ -178,35 +178,38 @@ __global__ void moe_decode_w13_swiglu_mxfp4_kernel(
     int exp_start,
     int n_local_experts,
     int topk,
+    int n_slots,
     int hidden_size,
     int inter_dim,
     float swiglu_limit) {
-    int slot = blockIdx.y;  // flat [0 .. M*topk - 1]
-    int tok  = slot / topk;
-    pdl_wait_producer();
-    int eid = topk_indices[slot];
-    int local_idx = eid - exp_start;
-    if (local_idx < 0 || local_idx >= n_local_experts) return;
-
     int warp_id = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
     int row_i = blockIdx.x * 4 + warp_id;
-    if (row_i >= inter_dim) return;
+    pdl_wait_producer();
+    if (row_i < inter_dim) {
+        for (int slot = blockIdx.y; slot < n_slots; slot += gridDim.y) {
+            int eid = topk_indices[slot];
+            if (eid < 0) continue;
+            int local_idx = eid - exp_start;
+            if (local_idx < 0 || local_idx >= n_local_experts) continue;
 
-    const __nv_bfloat16* x_tok = x + static_cast<size_t>(tok) * hidden_size;
-    const ExpertWeightDesc& ed = local_experts[local_idx];
-    float g = 0.0f, u = 0.0f;
-    warp_mxfp4_row_w13(x_tok,
-                       static_cast<const uint8_t*>(ed.w1_data), static_cast<const uint8_t*>(ed.w1_scale),
-                       static_cast<const uint8_t*>(ed.w3_data), static_cast<const uint8_t*>(ed.w3_scale),
-                       row_i, hidden_size, lane, g, u);
-    if (lane == 0) {
-        if (swiglu_limit > 0.0f) {
-            u = fminf(fmaxf(u, -swiglu_limit), swiglu_limit);
-            g = fminf(g, swiglu_limit);
+            int tok = slot / topk;
+            const __nv_bfloat16* x_tok = x + static_cast<size_t>(tok) * hidden_size;
+            const ExpertWeightDesc& ed = local_experts[local_idx];
+            float g = 0.0f, u = 0.0f;
+            warp_mxfp4_row_w13(x_tok,
+                               static_cast<const uint8_t*>(ed.w1_data), static_cast<const uint8_t*>(ed.w1_scale),
+                               static_cast<const uint8_t*>(ed.w3_data), static_cast<const uint8_t*>(ed.w3_scale),
+                               row_i, hidden_size, lane, g, u);
+            if (lane == 0) {
+                if (swiglu_limit > 0.0f) {
+                    u = fminf(fmaxf(u, -swiglu_limit), swiglu_limit);
+                    g = fminf(g, swiglu_limit);
+                }
+                float act = (g / (1.0f + expf(-g))) * u * topk_weights[slot];
+                inter_act_out[static_cast<size_t>(slot) * inter_dim + row_i] = __float2bfloat16(act);
+            }
         }
-        float act = (g / (1.0f + expf(-g))) * u * topk_weights[slot];
-        inter_act_out[static_cast<size_t>(slot) * inter_dim + row_i] = __float2bfloat16(act);
     }
     pdl_trigger_next();
 }
@@ -230,51 +233,54 @@ __global__ void moe_decode_w2_det_mxfp4_kernel(
     const int warp_id = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int row_d = blockIdx.x * 4 + warp_id;
-    if (row_d >= hidden_size) return;
 
     pdl_wait_producer();
-    int active_local[16];
-    int active_slot[16];
-    int n_active = 0;
-    for (int k = 0; k < topk; ++k) {
-        int local_idx = topk_indices[k] - exp_start;
-        if (local_idx >= 0 && local_idx < n_local_experts) {
-            active_local[n_active] = local_idx;
-            active_slot[n_active] = k;
-            ++n_active;
+    if (row_d < hidden_size) {
+        int active_local[16];
+        int active_slot[16];
+        int n_active = 0;
+        for (int k = 0; k < topk; ++k) {
+            int raw_idx = topk_indices[k];
+            if (raw_idx < 0) continue;
+            int local_idx = raw_idx - exp_start;
+            if (local_idx >= 0 && local_idx < n_local_experts) {
+                active_local[n_active] = local_idx;
+                active_slot[n_active] = k;
+                ++n_active;
+            }
         }
-    }
 
-    const int k_blocks = inter_dim >> 5;
-    const int total_blks = n_active * k_blocks;
-    const size_t w_row_off = static_cast<size_t>(row_d) * (inter_dim >> 1);
-    const size_t s_row_off = static_cast<size_t>(row_d) * k_blocks;
+        const int k_blocks = inter_dim >> 5;
+        const int total_blks = n_active * k_blocks;
+        const size_t w_row_off = static_cast<size_t>(row_d) * (inter_dim >> 1);
+        const size_t s_row_off = static_cast<size_t>(row_d) * k_blocks;
 
-    float acc = 0.0f;
-    for (int idx = lane; idx < total_blks; idx += 32) {
-        const int a_i = idx / k_blocks;
-        const int kb  = idx - a_i * k_blocks;
-        const ExpertWeightDesc& ed = local_experts[active_local[a_i]];
-        const uint4* wn16 = reinterpret_cast<const uint4*>(static_cast<const uint8_t*>(ed.w2_data) + w_row_off);
-        const uint8_t* srow = static_cast<const uint8_t*>(ed.w2_scale) + s_row_off;
-        const uint4* xm8 = reinterpret_cast<const uint4*>(
-            inter_act + static_cast<size_t>(active_slot[a_i]) * inter_dim);
+        float acc = 0.0f;
+        for (int idx = lane; idx < total_blks; idx += 32) {
+            const int a_i = idx / k_blocks;
+            const int kb  = idx - a_i * k_blocks;
+            const ExpertWeightDesc& ed = local_experts[active_local[a_i]];
+            const uint4* wn16 = reinterpret_cast<const uint4*>(static_cast<const uint8_t*>(ed.w2_data) + w_row_off);
+            const uint8_t* srow = static_cast<const uint8_t*>(ed.w2_scale) + s_row_off;
+            const uint4* xm8 = reinterpret_cast<const uint4*>(
+                inter_act + static_cast<size_t>(active_slot[a_i]) * inter_dim);
 
-        uint4 pk = moe_ld_cs_u4(wn16 + kb);
-        float sc = moe_ue8m0_decode(__ldg(srow + kb));
-        uint4 xv[4];
-        #pragma unroll
-        for (int g = 0; g < 4; ++g) xv[g] = __ldg(xm8 + kb * 4 + g);
-        acc += mxfp4_dot_block32(xv, pk, sc);
-    }
+            uint4 pk = moe_ld_cs_u4(wn16 + kb);
+            float sc = moe_ue8m0_decode(__ldg(srow + kb));
+            uint4 xv[4];
+            #pragma unroll
+            for (int g = 0; g < 4; ++g) xv[g] = __ldg(xm8 + kb * 4 + g);
+            acc += mxfp4_dot_block32(xv, pk, sc);
+        }
 
-    float sum = moe_warp_sum(acc);
-    if (lane == 0) {
-        if (shared_out_f32) sum += shared_out_f32[row_d];
-        if (y_out_bf16) {
-            y_out_bf16[row_d] = __float2bfloat16_rn(sum);
-        } else {
-            y_acc_f32[row_d] = sum;
+        float sum = moe_warp_sum(acc);
+        if (lane == 0) {
+            if (shared_out_f32) sum += shared_out_f32[row_d];
+            if (y_out_bf16) {
+                y_out_bf16[row_d] = __float2bfloat16_rn(sum);
+            } else {
+                y_acc_f32[row_d] = sum;
+            }
         }
     }
     pdl_trigger_next();
@@ -288,25 +294,28 @@ __global__ void moe_decode_w2_reduce_mxfp4_kernel(
     int exp_start,
     int n_local_experts,
     int topk,
+    int n_slots,
     int hidden_size,
     int inter_dim) {
-    int slot = blockIdx.y;
-    int tok  = slot / topk;
-    pdl_wait_producer();
-    int eid = topk_indices[slot];
-    int local_idx = eid - exp_start;
-    if (local_idx < 0 || local_idx >= n_local_experts) return;
-
     int warp_id = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
     int row_d = blockIdx.x * 4 + warp_id;
-    if (row_d >= hidden_size) return;
+    pdl_wait_producer();
+    if (row_d < hidden_size) {
+        for (int slot = blockIdx.y; slot < n_slots; slot += gridDim.y) {
+            int eid = topk_indices[slot];
+            if (eid < 0) continue;
+            int local_idx = eid - exp_start;
+            if (local_idx < 0 || local_idx >= n_local_experts) continue;
 
-    const ExpertWeightDesc& ed = local_experts[local_idx];
-    const __nv_bfloat16* act_slot = inter_act + static_cast<size_t>(slot) * inter_dim;
-    float yv = warp_mxfp4_row(act_slot, static_cast<const uint8_t*>(ed.w2_data),
-                              static_cast<const uint8_t*>(ed.w2_scale), row_d, inter_dim, lane);
-    if (lane == 0) atomicAdd(&y_acc_f32[static_cast<size_t>(tok) * hidden_size + row_d], yv);
+            int tok = slot / topk;
+            const ExpertWeightDesc& ed = local_experts[local_idx];
+            const __nv_bfloat16* act_slot = inter_act + static_cast<size_t>(slot) * inter_dim;
+            float yv = warp_mxfp4_row(act_slot, static_cast<const uint8_t*>(ed.w2_data),
+                                      static_cast<const uint8_t*>(ed.w2_scale), row_d, inter_dim, lane);
+            if (lane == 0) atomicAdd(&y_acc_f32[static_cast<size_t>(tok) * hidden_size + row_d], yv);
+        }
+    }
     pdl_trigger_next();
 }
 
@@ -343,26 +352,36 @@ void launch_moe_decode_w13_swiglu_mxfp4(
     float swiglu_limit,
     cudaStream_t stream,
     int M) {
-    int n_slots = M * topk;
+    if (M <= 0 || topk <= 0 || n_local_experts <= 0 || hidden_size <= 0 || inter_dim <= 0) return;
+    if ((hidden_size % 32) != 0) {
+        throw std::invalid_argument("launch_moe_decode_w13_swiglu_mxfp4: hidden_size must be a multiple of 32");
+    }
+    const int64_t n_slots64 = static_cast<int64_t>(M) * static_cast<int64_t>(topk);
+    if (n_slots64 > INT_MAX) {
+        throw std::invalid_argument("launch_moe_decode_w13_swiglu_mxfp4: M * topk overflow");
+    }
+    const int n_slots = static_cast<int>(n_slots64);
     if (M >= 2 && n_slots <= MoeGroupScratch::MAX_SLOTS) {
-        moe_group_scratch().ensure(stream);
+        auto& sc = moe_group_scratch(stream);
+        sc.ensure(stream);
         moe_group_slots_kernel<<<1, 32, 0, stream>>>(
             topk_indices, exp_start, n_local_experts, topk, n_slots,
-            moe_group_scratch().d_n_groups, moe_group_scratch().d_group_local_e,
-            moe_group_scratch().d_group_cnt, moe_group_scratch().d_group_slots,
-            moe_group_scratch().d_group_toks);
+            sc.d_n_groups, sc.d_group_local_e,
+            sc.d_group_cnt, sc.d_group_slots,
+            sc.d_group_toks);
+        SPARK_KERNEL_CHECK();
         dim3 grid((inter_dim + 3) / 4, n_slots);
         launch_pdl(moe_grouped_w13_swiglu_mxfp4_kernel<MoeGroupScratch::MAX_G>, grid, dim3(128), 0, stream,
-            x, local_experts, moe_group_scratch().d_n_groups, moe_group_scratch().d_group_local_e,
-            moe_group_scratch().d_group_cnt, moe_group_scratch().d_group_slots,
-            moe_group_scratch().d_group_toks, topk_weights, inter_act_out,
+            x, local_experts, sc.d_n_groups, sc.d_group_local_e,
+            sc.d_group_cnt, sc.d_group_slots,
+            sc.d_group_toks, topk_weights, inter_act_out,
             hidden_size, inter_dim, swiglu_limit);
         return;
     }
-    dim3 grid((inter_dim + 3) / 4, n_slots);
+    dim3 grid((inter_dim + 3) / 4, std::min(n_slots, 65535));
     launch_pdl(moe_decode_w13_swiglu_mxfp4_kernel, grid, dim3(128), 0, stream,
         x, local_experts, topk_indices, topk_weights, inter_act_out,
-        exp_start, n_local_experts, topk, hidden_size, inter_dim, swiglu_limit);
+        exp_start, n_local_experts, topk, n_slots, hidden_size, inter_dim, swiglu_limit);
 }
 
 void launch_moe_decode_w2_reduce_mxfp4(
@@ -381,6 +400,23 @@ void launch_moe_decode_w2_reduce_mxfp4(
     const float* shared_out_f32,
     __nv_bfloat16* y_out_bf16,
     cudaEvent_t wait_ev_before_reduce) {
+    if (M <= 0 || hidden_size <= 0) return;
+    if (topk <= 0 || n_local_experts <= 0 || inter_dim <= 0) {
+        if (wait_ev_before_reduce) {
+            SPARK_CUDA_CHECK(cudaStreamWaitEvent(stream, wait_ev_before_reduce, 0));
+        }
+        if (shared_out_f32 || y_out_bf16) {
+            size_t total = static_cast<size_t>(M) * hidden_size;
+            int blocks = static_cast<int>((total + 255) / 256);
+            moe_fuse_shared_epilogue_kernel<<<blocks, 256, 0, stream>>>(
+                y_acc_f32, shared_out_f32, y_out_bf16, total);
+            SPARK_KERNEL_CHECK();
+        }
+        return;
+    }
+    if ((inter_dim % 32) != 0) {
+        throw std::invalid_argument("launch_moe_decode_w2_reduce_mxfp4: inter_dim must be a multiple of 32");
+    }
     // M=1 deterministic zero-atomic 100%-active-warp fast path (also fuses shared_out + BF16 store!)
     if (M == 1 && topk <= 16) {
         if (wait_ev_before_reduce) {
@@ -393,34 +429,40 @@ void launch_moe_decode_w2_reduce_mxfp4(
         return;
     }
 
-    int n_slots = M * topk;
+    const int64_t n_slots64 = static_cast<int64_t>(M) * static_cast<int64_t>(topk);
+    if (n_slots64 > INT_MAX) {
+        throw std::invalid_argument("launch_moe_decode_w2_reduce_mxfp4: M * topk overflow");
+    }
+    const int n_slots = static_cast<int>(n_slots64);
     if (M >= 2 && n_slots <= MoeGroupScratch::MAX_SLOTS) {
-        moe_group_scratch().ensure(stream);
+        auto& sc = moe_group_scratch(stream);
+        sc.ensure(stream);
         if (!reuse_groups) {
             moe_group_slots_kernel<<<1, 32, 0, stream>>>(
                 topk_indices, exp_start, n_local_experts, topk, n_slots,
-                moe_group_scratch().d_n_groups, moe_group_scratch().d_group_local_e,
-                moe_group_scratch().d_group_cnt, moe_group_scratch().d_group_slots,
-                moe_group_scratch().d_group_toks);
+                sc.d_n_groups, sc.d_group_local_e,
+                sc.d_group_cnt, sc.d_group_slots,
+                sc.d_group_toks);
+            SPARK_KERNEL_CHECK();
         }
         if ((inter_dim >> 5) <= 32) {
             dim3 grid((hidden_size + 7) / 8, n_slots);
             launch_pdl(moe_grouped_w2_reduce_mxfp4_kernel<MoeGroupScratch::MAX_G, 16>, grid, dim3(128), 0, stream,
-                inter_act, local_experts, moe_group_scratch().d_n_groups, moe_group_scratch().d_group_local_e,
-                moe_group_scratch().d_group_cnt, moe_group_scratch().d_group_slots,
-                moe_group_scratch().d_group_toks, y_acc_f32, hidden_size, inter_dim);
+                inter_act, local_experts, sc.d_n_groups, sc.d_group_local_e,
+                sc.d_group_cnt, sc.d_group_slots,
+                sc.d_group_toks, y_acc_f32, hidden_size, inter_dim);
         } else {
             dim3 grid((hidden_size + 3) / 4, n_slots);
             launch_pdl(moe_grouped_w2_reduce_mxfp4_kernel<MoeGroupScratch::MAX_G, 32>, grid, dim3(128), 0, stream,
-                inter_act, local_experts, moe_group_scratch().d_n_groups, moe_group_scratch().d_group_local_e,
-                moe_group_scratch().d_group_cnt, moe_group_scratch().d_group_slots,
-                moe_group_scratch().d_group_toks, y_acc_f32, hidden_size, inter_dim);
+                inter_act, local_experts, sc.d_n_groups, sc.d_group_local_e,
+                sc.d_group_cnt, sc.d_group_slots,
+                sc.d_group_toks, y_acc_f32, hidden_size, inter_dim);
         }
     } else {
-        dim3 grid((hidden_size + 3) / 4, n_slots);
+        dim3 grid((hidden_size + 3) / 4, std::min(n_slots, 65535));
         launch_pdl(moe_decode_w2_reduce_mxfp4_kernel, grid, dim3(128), 0, stream,
             inter_act, local_experts, topk_indices, y_acc_f32,
-            exp_start, n_local_experts, topk, hidden_size, inter_dim);
+            exp_start, n_local_experts, topk, n_slots, hidden_size, inter_dim);
     }
 
     if (shared_out_f32 || y_out_bf16) {
@@ -431,6 +473,7 @@ void launch_moe_decode_w2_reduce_mxfp4(
         int blocks = static_cast<int>((total + 255) / 256);
         moe_fuse_shared_epilogue_kernel<<<blocks, 256, 0, stream>>>(
             y_acc_f32, shared_out_f32, y_out_bf16, total);
+        SPARK_KERNEL_CHECK();
     }
 }
 

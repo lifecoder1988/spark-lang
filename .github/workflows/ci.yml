@@ -17,9 +17,9 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install -e ".[dev]"
-      - name: Run architecture & dependency hard gate
+      - name: Run architecture & dependency hard gate (8/8)
         run: python3 scripts/arch_gate.py
       - name: Run Python unit tests
         run: pytest tools/tests -v
       - name: Check Python syntax & lint
-        run: ruff check tools/
+        run: ruff check tools/ scripts/

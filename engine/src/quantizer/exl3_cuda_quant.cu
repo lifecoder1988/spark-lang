@@ -81,7 +81,9 @@ __global__ void compute_tile_scales_kernel(
     }
     if (tid == 0) {
         float rms = sqrtf(s_sq[0] * (1.0f / 256.0f) + 1e-12f);
-        tile_scales[static_cast<size_t>(nt) * (K >> 4) + kt] = __float2half(fmaxf(rms, 1e-6f));
+        if (!isfinite(rms)) rms = 1e-6f;
+        rms = fminf(fmaxf(rms, 1e-6f), 65504.0f);
+        tile_scales[static_cast<size_t>(nt) * (K >> 4) + kt] = __float2half(rms);
     }
 }
 
@@ -209,7 +211,7 @@ __device__ __forceinline__ void bitonic_sort_512(float* keys, uint32_t* vals, in
 
 // ============================================================================
 // ROW-PARALLEL 16-STEP VITERBI QUANTIZER (16x MORE PARALLELISM!)
-// Grid: (K/16, N) -> ONE block per 16-weight tile row (737,280 blocks per 1214 expert!)
+// Grid: (N, K/16) -> ONE block per 16-weight tile row (N on grid.x so N > 65535 never hits maxGridSize.y!)
 // Only 16 timesteps per block instead of 256 -> ~10x faster 543B quantization!
 // Bit-exact match with quant_gemv.cu & moe_kernels.cu 32-lane row-trellis decode!
 // ============================================================================
@@ -223,8 +225,9 @@ __global__ void exl3_row_viterbi_quant_kernel(
     int K,
     int bpw_x100,
     int req_beam) {
-    const int kt = blockIdx.x;
-    const int row = blockIdx.y;
+    (void)N;
+    const int row = blockIdx.x;
+    const int kt = blockIdx.y;
     const int nt = row >> 4;
     const int r_in_tile = row & 15;
     const int tid = threadIdx.x;  // 0..255
@@ -247,7 +250,7 @@ __global__ void exl3_row_viterbi_quant_kernel(
     __shared__ uint8_t s_back_sym[16][64];
 
     float sc = __half2float(tile_scales[tile_idx]);
-    float inv_sc = 1.0f / sc;
+    float inv_sc = (fabsf(sc) > 0.0f) ? (1.0f / sc) : 0.0f;
 
     if (tid < 16) {
         s_target[tid] = w_rot[static_cast<size_t>(row) * K + (kt * 16 + tid)] * inv_sc;
@@ -382,6 +385,8 @@ __global__ void refit_tile_scales_kernel(
     }
     if (tid == 0) {
         float sc = (s_den[0] > 1e-12f) ? (s_num[0] / s_den[0]) : 1e-6f;
+        if (!isfinite(sc)) sc = 1e-6f;
+        sc = fminf(fmaxf(sc, -65504.0f), 65504.0f);
         __half sc_h = __float2half(sc);
         tile_scales[static_cast<size_t>(nt) * (K >> 4) + kt] = sc_h;
         s_sc = __half2float(sc_h);
@@ -461,9 +466,12 @@ int spark_exl3_quantize_f32_ex(
     int8_t* out_sv,
     float* out_mse,
     float* out_cos) {
-    if ((N % 16) != 0 || (K % 16) != 0) return -1;
+    if (!w_host_f32 || !out_tiles_packed || !out_tile_scales_f16 || !out_su || !out_sv) return -1;
+    if (N <= 0 || K <= 0 || (N % 16) != 0 || (K % 16) != 0) return -1;
+    if ((N / 16) > 65535 || (K / 16) > 65535) return -1;
+    if (bpw_x100 <= 0 || ((16 * bpw_x100) % 100) != 0) return -2;
     int row_bits = (16 * bpw_x100) / 100;
-    if ((row_bits % 4) != 0 || row_bits > 64) return -2;
+    if (row_bits < 16 || (row_bits % 4) != 0 || row_bits > 64) return -2;
     int tile_bytes = (16 * row_bits) >> 3;
     size_t n_tiles = static_cast<size_t>(N / 16) * static_cast<size_t>(K / 16);
     size_t n_elems = static_cast<size_t>(N) * static_cast<size_t>(K);
@@ -509,28 +517,41 @@ int spark_exl3_quantize_f32_ex(
 
     if (h_diag_host_f32) {
         if (cudaMalloc(&d_hdiag, K * sizeof(float)) != cudaSuccess) { cleanup(); return -4; }
-        cudaMemcpy(d_hdiag, h_diag_host_f32, K * sizeof(float), cudaMemcpyHostToDevice);
+        if (cudaMemcpy(d_hdiag, h_diag_host_f32, K * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
+            cleanup();
+            return -4;
+        }
     }
 
-    cudaMemcpy(d_w, w_host_f32, n_elems * sizeof(float), cudaMemcpyHostToDevice);
-    cudaMemcpy(d_su, out_su, N, cudaMemcpyHostToDevice);
-    cudaMemcpy(d_sv, out_sv, K, cudaMemcpyHostToDevice);
-    cudaMemset(d_stats, 0, 4 * sizeof(double));
+    if (cudaMemcpy(d_w, w_host_f32, n_elems * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(d_su, out_su, N, cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(d_sv, out_sv, K, cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemset(d_stats, 0, 4 * sizeof(double)) != cudaSuccess) {
+        cleanup();
+        return -4;
+    }
 
     dim3 tile_grid(K / 16, N / 16);
     rht_2d_kernel<<<tile_grid, dim3(16, 16)>>>(d_w, d_su, d_sv, d_wrot, N, K, false);
+    if (cudaGetLastError() != cudaSuccess) { cleanup(); return -5; }
     compute_tile_scales_kernel<<<tile_grid, 256>>>(d_wrot, d_scales, N, K);
+    if (cudaGetLastError() != cudaSuccess) { cleanup(); return -5; }
 
-    dim3 row_grid(K / 16, N);
+    dim3 row_grid(N, K / 16);
     exl3_row_viterbi_quant_kernel<<<row_grid, 256>>>(
         d_wrot, d_hdiag, d_scales, d_rwords, d_wrot_rec, N, K, bpw_x100, beam_width);
+    if (cudaGetLastError() != cudaSuccess) { cleanup(); return -5; }
     refit_tile_scales_kernel<<<tile_grid, 256>>>(d_wrot, d_wrot_rec, d_scales, N, K);
+    if (cudaGetLastError() != cudaSuccess) { cleanup(); return -5; }
 
-    pack_tile_rows_kernel<<<static_cast<int>((n_tiles + 255) / 256), 256>>>(
+    pack_tile_rows_kernel<<<static_cast<unsigned int>((n_tiles + 255) / 256), 256>>>(
         d_rwords, d_tiles, n_tiles, row_bits, tile_bytes);
+    if (cudaGetLastError() != cudaSuccess) { cleanup(); return -5; }
 
     rht_2d_kernel<<<tile_grid, dim3(16, 16)>>>(d_wrot_rec, d_su, d_sv, d_wrec, N, K, true);
+    if (cudaGetLastError() != cudaSuccess) { cleanup(); return -5; }
     mse_cosine_reduce_kernel<<<256, 256>>>(d_w, d_wrec, d_stats, n_elems);
+    if (cudaGetLastError() != cudaSuccess) { cleanup(); return -5; }
 
     cudaError_t err = cudaDeviceSynchronize();
     if (err != cudaSuccess) {
@@ -540,9 +561,12 @@ int spark_exl3_quantize_f32_ex(
     }
 
     double h_stats[4] = {0.0, 0.0, 0.0, 0.0};
-    cudaMemcpy(h_stats, d_stats, sizeof(h_stats), cudaMemcpyDeviceToHost);
-    cudaMemcpy(out_tiles_packed, d_tiles, n_tiles * tile_bytes, cudaMemcpyDeviceToHost);
-    cudaMemcpy(out_tile_scales_f16, d_scales, n_tiles * sizeof(uint16_t), cudaMemcpyDeviceToHost);
+    if (cudaMemcpy(h_stats, d_stats, sizeof(h_stats), cudaMemcpyDeviceToHost) != cudaSuccess ||
+        cudaMemcpy(out_tiles_packed, d_tiles, n_tiles * tile_bytes, cudaMemcpyDeviceToHost) != cudaSuccess ||
+        cudaMemcpy(out_tile_scales_f16, d_scales, n_tiles * sizeof(uint16_t), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        cleanup();
+        return -6;
+    }
 
     if (out_mse) *out_mse = static_cast<float>(h_stats[0] / static_cast<double>(n_elems));
     if (out_cos) *out_cos = static_cast<float>(h_stats[1] / (std::sqrt(h_stats[2] * h_stats[3]) + 1e-12));
@@ -584,9 +608,12 @@ int spark_exl3_quantize_block_f32(
     uint8_t* out_tiles_packed,
     uint16_t* out_tile_scales_f16,
     float* out_recon_f32) {
-    if ((N % 16) != 0 || (B % 16) != 0) return -1;
+    if (!w_host_f32 || !su_host || !sv_host || !out_tiles_packed || !out_tile_scales_f16 || !out_recon_f32) return -1;
+    if (N <= 0 || B <= 0 || (N % 16) != 0 || (B % 16) != 0) return -1;
+    if ((N / 16) > 65535 || (B / 16) > 65535) return -1;
+    if (bpw_x100 <= 0 || ((16 * bpw_x100) % 100) != 0) return -2;
     int row_bits = (16 * bpw_x100) / 100;
-    if ((row_bits % 4) != 0 || row_bits > 64) return -2;
+    if (row_bits < 16 || (row_bits % 4) != 0 || row_bits > 64) return -2;
     int tile_bytes = (16 * row_bits) >> 3;
     size_t n_tiles = static_cast<size_t>(N / 16) * static_cast<size_t>(B / 16);
     size_t n_elems = static_cast<size_t>(N) * static_cast<size_t>(B);
@@ -625,33 +652,48 @@ int spark_exl3_quantize_block_f32(
 
     if (h_diag_host_f32) {
         if (cudaMalloc(&d_hdiag, B * sizeof(float)) != cudaSuccess) { cleanup(); return -4; }
-        cudaMemcpy(d_hdiag, h_diag_host_f32, B * sizeof(float), cudaMemcpyHostToDevice);
+        if (cudaMemcpy(d_hdiag, h_diag_host_f32, B * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
+            cleanup();
+            return -4;
+        }
     }
 
-    cudaMemcpy(d_w, w_host_f32, n_elems * sizeof(float), cudaMemcpyHostToDevice);
-    cudaMemcpy(d_su, su_host, N, cudaMemcpyHostToDevice);
-    cudaMemcpy(d_sv, sv_host, B, cudaMemcpyHostToDevice);
+    if (cudaMemcpy(d_w, w_host_f32, n_elems * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(d_su, su_host, N, cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(d_sv, sv_host, B, cudaMemcpyHostToDevice) != cudaSuccess) {
+        cleanup();
+        return -4;
+    }
 
     dim3 tile_grid(B / 16, N / 16);
     rht_2d_kernel<<<tile_grid, dim3(16, 16)>>>(d_w, d_su, d_sv, d_wrot, N, B, false);
+    if (cudaGetLastError() != cudaSuccess) { cleanup(); return -5; }
     compute_tile_scales_kernel<<<tile_grid, 256>>>(d_wrot, d_scales, N, B);
+    if (cudaGetLastError() != cudaSuccess) { cleanup(); return -5; }
 
-    dim3 row_grid(B / 16, N);
+    dim3 row_grid(N, B / 16);
     exl3_row_viterbi_quant_kernel<<<row_grid, 256>>>(
         d_wrot, d_hdiag, d_scales, d_rwords, d_wrot_rec, N, B, bpw_x100, beam_width);
+    if (cudaGetLastError() != cudaSuccess) { cleanup(); return -5; }
     refit_tile_scales_kernel<<<tile_grid, 256>>>(d_wrot, d_wrot_rec, d_scales, N, B);
-    pack_tile_rows_kernel<<<static_cast<int>((n_tiles + 255) / 256), 256>>>(
+    if (cudaGetLastError() != cudaSuccess) { cleanup(); return -5; }
+    pack_tile_rows_kernel<<<static_cast<unsigned int>((n_tiles + 255) / 256), 256>>>(
         d_rwords, d_tiles, n_tiles, row_bits, tile_bytes);
+    if (cudaGetLastError() != cudaSuccess) { cleanup(); return -5; }
     rht_2d_kernel<<<tile_grid, dim3(16, 16)>>>(d_wrot_rec, d_su, d_sv, d_wrec, N, B, true);
+    if (cudaGetLastError() != cudaSuccess) { cleanup(); return -5; }
 
     cudaError_t err = cudaDeviceSynchronize();
     if (err != cudaSuccess) {
         cleanup();
         return -5;
     }
-    cudaMemcpy(out_tiles_packed, d_tiles, n_tiles * tile_bytes, cudaMemcpyDeviceToHost);
-    cudaMemcpy(out_tile_scales_f16, d_scales, n_tiles * sizeof(uint16_t), cudaMemcpyDeviceToHost);
-    cudaMemcpy(out_recon_f32, d_wrec, n_elems * sizeof(float), cudaMemcpyDeviceToHost);
+    if (cudaMemcpy(out_tiles_packed, d_tiles, n_tiles * tile_bytes, cudaMemcpyDeviceToHost) != cudaSuccess ||
+        cudaMemcpy(out_tile_scales_f16, d_scales, n_tiles * sizeof(uint16_t), cudaMemcpyDeviceToHost) != cudaSuccess ||
+        cudaMemcpy(out_recon_f32, d_wrec, n_elems * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        cleanup();
+        return -6;
+    }
     cleanup();
     return 0;
 }

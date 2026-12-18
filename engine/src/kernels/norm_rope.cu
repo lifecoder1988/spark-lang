@@ -1,5 +1,6 @@
 #include "spark/kernels.cuh"
 #include "spark/memory.hpp"
+#include "spark/pdl.cuh"
 
 #include <atomic>
 #include <cmath>
@@ -153,7 +154,8 @@ __global__ void apply_rope_tail_kernel(
     int n_heads,
     int head_dim,
     int rope_dim,
-    bool inverse) {
+    bool inverse,
+    int max_rope_pos) {
     int half = rope_dim / 2;
     size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     size_t total = static_cast<size_t>(n_tokens) * n_heads * half;
@@ -165,6 +167,7 @@ __global__ void apply_rope_tail_kernel(
     size_t t = tmp / static_cast<size_t>(n_heads);
 
     int pos = positions[t];
+    if (pos < 0 || pos >= max_rope_pos) return;
     float c = cos_table[static_cast<size_t>(pos) * half + pair_idx];
     float s = sin_table[static_cast<size_t>(pos) * half + pair_idx];
     if (inverse) s = -s;
@@ -210,8 +213,12 @@ void launch_rmsnorm(
     float eps,
     cudaStream_t stream) {
     if (rows <= 0 || dim <= 0) return;
+    if (!weight && !weight_f32) {
+        throw std::invalid_argument("launch_rmsnorm: both weight and weight_f32 are null");
+    }
     int threads = 256;
     rmsnorm_kernel<<<rows, threads, 0, stream>>>(x, weight, weight_f32, out, dim, eps);
+    SPARK_KERNEL_CHECK();
 }
 
 void launch_precompute_rope(
@@ -227,8 +234,12 @@ void launch_precompute_rope(
     cudaStream_t stream) {
     if (max_seq_len <= 0 || rope_dim <= 0) return;
     int half = rope_dim / 2;
+    if ((rope_dim % 2) != 0 || half <= 0 || half > 1024) {
+        throw std::invalid_argument("launch_precompute_rope: rope_dim must be even and in [2, 2048]");
+    }
     precompute_rope_kernel<<<max_seq_len, half, 0, stream>>>(
         cos_out, sin_out, max_seq_len, rope_dim, original_seq_len, base_theta, factor, beta_fast, beta_slow);
+    SPARK_KERNEL_CHECK();
 }
 
 void launch_apply_rope_tail(
@@ -241,13 +252,18 @@ void launch_apply_rope_tail(
     int head_dim,
     int rope_dim,
     bool inverse,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    int max_rope_pos) {
     if (n_tokens <= 0 || n_heads <= 0 || rope_dim <= 0) return;
+    if ((rope_dim % 2) != 0 || rope_dim > head_dim) {
+        throw std::invalid_argument("launch_apply_rope_tail: rope_dim must be even and <= head_dim");
+    }
     size_t total = static_cast<size_t>(n_tokens) * static_cast<size_t>(n_heads) * static_cast<size_t>(rope_dim / 2);
     int threads = 256;
     int blocks = static_cast<int>((total + threads - 1) / threads);
     apply_rope_tail_kernel<<<blocks, threads, 0, stream>>>(
-        x, cos_table, sin_table, positions, n_tokens, n_heads, head_dim, rope_dim, inverse);
+        x, cos_table, sin_table, positions, n_tokens, n_heads, head_dim, rope_dim, inverse, max_rope_pos);
+    SPARK_KERNEL_CHECK();
 }
 
 __global__ void copy_f32_to_bf16_kernel(__nv_bfloat16* __restrict__ dst, const float* __restrict__ src, size_t n) {
@@ -316,6 +332,7 @@ void launch_copy_f32_to_bf16(__nv_bfloat16* dst, const float* src, size_t n, cud
     int threads = 256;
     int blocks = static_cast<int>((n + threads - 1) / threads);
     copy_f32_to_bf16_kernel<<<blocks, threads, 0, stream>>>(dst, src, n);
+    SPARK_KERNEL_CHECK();
 }
 
 void launch_argmax_f32(
@@ -328,6 +345,7 @@ void launch_argmax_f32(
     cudaStream_t stream) {
     if (rows <= 0 || local_vocab <= 0) return;
     argmax_f32_kernel<<<rows, 512, 0, stream>>>(logits, out_vals, out_idxs, local_vocab, vocab_start);
+    SPARK_KERNEL_CHECK();
 }
 
 void launch_parallel_embedding(
@@ -345,6 +363,7 @@ void launch_parallel_embedding(
     int blocks = static_cast<int>((total + threads - 1) / threads);
     parallel_embedding_kernel<<<blocks, threads, 0, stream>>>(
         token_ids, embed_weight, out, n_tokens, dim, vocab_start, vocab_count);
+    SPARK_KERNEL_CHECK();
 }
 
 }  // namespace kernels

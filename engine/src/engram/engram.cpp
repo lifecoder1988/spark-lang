@@ -247,59 +247,7 @@ void EngramTableNVMe::start_pool(size_t n_workers) {
                 }
                 for (size_t i = wi; i < cnt; i += active) {
                     const size_t pos = order ? static_cast<size_t>(order[i]) : i;
-                    int64_t idx = ids[pos];
-                    uint8_t* dst = raw + pos * row_stride_;
-                    bool row_ok = false;
-                    if (idx >= 0 && static_cast<uint64_t>(idx) < num_embeddings_ && fd_ >= 0) {
-                        uint64_t off = data_offset_ + static_cast<uint64_t>(idx) * row_stride_;
-                        if (use_direct_) {
-                            uint64_t aoff = off & ~4095ULL;
-                            size_t in = static_cast<size_t>(off - aoff);
-                            size_t len = (in + row_stride_ <= 4096) ? 4096 : 8192;
-                            if (aoff + len <= direct_limit_) {
-                                ssize_t n = pread_retry(fd_, dbuf, len, static_cast<off_t>(aoff), true);
-                                if (n >= static_cast<ssize_t>(in + row_stride_)) {
-                                    std::memcpy(dst, dbuf + in, row_stride_);
-                                    row_ok = true;
-                                } else {
-                                    std::memset(dst, 0, row_stride_);
-                                    uint64_t ec = io_errors_.fetch_add(1, std::memory_order_relaxed) + 1;
-                                    if (ec <= 5 || (ec & (ec - 1)) == 0) {
-                                        SPARK_LOG_WARN("Engram O_DIRECT pread failed (row=" << idx << ", ret=" << n
-                                                       << ", errno=" << errno << ", total_errors=" << ec << ")");
-                                    }
-                                }
-                            } else if (tail_fd_ >= 0) {
-                                ssize_t n = pread_retry(tail_fd_, dst, row_stride_, static_cast<off_t>(off), false);
-                                if (n == static_cast<ssize_t>(row_stride_)) {
-                                    row_ok = true;
-                                } else {
-                                    std::memset(dst, 0, row_stride_);
-                                    uint64_t ec = io_errors_.fetch_add(1, std::memory_order_relaxed) + 1;
-                                    if (ec <= 5 || (ec & (ec - 1)) == 0) {
-                                        SPARK_LOG_WARN("Engram tail-page buffered pread failed (row=" << idx << ", ret=" << n
-                                                       << ", errno=" << errno << ", total_errors=" << ec << ")");
-                                    }
-                                }
-                            } else {
-                                std::memset(dst, 0, row_stride_);
-                            }
-                        } else {
-                            ssize_t n = pread_retry(fd_, dst, row_stride_, static_cast<off_t>(off), false);
-                            if (n == static_cast<ssize_t>(row_stride_)) {
-                                row_ok = true;
-                            } else {
-                                std::memset(dst, 0, row_stride_);
-                                uint64_t ec = io_errors_.fetch_add(1, std::memory_order_relaxed) + 1;
-                                if (ec <= 5 || (ec & (ec - 1)) == 0) {
-                                    SPARK_LOG_WARN("Engram buffered pread failed (row=" << idx << ", ret=" << n
-                                                   << ", errno=" << errno << ", total_errors=" << ec << ")");
-                                }
-                            }
-                        }
-                    } else {
-                        std::memset(dst, 0, row_stride_);
-                    }
+                    bool row_ok = pread_row_into(ids[pos], raw + pos * row_stride_, dbuf);
                     if (ok_arr) ok_arr[pos] = row_ok ? 1 : 0;
                 }
                 {
@@ -359,6 +307,74 @@ void EngramTableNVMe::close() {
     ring_cursor_ = 0;
 }
 
+bool EngramTableNVMe::pread_row_into(int64_t idx, uint8_t* dst, uint8_t* aligned_dbuf) {
+    if (idx < 0 || static_cast<uint64_t>(idx) >= num_embeddings_ || fd_ < 0) {
+        std::memset(dst, 0, row_stride_);
+        return false;
+    }
+    const uint64_t off = data_offset_ + static_cast<uint64_t>(idx) * row_stride_;
+    auto note_buffered_read = [&](int bfd) {
+        if (bfd < 0) return;
+        const uint64_t est_pages_bytes = std::max<uint64_t>(4096ULL, row_stride_);
+        uint64_t prev = buffered_bytes_since_fadvise_.fetch_add(est_pages_bytes, std::memory_order_relaxed);
+        if (prev + est_pages_bytes >= (64ULL * 1024 * 1024)) {
+            buffered_bytes_since_fadvise_.store(0, std::memory_order_relaxed);
+#if defined(POSIX_FADV_DONTNEED)
+            ::posix_fadvise(bfd, 0, 0, POSIX_FADV_DONTNEED);
+#endif
+        }
+    };
+
+    if (use_direct_) {
+        const uint64_t aoff = off & ~4095ULL;
+        const size_t in = static_cast<size_t>(off - aoff);
+        const size_t len = (in + row_stride_ <= 4096) ? 4096 : 8192;
+        if (aoff + len <= direct_limit_) {
+            ssize_t n = pread_retry(fd_, aligned_dbuf, len, static_cast<off_t>(aoff), true);
+            if (n >= static_cast<ssize_t>(in + row_stride_)) {
+                std::memcpy(dst, aligned_dbuf + in, row_stride_);
+                return true;
+            }
+            std::memset(dst, 0, row_stride_);
+            uint64_t ec = io_errors_.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (ec <= 5 || (ec & (ec - 1)) == 0) {
+                SPARK_LOG_WARN("Engram O_DIRECT pread failed (row=" << idx << ", ret=" << n
+                               << ", errno=" << errno << ", total_errors=" << ec << ")");
+            }
+            return false;
+        }
+        if (tail_fd_ >= 0) {
+            ssize_t n = pread_retry(tail_fd_, dst, row_stride_, static_cast<off_t>(off), false);
+            note_buffered_read(tail_fd_);
+            if (n == static_cast<ssize_t>(row_stride_)) {
+                return true;
+            }
+            std::memset(dst, 0, row_stride_);
+            uint64_t ec = io_errors_.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (ec <= 5 || (ec & (ec - 1)) == 0) {
+                SPARK_LOG_WARN("Engram tail-page buffered pread failed (row=" << idx << ", ret=" << n
+                               << ", errno=" << errno << ", total_errors=" << ec << ")");
+            }
+            return false;
+        }
+        std::memset(dst, 0, row_stride_);
+        return false;
+    }
+
+    ssize_t n = pread_retry(fd_, dst, row_stride_, static_cast<off_t>(off), false);
+    note_buffered_read(fd_);
+    if (n == static_cast<ssize_t>(row_stride_)) {
+        return true;
+    }
+    std::memset(dst, 0, row_stride_);
+    uint64_t ec = io_errors_.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (ec <= 5 || (ec & (ec - 1)) == 0) {
+        SPARK_LOG_WARN("Engram buffered pread failed (row=" << idx << ", ret=" << n
+                       << ", errno=" << errno << ", total_errors=" << ec << ")");
+    }
+    return false;
+}
+
 void EngramTableNVMe::fetch_misses_parallel(const std::vector<int64_t>& miss_ids,
                                             std::vector<uint8_t>& miss_raw,
                                             std::vector<uint8_t>& ok_mask) {
@@ -406,53 +422,7 @@ void EngramTableNVMe::fetch_misses_parallel(const std::vector<int64_t>& miss_ids
     if (use_serial) {
         alignas(4096) uint8_t dbuf[8192];
         for (size_t i = 0; i < n; ++i) {
-            int64_t idx = miss_ids[i];
-            uint8_t* dst = miss_raw.data() + i * row_stride_;
-            if (idx >= 0 && static_cast<uint64_t>(idx) < num_embeddings_ && fd_ >= 0) {
-                uint64_t off = data_offset_ + static_cast<uint64_t>(idx) * row_stride_;
-                if (use_direct_) {
-                    uint64_t aoff = off & ~4095ULL;
-                    size_t in = static_cast<size_t>(off - aoff);
-                    size_t len = (in + row_stride_ <= 4096) ? 4096 : 8192;
-                    ssize_t r = pread_retry(fd_, dbuf, len, static_cast<off_t>(aoff), true);
-                    if (r >= static_cast<ssize_t>(in + row_stride_)) {
-                        std::memcpy(dst, dbuf + in, row_stride_);
-                        ok_mask[i] = 1;
-                    } else {
-                        std::memset(dst, 0, row_stride_);
-                        uint64_t ec = io_errors_.fetch_add(1, std::memory_order_relaxed) + 1;
-                        if (ec <= 5 || (ec & (ec - 1)) == 0) {
-                            SPARK_LOG_WARN("Engram O_DIRECT pread failed (row=" << idx << ", ret=" << r
-                                           << ", errno=" << errno << ", total_errors=" << ec << ")");
-                        }
-                    }
-                } else {
-                    ssize_t r = pread_retry(fd_, dst, row_stride_, static_cast<off_t>(off), false);
-                    if (r == static_cast<ssize_t>(row_stride_)) {
-                        ok_mask[i] = 1;
-                    } else {
-                        std::memset(dst, 0, row_stride_);
-                        uint64_t ec = io_errors_.fetch_add(1, std::memory_order_relaxed) + 1;
-                        if (ec <= 5 || (ec & (ec - 1)) == 0) {
-                            SPARK_LOG_WARN("Engram buffered pread failed (row=" << idx << ", ret=" << r
-                                           << ", errno=" << errno << ", total_errors=" << ec << ")");
-                        }
-                    }
-                }
-            } else {
-                std::memset(dst, 0, row_stride_);
-            }
-        }
-    }
-    if (!use_direct_ && fd_ >= 0) {
-        // Account for 4096B OS page granularity per random miss so buffered fallback never bloats page cache!
-        const uint64_t est_pages_bytes = static_cast<uint64_t>(n) * std::max<uint64_t>(4096ULL, row_stride_);
-        uint64_t prev = buffered_bytes_since_fadvise_.fetch_add(est_pages_bytes, std::memory_order_relaxed);
-        if (prev + est_pages_bytes >= (64ULL * 1024 * 1024)) {
-            buffered_bytes_since_fadvise_.store(0, std::memory_order_relaxed);
-#if defined(POSIX_FADV_DONTNEED)
-            ::posix_fadvise(fd_, 0, 0, POSIX_FADV_DONTNEED);
-#endif
+            ok_mask[i] = pread_row_into(miss_ids[i], miss_raw.data() + i * row_stride_, dbuf) ? 1 : 0;
         }
     }
 }

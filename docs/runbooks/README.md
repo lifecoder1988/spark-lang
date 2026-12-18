@@ -17,8 +17,8 @@ applies_to:
 ### 1.1 在目标 DGX Spark 上编译与回归验证
 
 ```bash
-# 从开发机同步并原生编译 + 运行全部 CTest（GB10 sm_121a）
-bash scripts/build_and_test_spark.sh node0
+# 从开发机同步并原生编译 + 运行全部 CTest 与 pytest（GB10 sm_121a）
+bash scripts/build_and_test_spark.sh <spark-ssh-host>
 
 # 本机使用 CMake Presets 构建（含 ASan/UBSan/TSan 预设）
 cd engine
@@ -36,13 +36,13 @@ RANK0_WEIGHTS=/data/dsv41/rank0-tp2-ws2.spkw \
 RANK1_WEIGHTS=/data/dsv41/rank1-tp2-ws2.spkw \
 TOKENIZER=/data/dsv41/tokenizer.json \
 bash scripts/serve_2x_spark.sh \
-  --rank1-host node1 \
-  --peers 10.0.0.1:29500,10.0.0.2:29500 \
+  --rank1-host <node1-ssh-host> \
+  --peers 10.200.0.1:29500,10.200.0.2:29500 \
   --engram /data/dsv41/engram_l1.spke,/data/dsv41/engram_l14.spke \
   --host 0.0.0.0 --port 8888
 ```
 
-> 先加 `--dry-run` 核对双节点命令，确认无误再正式拉起。严禁未经确认终止 `node1`/`node0` 上现有其他业务进程。
+> 先加 `--dry-run` 核对双节点（或 `scripts/serve_3x_spark.sh` 三节点）命令，确认无误再正式拉起。严禁未经确认终止目标 DGX Spark 节点上现有其他业务进程。
 
 ### 1.3 健康检查、就绪探针与指标采集
 
@@ -61,8 +61,9 @@ curl -sf http://127.0.0.1:8888/metrics
 | `SPARK_LOG_LEVEL` | `info` | 否 | 日志级别：`debug` / `info` / `warn` / `error` |
 | `SPARK_API_KEY` | 空（关闭） | 否 | Rank 0 `/v1/*` Bearer 鉴权密钥（日志不打印明文） |
 | `SPARK_MAX_BATCH` | `4` | 否 | 连续批处理最大并发槽位 `[1, 16]` |
-| `SPARK_MAX_CONNS` | `64` | 否 | HTTP 最大并发连接数 `[4, 1024]` |
+| `SPARK_MAX_CONNS` | `160` | 否 | HTTP 最大并发连接数 `[4, 4096]`（预留 `/health`/`/ready`/`/metrics` 探针余量） |
 | `SPARK_MAX_QUEUE` | `128` | 否 | 请求队列上限 `[4, 4096]` |
+| `SPARK_CTRL_TIMEOUT_SEC` | `30` | 否 | 多机 TCP 引导与控制面超时秒数（`[0, 86400]`，Worker 等待新请求保持阻塞，帧中途断连按此超时报错） |
 | `SPARK_RADIX_CACHE_MB` | `2048` | 否 | RadixAttention 前缀缓存预算（MiB，`0` 为关闭） |
 | `SPARK_ENGRAM_CACHE_MB` | `512` | 否 | 每张 Engram 表 Clock-LRU 行缓存预算（MiB） |
 | `SPARK_DISABLE_DECODE_GRAPH` | `0` | **是** | 设为 `1` 禁用 Decode CUDA Graph（排查图捕获问题用） |
@@ -93,7 +94,7 @@ curl -sf http://127.0.0.1:8888/metrics
 - 临时排障可显式传 `--transport tcp` 隔离 RDMA 硬件问题。
 
 ### 3.3 内存水位逼近 112 GiB / OOM 风险
-- 检查 `/metrics` 中的 `spark_process_max_rss_bytes` 与 `spark_radix_cache_used_bytes`，确保单机常驻权重 `<= 104 GiB`、系统可用余量 `>= 6 GiB`。
+- 检查 `/metrics`（探针免 Bearer 鉴权）中的实时常驻内存 `spark_process_resident_bytes`、峰值 `spark_process_max_rss_bytes`、`spark_radix_cache_used_bytes` 与 `spark_http_errors_total`，确保单机常驻权重 `<= 104 GiB`、系统可用余量 `>= 6 GiB`。
 - 必要时调低 `SPARK_RADIX_CACHE_MB`（如 `512`）或 `SPARK_ENGRAM_CACHE_MB`（如 `256`）。
 - 确认 Engram `.spke` 所在文件系统支持 `O_DIRECT`（日志若出现 `O_DIRECT open failed` 警告，检查文件权限与对齐）。
 

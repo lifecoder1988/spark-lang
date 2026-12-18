@@ -8,7 +8,6 @@ namespace spark {
 
 namespace {
 
-constexpr const char* kDsmlTok        = "\xEF\xBD\x9C" "DSML" "\xEF\xBD\x9C";  // ｜DSML｜
 constexpr const char* kCallsOpen      = "<\xEF\xBD\x9C" "DSML" "\xEF\xBD\x9C calls>";
 constexpr const char* kCallsClose     = "</\xEF\xBD\x9C" "DSML" "\xEF\xBD\x9C calls>";
 constexpr const char* kInvokePrefix   = "<\xEF\xBD\x9C" "DSML" "\xEF\xBD\x9C invoke";
@@ -217,12 +216,14 @@ std::string render_dsml_tools_section(const std::vector<ToolDefinition>& tools,
     return oss.str();
 }
 
-ParsedAssistantMessage parse_assistant_completion(std::string_view raw_text, bool thinking_enabled) {
+ParsedAssistantMessage parse_assistant_completion(std::string_view raw_text,
+                                                  bool thinking_enabled,
+                                                  bool has_tools) {
     ParsedAssistantMessage out;
     std::string_view rest = raw_text;
 
     if (thinking_enabled) {
-        // Strip optional leading <think> if echoed
+        // Strip optional leading <think> (and single trailing newline) if echoed
         if (rest.rfind(kThinkOpen, 0) == 0) {
             rest.remove_prefix(std::char_traits<char>::length(kThinkOpen));
             if (!rest.empty() && rest[0] == '\n') rest.remove_prefix(1);
@@ -232,21 +233,31 @@ ParsedAssistantMessage parse_assistant_completion(std::string_view raw_text, boo
             out.reasoning_content.assign(rest.substr(0, close_pos));
             out.has_reasoning = true;
             rest.remove_prefix(close_pos + std::char_traits<char>::length(kThinkClose));
-            // Trim single leading newline after </think> if followed immediately by content
-            if (!rest.empty() && rest[0] == '\n' && rest.rfind("\n\n<", 0) != 0) {
+            // Strip single leading newline immediately after </think>
+            if (!rest.empty() && rest[0] == '\n') {
                 rest.remove_prefix(1);
             }
         }
     } else {
-        // Non-thinking mode: still gracefully handle an unexpected <think>...</think> block
-        size_t open_pos = rest.find(kThinkOpen);
-        size_t close_pos = rest.find(kThinkClose);
-        if (open_pos == 0 && close_pos != std::string_view::npos) {
+        // Non-thinking mode: still gracefully handle an unexpected leading <think>...</think> block
+        if (rest.rfind(kThinkOpen, 0) == 0) {
             size_t body_s = std::char_traits<char>::length(kThinkOpen);
-            out.reasoning_content.assign(rest.substr(body_s, close_pos - body_s));
-            out.has_reasoning = !out.reasoning_content.empty();
-            rest.remove_prefix(close_pos + std::char_traits<char>::length(kThinkClose));
+            size_t close_pos = rest.find(kThinkClose, body_s);
+            if (close_pos != std::string_view::npos) {
+                if (body_s < close_pos && rest[body_s] == '\n') ++body_s;
+                out.reasoning_content.assign(rest.substr(body_s, close_pos - body_s));
+                out.has_reasoning = !out.reasoning_content.empty();
+                rest.remove_prefix(close_pos + std::char_traits<char>::length(kThinkClose));
+                if (!rest.empty() && rest[0] == '\n') {
+                    rest.remove_prefix(1);
+                }
+            }
         }
+    }
+
+    if (!has_tools) {
+        out.content.assign(rest);
+        return out;
     }
 
     size_t dsml_pos = rest.find(kCallsOpen);
@@ -304,8 +315,12 @@ std::string serialize_tool_calls_json(const std::vector<ToolCall>& calls) {
     return oss.str();
 }
 
-ToolStreamParser::ToolStreamParser(bool thinking_enabled)
-    : phase_(thinking_enabled ? Phase::Thinking : Phase::Content) {}
+ToolStreamParser::ToolStreamParser(bool thinking_enabled, bool has_tools)
+    : phase_(thinking_enabled ? Phase::Thinking : Phase::Content),
+      thinking_enabled_(thinking_enabled),
+      has_tools_(has_tools),
+      stripped_leading_think_(false),
+      strip_post_think_newline_(false) {}
 
 void ToolStreamParser::parse_completed_invokes(std::vector<Delta>& out, bool final_flush) {
     (void)final_flush;
@@ -341,12 +356,36 @@ void ToolStreamParser::parse_completed_invokes(std::vector<Delta>& out, bool fin
 }
 
 void ToolStreamParser::flush_safe_prefix(std::vector<Delta>& out, bool final_flush) {
+    constexpr std::string_view kOpenSv(kThinkOpen);
+    constexpr std::string_view kOpenNlSv("<think>\n");
+
     while (!buf_.empty()) {
         if (phase_ == Phase::Done) {
             buf_.clear();
             return;
         }
         if (phase_ == Phase::Thinking) {
+            if (!stripped_leading_think_) {
+                if (buf_.rfind(kOpenNlSv, 0) == 0) {
+                    buf_.erase(0, kOpenNlSv.size());
+                    stripped_leading_think_ = true;
+                    if (buf_.empty()) return;
+                } else if (buf_.rfind(kOpenSv, 0) == 0) {
+                    if (buf_.size() > kOpenSv.size() || final_flush) {
+                        buf_.erase(0, kOpenSv.size());
+                        stripped_leading_think_ = true;
+                        if (buf_.empty()) return;
+                    } else {
+                        return;  // Wait for next byte to check for optional '\n' after '<think>'
+                    }
+                } else if (!final_flush && buf_.size() < kOpenSv.size() &&
+                           kOpenSv.substr(0, buf_.size()) == buf_) {
+                    return;  // Hold partial prefix of "<think>"
+                } else {
+                    stripped_leading_think_ = true;
+                }
+            }
+
             size_t pos = buf_.find(kThinkClose);
             if (pos != std::string::npos) {
                 if (pos > 0) {
@@ -354,11 +393,15 @@ void ToolStreamParser::flush_safe_prefix(std::vector<Delta>& out, bool final_flu
                 }
                 buf_.erase(0, pos + std::char_traits<char>::length(kThinkClose));
                 phase_ = Phase::Content;
+                strip_post_think_newline_ = true;
+                stripped_leading_think_ = true;
                 continue;
             }
             if (final_flush) {
-                out.push_back(Delta{DeltaKind::Reasoning, std::move(buf_), -1, {}});
-                buf_.clear();
+                if (!buf_.empty()) {
+                    out.push_back(Delta{DeltaKind::Reasoning, std::move(buf_), -1, {}});
+                    buf_.clear();
+                }
                 return;
             }
             size_t hold = partial_suffix_match(buf_, kThinkClose);
@@ -370,6 +413,48 @@ void ToolStreamParser::flush_safe_prefix(std::vector<Delta>& out, bool final_flu
             return;
         }
         if (phase_ == Phase::Content) {
+            // Gracefully handle unexpected leading <think>...</think> even when thinking_enabled_ == false!
+            if (!thinking_enabled_ && !stripped_leading_think_) {
+                if (buf_.rfind(kOpenNlSv, 0) == 0) {
+                    buf_.erase(0, kOpenNlSv.size());
+                    stripped_leading_think_ = true;
+                    phase_ = Phase::Thinking;
+                    continue;
+                } else if (buf_.rfind(kOpenSv, 0) == 0) {
+                    if (buf_.size() > kOpenSv.size()) {
+                        buf_.erase(0, kOpenSv.size());
+                        stripped_leading_think_ = true;
+                        phase_ = Phase::Thinking;
+                        continue;
+                    } else if (!final_flush) {
+                        return;  // Wait 1 byte to check for optional '\n' after '<think>'
+                    } else {
+                        stripped_leading_think_ = true;
+                    }
+                } else if (!final_flush && buf_.size() < kOpenSv.size() &&
+                           kOpenSv.substr(0, buf_.size()) == buf_) {
+                    return;  // Hold partial prefix of "<think>"
+                } else {
+                    stripped_leading_think_ = true;
+                }
+            }
+
+            if (strip_post_think_newline_) {
+                if (!buf_.empty()) {
+                    if (buf_[0] == '\n') {
+                        buf_.erase(0, 1);
+                    }
+                    strip_post_think_newline_ = false;
+                    if (buf_.empty()) return;
+                }
+            }
+
+            if (!has_tools_) {
+                out.push_back(Delta{DeltaKind::Content, std::move(buf_), -1, {}});
+                buf_.clear();
+                return;
+            }
+
             size_t pos = buf_.find(kCallsOpen);
             if (pos != std::string::npos) {
                 std::string pre = buf_.substr(0, pos);

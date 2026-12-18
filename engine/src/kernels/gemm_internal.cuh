@@ -21,9 +21,16 @@ __device__ __forceinline__ uint4 qg_ld_cs_u4(const uint4* p) { return ld_cs_u4(p
 
 // Blackwell sm_121a single-cycle hardware PTX FP8 E4M3x2 -> FP32x2 decode (200+ GB/s, zero LUT!)
 __device__ __forceinline__ float2 hw_e4m3x2_to_f32x2(uint16_t raw2) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
     uint32_t h2;
     asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2) : "h"(raw2));
     return __half22float2(*reinterpret_cast<const __half2*>(&h2));
+#else
+    __nv_fp8_e4m3 lo, hi;
+    lo.__x = static_cast<uint8_t>(raw2 & 0xFFu);
+    hi.__x = static_cast<uint8_t>(raw2 >> 8);
+    return make_float2(static_cast<float>(lo), static_cast<float>(hi));
+#endif
 }
 
 
@@ -37,11 +44,16 @@ __device__ __forceinline__ void mma_m16n8k16_bf16(
     float& d0, float& d1, float& d2, float& d3,
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
     uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile(
         "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
         "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
         : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#else
+    (void)d0; (void)d1; (void)d2; (void)d3;
+    (void)a0; (void)a1; (void)a2; (void)a3; (void)b0; (void)b1;
+#endif
 }
 
 __device__ __forceinline__ uint32_t pack_f32x2_to_bf16x2(float x, float y) {
@@ -62,6 +74,18 @@ __device__ __forceinline__ uint16_t f32x2_to_e4m3x2(float a, float b) {
 }
 
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 1200
+__device__ __forceinline__ float dot_e4m3x4_sw(uint32_t x, uint32_t y) {
+    float s = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        __nv_fp8_e4m3 fx, fy;
+        fx.__x = static_cast<uint8_t>((x >> (i * 8)) & 0xFFu);
+        fy.__x = static_cast<uint8_t>((y >> (i * 8)) & 0xFFu);
+        s = fmaf(static_cast<float>(fx), static_cast<float>(fy), s);
+    }
+    return s;
+}
+
 __device__ __forceinline__ void mma_m16n8k32_e4m3(
     float& d0, float& d1, float& d2, float& d3,
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
@@ -72,6 +96,31 @@ __device__ __forceinline__ void mma_m16n8k32_e4m3(
         "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
         : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#elif defined(__CUDA_ARCH__)
+    const int lane = threadIdx.x & 31;
+    const int group = lane >> 2;
+    const int tid4 = lane & 3;
+    #pragma unroll
+    for (int tt = 0; tt < 4; ++tt) {
+        const int la = (group << 2) | tt;
+        const int lb0 = (tid4 << 3) | tt;
+        const int lb1 = lb0 + 4;
+        const uint32_t qa0 = __shfl_sync(0xffffffff, a0, la);
+        const uint32_t qa1 = __shfl_sync(0xffffffff, a1, la);
+        const uint32_t qa2 = __shfl_sync(0xffffffff, a2, la);
+        const uint32_t qa3 = __shfl_sync(0xffffffff, a3, la);
+        const uint32_t qb0_c0 = __shfl_sync(0xffffffff, b0, lb0);
+        const uint32_t qb1_c0 = __shfl_sync(0xffffffff, b1, lb0);
+        const uint32_t qb0_c1 = __shfl_sync(0xffffffff, b0, lb1);
+        const uint32_t qb1_c1 = __shfl_sync(0xffffffff, b1, lb1);
+        d0 += dot_e4m3x4_sw(qa0, qb0_c0) + dot_e4m3x4_sw(qa2, qb1_c0);
+        d1 += dot_e4m3x4_sw(qa0, qb0_c1) + dot_e4m3x4_sw(qa2, qb1_c1);
+        d2 += dot_e4m3x4_sw(qa1, qb0_c0) + dot_e4m3x4_sw(qa3, qb1_c0);
+        d3 += dot_e4m3x4_sw(qa1, qb0_c1) + dot_e4m3x4_sw(qa3, qb1_c1);
+    }
+#else
+    (void)d0; (void)d1; (void)d2; (void)d3;
+    (void)a0; (void)a1; (void)a2; (void)a3; (void)b0; (void)b1;
 #endif
 }
 #endif
@@ -97,9 +146,23 @@ __device__ __forceinline__ void mma_mxf8_m16n8k32(
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1),
           "r"(sfa), "h"(static_cast<uint16_t>(0)), "h"(static_cast<uint16_t>(0)),
           "r"(sfb), "h"(static_cast<uint16_t>(0)), "h"(static_cast<uint16_t>(0)));
+#elif defined(__CUDA_ARCH__)
+    float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f, t3 = 0.0f;
+    mma_m16n8k32_e4m3(t0, t1, t2, t3, a0, a1, a2, a3, b0, b1);
+    const int lane = threadIdx.x & 31;
+    const int tid4 = lane & 3;
+    const float sfa_row0 = ue8m0_decode(static_cast<uint8_t>(__shfl_sync(0xffffffff, sfa, lane & ~1)));
+    const float sfa_row8 = ue8m0_decode(static_cast<uint8_t>(__shfl_sync(0xffffffff, sfa, (lane & ~1) | 1)));
+    const float sfb_c0   = ue8m0_decode(static_cast<uint8_t>(__shfl_sync(0xffffffff, sfb, (tid4 * 2) << 2)));
+    const float sfb_c1   = ue8m0_decode(static_cast<uint8_t>(__shfl_sync(0xffffffff, sfb, (tid4 * 2 + 1) << 2)));
+    d0 = fmaf(t0, sfa_row0 * sfb_c0, d0);
+    d1 = fmaf(t1, sfa_row0 * sfb_c1, d1);
+    d2 = fmaf(t2, sfa_row8 * sfb_c0, d2);
+    d3 = fmaf(t3, sfa_row8 * sfb_c1, d3);
 #else
-    (void)sfa; (void)sfb;
-    mma_m16n8k32_e4m3(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
+    (void)d0; (void)d1; (void)d2; (void)d3;
+    (void)a0; (void)a1; (void)a2; (void)a3;
+    (void)b0; (void)b1; (void)sfa; (void)sfb;
 #endif
 }
 

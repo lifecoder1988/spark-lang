@@ -145,7 +145,7 @@ def decode_trellis_tile(tile_bytes_arr, scale: float, bpw_x100: int) -&gt; np.nd
       <li><strong>MXFP4 精确解包</strong>（<code>L35-L54</code>）：把官方 4-bit E2M1 查表 <code>FP4_LUT</code> 乘以 <code>UE8M0</code>（32 权重共用 1 字节指数）还原为 FP32，再送入 EXL3 编码。</li>
       <li><strong>CUDA 加速桥接</strong>（<code>tools/quantizer/cuda_bridge.py</code> + <code>engine/src/quantizer/exl3_cuda_quant.cu</code>）：Viterbi 搜索在 Python 上太慢，项目通过 C API（<code>exl3_quant_capi.h</code>）直接把 16×16 Tile 编码卸载到 GB10 GPU，速度提升上百倍。</li>
       <li><strong>按层/按专家断点续跑</strong>（<code>L370-L388</code>）：每个专家量化完把 <code>.tiles / .scales / .aux / .json</code> 缓存进 <code>.ckpt_cache/L{lid}/</code>，支持 <code>--layers 0-19</code> 分机并行跑完再一键拼装成最终 <code>rank*.spkw</code>。</li>
-      <li><strong>EP ↔ TP 极速离线重排</strong>：<code>tools/quantizer/repack_ep_to_tp.cpp</code>（纯 C++ 零 CUDA 工具）可以直接把已打包好的 EP=3 <code>.spkw</code> 转成 TP=3，无需重新读取 HF 原始权重。</li>
+      <li><strong>EP=2 ↔ TP=2 极速离线重排</strong>：<code>tools/quantizer/repack_ep_to_tp.cpp</code>（纯 C++ 零 CUDA 工具）可以直接把 2× Spark 已打包好的 EP=2 <code>.spkw</code> 零重定量重排为负载均衡的 TP=2（<code>local_inter=1152</code>），无需重新读取 HF 原始权重；3× Spark TP=3 则由 <code>pack-native --mode native-3x-tp3</code> 一步直出。</li>
     </ol>
   `
 });

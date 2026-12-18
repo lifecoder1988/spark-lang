@@ -10,6 +10,23 @@
 
 namespace spark {
 
+namespace detail {
+void set_argmax_cancel_state(bool cancel_all, const std::vector<uint8_t>* cancel_rows) noexcept;
+void get_argmax_cancel_state(bool& out_all, const std::vector<uint8_t>*& out_rows) noexcept;
+
+struct ArgmaxCancelGuard {
+    bool prev_all = false;
+    const std::vector<uint8_t>* prev_rows = nullptr;
+    explicit ArgmaxCancelGuard(bool all, const std::vector<uint8_t>* rows = nullptr) {
+        get_argmax_cancel_state(prev_all, prev_rows);
+        set_argmax_cancel_state(all, rows);
+    }
+    ~ArgmaxCancelGuard() {
+        set_argmax_cancel_state(prev_all, prev_rows);
+    }
+};
+}  // namespace detail
+
 int32_t DeepSeekV41Model::sample_logits(const float* logits_ptr,
                                         int V,
                                         const GenerationParams& params,
@@ -58,7 +75,8 @@ std::vector<int32_t> DeepSeekV41Model::generate(const std::vector<int32_t>& prom
                                                 GenerationStats* stats,
                                                 const std::function<void(int32_t)>& on_token,
                                                 const std::function<void(float*, int)>& logit_processor,
-                                                const std::vector<ImageInput>* images) {
+                                                const std::vector<ImageInput>* images,
+                                                const std::function<bool()>& should_stop) {
     if (prompt_tokens.empty()) {
         throw std::invalid_argument("DeepSeekV41Model::generate: prompt_tokens must not be empty");
     }
@@ -71,7 +89,7 @@ std::vector<int32_t> DeepSeekV41Model::generate(const std::vector<int32_t>& prom
                                     std::to_string(prompt_len) + ") exceeds runtime_max_seq_len (" +
                                     std::to_string(cfg_.runtime_max_seq_len) + ")");
     }
-    if (params.max_new_tokens <= 0) {
+    if (params.max_new_tokens <= 0 || (comm_->world_size() == 1 && should_stop && should_stop())) {
         if (stats) {
             *stats = GenerationStats{};
             stats->prompt_tokens = prompt_len;
@@ -84,19 +102,27 @@ std::vector<int32_t> DeepSeekV41Model::generate(const std::vector<int32_t>& prom
     uint64_t rng = params.seed ? params.seed : 42ULL;
     auto t0 = std::chrono::steady_clock::now();
 
-    // Apply expert_topp BEFORE prefill and RadixCache lookup so a prior lossy request never
-    // pollutes a lossless prefill or poisons the RadixPrefixCache with lossy KV snapshots!
-    if (params.expert_topp > 0.0f && params.expert_topp <= 1.0f &&
-        std::fabs(params.expert_topp - expert_topp_) > 1e-6f) {
-        set_expert_topp(params.expert_topp);
-    }
+    // RAII scope guard: apply request expert_topp for this call and ALWAYS restore default_expert_topp()
+    // on exit so a lossy request never poisons subsequent lossless calls or RadixPrefixCache!
+    const float req_topp = (std::isfinite(params.expert_topp) && params.expert_topp > 0.0f && params.expert_topp <= 1.0f)
+                               ? params.expert_topp
+                               : default_expert_topp();
+    struct ExpertToppGuard {
+        DeepSeekV41Model* self;
+        ExpertToppGuard(DeepSeekV41Model* m, float topp) : self(m) {
+            self->set_expert_topp(topp);
+        }
+        ~ExpertToppGuard() {
+            if (self) self->set_expert_topp(self->default_expert_topp());
+        }
+    } topp_guard(this, req_topp);
 
     const bool constrained = (logit_processor != nullptr || params.force_rank0_sampling);
     const bool has_images = (images != nullptr && !images->empty());
     const bool use_spec = (!constrained && params.enable_dspark && has_dspark_);
     const bool is_greedy = (params.temperature <= 0.0f);
     const bool use_gpu_greedy = (is_greedy && !constrained);
-    const bool lossless_moe = (expert_topp_ >= 1.0f - 1e-6f);
+    const bool lossless_moe = (expert_topp() >= 1.0f - 1e-6f);
     const bool use_radix = (!has_images && lossless_moe && use_radix_cache_ && params.enable_radix_cache && radix_cache_ != nullptr);
     const int block_toks = radix_cache_ ? radix_cache_->block_tokens() : 4;
     const size_t mh_stride = static_cast<size_t>(cfg_.dspark_target_layer_ids.size()) * cfg_.hidden_size;
@@ -105,7 +131,7 @@ std::vector<int32_t> DeepSeekV41Model::generate(const std::vector<int32_t>& prom
     int matched_len = 0;
     std::shared_ptr<const RadixKVSnapshot> matched_snap;
     if (use_radix && prompt_len > block_toks) {
-        auto [mlen, snap] = radix_cache_->match_prefix(prompt_tokens, use_spec);
+        auto [mlen, snap] = radix_cache_->match_prefix(prompt_tokens, use_spec, cfg_.sliding_window);
         if (snap != nullptr && mlen > 0) {
             matched_len = mlen;
             matched_snap = std::move(snap);
@@ -127,7 +153,12 @@ std::vector<int32_t> DeepSeekV41Model::generate(const std::vector<int32_t>& prom
     }
     if (matched_len > 0 && matched_snap) {
         restore_kv_snapshot(*matched_snap, prompt_tokens);
-        if (use_spec && matched_snap->last_main_hidden_bf16.size() == mh_stride && mh_stride > 0) {
+        if (use_spec && !matched_snap->has_mtp_kv) {
+            // Suffix length is guaranteed >= cfg_.sliding_window, so suffix prefill seeds all MTP slots cleanly.
+            for (auto& mkv : mtp_window_kv_) mkv.zero(stream_);
+        }
+        if (use_spec && matched_snap->has_mtp_kv &&
+            matched_snap->last_main_hidden_bf16.size() == mh_stride && mh_stride > 0) {
             SPARK_CUDA_CHECK(cudaMemcpyAsync(last_mh_dev_.data(), matched_snap->last_main_hidden_bf16.data(),
                                              mh_stride * sizeof(uint16_t), cudaMemcpyHostToDevice, stream_));
             has_last_mh = true;
@@ -158,9 +189,21 @@ std::vector<int32_t> DeepSeekV41Model::generate(const std::vector<int32_t>& prom
     int prefill_pos = matched_len;
 
     const int max_prefill_chunk = std::min(max_prefill_chunk_, cfg_.runtime_max_seq_len);
+    bool prefill_cancelled = false;
+    bool cancelled_any = false;
     for (int seg_end : seg_ends) {
         if (seg_end <= prefill_pos) continue;
         while (prefill_pos < seg_end) {
+            if (comm_->world_size() == 1 && should_stop && should_stop()) {
+                auto t_abort = std::chrono::steady_clock::now();
+                if (stats) {
+                    *stats = GenerationStats{};
+                    stats->prompt_tokens = prompt_len;
+                    stats->cached_prompt_tokens = matched_len;
+                    stats->prefill_ms = std::chrono::duration<double, std::milli>(t_abort - t0).count();
+                }
+                return {};
+            }
             // Keep idx_sc = cur_chunk * comp_len * 4 <= 128 MiB at all contexts (including 8K..32K+)
             int cur_chunk = max_prefill_chunk;
             while (cur_chunk > 256) {
@@ -174,9 +217,15 @@ std::vector<int32_t> DeepSeekV41Model::generate(const std::vector<int32_t>& prom
             std::vector<int32_t> chunk(prompt_tokens.begin() + prefill_pos, prompt_tokens.begin() + step_end);
             int c_len = static_cast<int>(chunk.size());
             bool is_last_chunk = (step_end == prompt_len);
-            logits = forward_internal(chunk, prefill_pos, false, use_spec,
-                                      (use_gpu_greedy && is_last_chunk) ? &greedy_ids : nullptr,
-                                      has_images ? images : nullptr);
+            if (is_last_chunk && comm_->world_size() > 1 && comm_->rank() == 0 && should_stop && should_stop()) {
+                prefill_cancelled = true;
+            }
+            {
+                detail::ArgmaxCancelGuard cancel_guard(use_gpu_greedy && is_last_chunk && prefill_cancelled);
+                logits = forward_internal(chunk, prefill_pos, false, use_spec,
+                                          (use_gpu_greedy && is_last_chunk) ? &greedy_ids : nullptr,
+                                          has_images ? images : nullptr);
+            }
             if (use_spec && mh_stride > 0) {
                 run_dspark_prefill_seed_dev(main_hidden_dev_.as<__nv_bfloat16>(), prefill_pos, c_len);
                 if (is_last_chunk || (use_radix && step_end == seg_end)) {
@@ -211,17 +260,26 @@ std::vector<int32_t> DeepSeekV41Model::generate(const std::vector<int32_t>& prom
         prof_.reset();
     }
 
-    auto select_next_token = [&](std::vector<float>& step_logits, const std::vector<int32_t>& g_ids) -> int32_t {
+    auto select_next_token = [&](std::vector<float>& step_logits,
+                                 const std::vector<int32_t>& g_ids,
+                                 bool already_cancelled,
+                                 bool& out_cancelled) -> int32_t {
+        out_cancelled = already_cancelled;
         if (use_gpu_greedy && !g_ids.empty()) return g_ids[0];
         int32_t tok = cfg_.eos_token_id;
         if (comm_->rank() == 0) {
-            if (logit_processor) {
-                logit_processor(step_logits.data(), cfg_.vocab_size);
+            if (already_cancelled || (should_stop && should_stop())) {
+                out_cancelled = true;
+                tok = cfg_.eos_token_id;
+            } else {
+                if (logit_processor) {
+                    logit_processor(step_logits.data(), cfg_.vocab_size);
+                }
+                tok = sample_logits(step_logits.data(), cfg_.vocab_size, params, rng);
             }
-            tok = sample_logits(step_logits.data(), cfg_.vocab_size, params, rng);
         }
         if (comm_->world_size() > 1) {
-            // Always broadcast rank-0 sampled token so non-greedy / constrained ranks stay in lockstep.
+            // Always broadcast rank-0 sampled token so non-greedy / constrained / cancelled ranks stay in lockstep.
             std::vector<int32_t> all_toks(static_cast<size_t>(comm_->world_size()), cfg_.eos_token_id);
             comm_->all_gather_bytes_host(&tok, all_toks.data(), sizeof(int32_t));
             tok = all_toks[0];
@@ -229,10 +287,19 @@ std::vector<int32_t> DeepSeekV41Model::generate(const std::vector<int32_t>& prom
         return tok;
     };
 
-    int32_t next_tok = select_next_token(logits, greedy_ids);
+    if (comm_->world_size() == 1 && should_stop && should_stop()) {
+        prefill_cancelled = true;
+    }
+    bool first_cancelled = false;
+    int32_t next_tok = select_next_token(logits, greedy_ids, prefill_cancelled, first_cancelled);
     std::vector<int32_t> output;
-    output.push_back(next_tok);
-    if (on_token) on_token(next_tok);
+    if (!first_cancelled) {
+        output.push_back(next_tok);
+        if (on_token) on_token(next_tok);
+    } else {
+        cancelled_any = true;
+        next_tok = cfg_.eos_token_id;
+    }
 
     int cur_pos = prompt_len;
     int total_drafted = 0, total_accepted = 0, skipped_steps = 0;
@@ -253,6 +320,10 @@ std::vector<int32_t> DeepSeekV41Model::generate(const std::vector<int32_t>& prom
     while (static_cast<int>(output.size()) < eff_max_new &&
            cur_pos < cfg_.runtime_max_seq_len &&
            next_tok != cfg_.eos_token_id) {
+        if (comm_->world_size() == 1 && should_stop && should_stop()) {
+            cancelled_any = true;
+            break;
+        }
         const int max_draft_fit = std::min({
             cfg_.dspark_block_size,
             cfg_.runtime_max_seq_len - 1 - cur_pos,
@@ -338,7 +409,12 @@ std::vector<int32_t> DeepSeekV41Model::generate(const std::vector<int32_t>& prom
                 verify_in.insert(verify_in.end(), drafts.begin(), drafts.end());
 
                 greedy_ids.clear();
-                auto all_l = forward_internal(verify_in, cur_pos, true, true, is_greedy ? &greedy_ids : nullptr);
+                bool verify_cancelled = (comm_->rank() == 0 && should_stop && should_stop());
+                std::vector<float> all_l;
+                {
+                    detail::ArgmaxCancelGuard cancel_guard(is_greedy && verify_cancelled);
+                    all_l = forward_internal(verify_in, cur_pos, true, true, is_greedy ? &greedy_ids : nullptr);
+                }
 
                 int accepted = 0;
                 int32_t bonus_tok = cfg_.eos_token_id;
@@ -347,8 +423,27 @@ std::vector<int32_t> DeepSeekV41Model::generate(const std::vector<int32_t>& prom
                     for (size_t i = 0; i <= drafts.size(); ++i) verify_toks[i] = greedy_ids[i];
                 } else {
                     if (comm_->rank() == 0) {
-                        for (size_t i = 0; i <= drafts.size(); ++i) {
-                            verify_toks[i] = sample_logits(all_l.data() + i * cfg_.vocab_size, cfg_.vocab_size, params, rng);
+                        if (verify_cancelled || (should_stop && should_stop())) {
+                            verify_cancelled = true;
+                        } else {
+                            const int rem_budget = eff_max_new - static_cast<int>(output.size());
+                            for (size_t i = 0; i <= drafts.size(); ++i) {
+                                float* row_logits = all_l.data() + i * static_cast<size_t>(cfg_.vocab_size);
+                                if (logit_processor) {
+                                    logit_processor(row_logits, cfg_.vocab_size);
+                                }
+                                int32_t sampled = sample_logits(row_logits, cfg_.vocab_size, params, rng);
+                                verify_toks[i] = sampled;
+                                if (i < drafts.size()) {
+                                    // Stop advancing PRNG on first rejected draft / EOS / budget limit
+                                    // so fixed seed matches --no-dspark PRNG progression identically!
+                                    if (sampled != drafts[i] ||
+                                        sampled == cfg_.eos_token_id ||
+                                        static_cast<int>(i + 1) >= rem_budget) {
+                                        break;
+                                    }
+                                }
+                            }
                         }
                     }
                     if (comm_->world_size() > 1) {
@@ -357,12 +452,26 @@ std::vector<int32_t> DeepSeekV41Model::generate(const std::vector<int32_t>& prom
                         std::memcpy(verify_toks.data(), all_vt.data(), verify_toks.size() * sizeof(int32_t));
                     }
                 }
+
+                if (verify_cancelled) {
+                    cancelled_any = true;
+                    rollback_compressor_after_verify(comp_ckpts, cur_pos, 1);
+                    next_tok = cfg_.eos_token_id;
+                    break;
+                }
+
+                bool stopped_mid_verify_1rank = false;
                 for (size_t i = 0; i < drafts.size(); ++i) {
                     int32_t target_tok = verify_toks[i];
                     if (target_tok == drafts[i]) {
                         output.push_back(target_tok);
                         if (on_token) on_token(target_tok);
                         ++accepted;
+                        if (comm_->world_size() == 1 && should_stop && should_stop()) {
+                            stopped_mid_verify_1rank = true;
+                            cancelled_any = true;
+                            break;
+                        }
                         if (target_tok == cfg_.eos_token_id || static_cast<int>(output.size()) >= eff_max_new) {
                             bonus_tok = target_tok;
                             break;
@@ -381,6 +490,9 @@ std::vector<int32_t> DeepSeekV41Model::generate(const std::vector<int32_t>& prom
                 if (accepted < static_cast<int>(drafts.size())) {
                     // Roll back rejected compressed KV groups so comp_len never drifts ahead!
                     rollback_compressor_after_verify(comp_ckpts, cur_pos, 1 + accepted);
+                }
+                if (stopped_mid_verify_1rank) {
+                    break;
                 }
                 if (!used_copy && params.dspark_adaptive && eff_conf_thresh >= 0.0f) {
                     float step_acc = static_cast<float>(accepted) / static_cast<float>(drafts.size());
@@ -432,9 +544,19 @@ std::vector<int32_t> DeepSeekV41Model::generate(const std::vector<int32_t>& prom
 
         // Standard single-token decode step (uses per-layer CUDA Graph for FFN/MoE!)
         greedy_ids.clear();
-        logits = forward_internal({next_tok}, cur_pos, false, use_spec, use_gpu_greedy ? &greedy_ids : nullptr);
+        bool step_cancel = (comm_->rank() == 0 && should_stop && should_stop());
+        {
+            detail::ArgmaxCancelGuard cancel_guard(use_gpu_greedy && step_cancel);
+            logits = forward_internal({next_tok}, cur_pos, false, use_spec, use_gpu_greedy ? &greedy_ids : nullptr);
+        }
         ++cur_pos;
-        next_tok = select_next_token(logits, greedy_ids);
+        bool tok_cancelled = false;
+        next_tok = select_next_token(logits, greedy_ids, step_cancel, tok_cancelled);
+        if (tok_cancelled) {
+            cancelled_any = true;
+            next_tok = cfg_.eos_token_id;
+            break;
+        }
         output.push_back(next_tok);
         if (on_token) on_token(next_tok);
         if (use_spec && mh_stride > 0) {
@@ -446,8 +568,8 @@ std::vector<int32_t> DeepSeekV41Model::generate(const std::vector<int32_t>& prom
         }
     }
 
-    // Cache completed multi-turn prefix if ending on a clean block boundary
-    if (use_radix && cur_pos > prompt_len && (cur_pos % block_toks == 0) &&
+    // Cache completed multi-turn prefix if ending on a clean block boundary (skip if cancelled)
+    if (!cancelled_any && use_radix && cur_pos > prompt_len && (cur_pos % block_toks == 0) &&
         static_cast<int>(token_history_.size()) >= cur_pos) {
         std::vector<uint16_t> last_mh_snap;
         if (has_last_mh) {

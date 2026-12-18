@@ -49,8 +49,11 @@ private:
         GenerationParams params;
         bool is_completion = false;
         bool stream = false;
+        bool include_usage = false;
         bool thinking = true;
         bool has_tools = false;
+        int client_fd = -1;
+        std::shared_ptr<std::atomic<bool>> client_disconnected;
         std::string request_id;
         int64_t created_ts = 0;
         std::shared_ptr<JsonSchemaConstrainedDecoder> constrained;
@@ -75,8 +78,9 @@ private:
     std::shared_ptr<Communicator> comm_;
     std::string served_model_name_;
     std::string api_key_;
+    float default_expert_topp_ = 1.0f;
     int max_batch_ = 4;
-    int max_concurrent_conns_ = 64;
+    int max_concurrent_conns_ = 160;
     size_t max_pending_reqs_ = 128;
     std::atomic<bool> stop_requested_{false};
     std::atomic<int> bound_port_{0};
@@ -87,6 +91,7 @@ private:
     // Prometheus telemetry counters
     std::atomic<uint64_t> metrics_requests_total_{0};
     std::atomic<uint64_t> metrics_requests_errors_{0};
+    std::atomic<uint64_t> metrics_http_errors_{0};
     std::atomic<uint64_t> metrics_prompt_tokens_{0};
     std::atomic<uint64_t> metrics_generated_tokens_{0};
     std::atomic<uint64_t> metrics_dspark_drafted_{0};

@@ -69,10 +69,10 @@ void verify_cluster_consistency(Communicator& comm, uint64_t config_hash) {
     for (int r = 1; r < comm.world_size(); ++r) {
         if (all_hashes[static_cast<size_t>(r)] != all_hashes[0]) {
             std::ostringstream oss;
-            oss << "Cluster RuntimeConfig mismatch between rank 0 (hash=0x"
+            oss << "Cluster configuration/feature mismatch between rank 0 (hash=0x"
                 << std::hex << all_hashes[0] << ") and rank " << std::dec << r
                 << " (hash=0x" << std::hex << all_hashes[static_cast<size_t>(r)]
-                << ")! Ensure SPARK_* environment variables match across all DGX Spark nodes.";
+                << ")! Ensure SPARK_* environment variables and CLI flags (--engram, --overlay, --vision-spkw, --expert-topp) match across all DGX Spark nodes.";
             throw std::runtime_error(oss.str());
         }
     }

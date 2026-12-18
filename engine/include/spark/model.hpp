@@ -2,6 +2,7 @@
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <future>
@@ -83,8 +84,8 @@ struct LayerKVCache {
     // Partial group buffer for compress_ratio > 1 (plus 8-slot GPU ring for zero-sync ratio=2 decode/verify)
     std::vector<float> comp_kv_state;
     std::vector<float> comp_score_state;
-    GpuBuffer comp_kv_ring_dev;     // [8, head_dim] FP32
-    GpuBuffer comp_score_ring_dev;  // [8, head_dim] FP32
+    GpuBuffer comp_kv_ring_dev;     // [32, head_dim] FP32
+    GpuBuffer comp_score_ring_dev;  // [32, head_dim] FP32
     int comp_len = 0;
 };
 
@@ -117,14 +118,18 @@ public:
                                   GenerationStats* stats = nullptr,
                                   const std::function<void(int32_t)>& on_token = nullptr,
                                   const std::function<void(float*, int)>& logit_processor = nullptr,
-                                  const std::vector<ImageInput>* images = nullptr);
+                                  const std::vector<ImageInput>* images = nullptr,
+                                  const std::function<bool()>& should_stop = nullptr);
 
     // Iteration-level continuous batching across up to `max_batch` concurrent KV slots.
     // All active sequences share one batched forward pass (embed, Engram, mHC, QKV/WO, MoE, RDMA, LM head);
-    // CSA2 KV cache update & sparse attention execute per slot. Supports both plain and DSpark modes.
+    // CSA2 KV cache update & sparse attention execute per slot. Supports both plain and DSpark modes,
+    // real-time per-slot token streaming (`on_slot_token(req_idx, tok)`), and lockstep cancellation.
     std::vector<BatchResult> generate_batch(const std::vector<BatchRequest>& requests,
                                             int max_batch = 4,
-                                            BatchStats* batch_stats = nullptr);
+                                            BatchStats* batch_stats = nullptr,
+                                            const std::function<void(int, int32_t)>& on_slot_token = nullptr,
+                                            const std::function<bool(int)>& should_stop_slot = nullptr);
 
     bool has_dspark() const { return has_dspark_; }
     bool has_vision() const { return vision_encoder_ && vision_encoder_->is_available(); }
@@ -133,7 +138,10 @@ public:
     void reset_profile() { prof_.reset(); }
     void print_profile(const char* label) const;
     void set_expert_topp(float topp);
-    float expert_topp() const { return expert_topp_; }
+    void set_default_expert_topp(float topp);
+    float expert_topp() const { return expert_topp_.load(std::memory_order_relaxed); }
+    float default_expert_topp() const { return default_expert_topp_.load(std::memory_order_relaxed); }
+    uint64_t runtime_feature_hash() const;
     const ModelConfig& config() const { return cfg_; }
     const WeightStore& weights() const { return *weights_; }
 
@@ -148,6 +156,7 @@ private:
         std::vector<LayerKVCache> kv_caches;
         std::vector<GpuBuffer> mtp_window_kv;
         std::vector<int32_t> token_history;
+        std::vector<uint8_t> image_mask_history;
         int active_kv_source_layer = -1;
         GpuBuffer shared_topk_idxs_dev;
         int shared_topk_seqlen = 0;
@@ -325,7 +334,10 @@ private:
     bool use_radix_cache_ = true;
     bool use_bf16_rdma_ = true;
     bool profile_enabled_ = false;
-    float expert_topp_ = 1.0f;
+    std::atomic<float> expert_topp_{1.0f};
+    std::atomic<float> default_expert_topp_{1.0f};
+    GpuBuffer expert_topp_dev_;
+    int rope_len_ = 0;
     bool tp_attn_ = false;
     int n_local_heads_ = 0;
     int n_local_groups_ = 0;
@@ -376,6 +388,7 @@ private:
     static constexpr int kMaxGraphM = 24;
     int max_prefill_chunk_ = 2048;
     std::vector<cudaGraphExec_t> decode_ffn_graphs_;
+    std::vector<uint8_t> decode_ffn_warmed_;
     std::vector<cudaGraphExec_t> seg_attn_pre_graphs_;
     std::vector<cudaGraphExec_t> seg_attn_post_graphs_;
     std::vector<cudaGraphExec_t> seg_ffn_graphs_;

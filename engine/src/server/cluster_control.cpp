@@ -3,6 +3,7 @@
 #include "spark/vision.hpp"
 
 #include <algorithm>
+#include <sstream>
 #include <stdexcept>
 #include <vector>
 
@@ -53,6 +54,7 @@ GenerationParams unpack_req_hdr(const CtrlHeader& h) {
 void run_cluster_worker_loop(DeepSeekV41Model& model, Communicator& comm) {
     SPARK_LOG_INFO("Worker rank " << comm.rank() << "/" << comm.world_size()
                    << " entering zero-spin collective serve loop");
+    const int max_seq_len = model.config().runtime_max_seq_len;
     while (true) {
         CtrlHeader hdr{};
         comm.broadcast_ctrl_bytes_host(&hdr, sizeof(hdr), 0);
@@ -64,14 +66,23 @@ void run_cluster_worker_loop(DeepSeekV41Model& model, Communicator& comm) {
         if (hdr.magic == kSparkBatchMagic) {
             int n_reqs = hdr.count;
             int max_batch = std::max(1, hdr.max_new_or_batch);
-            if (n_reqs <= 0 || n_reqs > 1024) break;
+            if (n_reqs <= 0 || n_reqs > 1024) {
+                std::string msg = "Worker received invalid batch request count: " + std::to_string(n_reqs);
+                SPARK_LOG_ERROR("Worker rank " << comm.rank() << ": " << msg);
+                throw std::runtime_error(msg);
+            }
             std::vector<BatchRequest> breqs;
             breqs.reserve(static_cast<size_t>(n_reqs));
             for (int i = 0; i < n_reqs; ++i) {
                 CtrlHeader rh{};
                 comm.broadcast_ctrl_bytes_host(&rh, sizeof(rh), 0);
-                if (rh.magic != kSparkReqMagic || rh.count <= 0) {
-                    throw std::runtime_error("Worker received malformed batch item header");
+                if (rh.magic != kSparkReqMagic || rh.count <= 0 || rh.count > max_seq_len) {
+                    std::ostringstream oss;
+                    oss << "Worker received malformed batch item header (magic=0x"
+                        << std::hex << rh.magic << std::dec << ", count=" << rh.count
+                        << ", max_seq_len=" << max_seq_len << ")";
+                    SPARK_LOG_ERROR("Worker rank " << comm.rank() << ": " << oss.str());
+                    throw std::runtime_error(oss.str());
                 }
                 std::vector<int32_t> pids(static_cast<size_t>(rh.count), 0);
                 comm.broadcast_ctrl_bytes_host(pids.data(), pids.size() * sizeof(int32_t), 0);
@@ -80,7 +91,19 @@ void run_cluster_worker_loop(DeepSeekV41Model& model, Communicator& comm) {
             model.generate_batch(breqs, max_batch, nullptr);
             continue;
         }
-        if (hdr.magic != kSparkReqMagic || hdr.count <= 0) break;
+        if (hdr.magic != kSparkReqMagic) {
+            std::ostringstream oss;
+            oss << "Worker received invalid CtrlHeader magic: 0x" << std::hex << hdr.magic;
+            SPARK_LOG_ERROR("Worker rank " << comm.rank() << ": " << oss.str());
+            throw std::runtime_error(oss.str());
+        }
+        if (hdr.count <= 0 || hdr.count > max_seq_len) {
+            std::ostringstream oss;
+            oss << "Worker received invalid prompt token count: " << hdr.count
+                << " (runtime_max_seq_len=" << max_seq_len << ")";
+            SPARK_LOG_ERROR("Worker rank " << comm.rank() << ": " << oss.str());
+            throw std::runtime_error(oss.str());
+        }
         std::vector<int32_t> prompt_ids(static_cast<size_t>(hdr.count), 0);
         comm.broadcast_ctrl_bytes_host(prompt_ids.data(), prompt_ids.size() * sizeof(int32_t), 0);
         std::vector<ImageInput> images;

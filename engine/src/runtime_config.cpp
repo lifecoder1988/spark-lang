@@ -112,9 +112,10 @@ RuntimeConfig RuntimeConfig::from_env() {
 
     c.rdma_fp32              = parse_bool_env("SPARK_RDMA_FP32", false);
     c.rdma_dual_kb           = static_cast<size_t>(parse_long_env("SPARK_RDMA_DUAL_KB", 32, 4, 8192));
+    c.ctrl_timeout_sec       = static_cast<int>(parse_long_env("SPARK_CTRL_TIMEOUT_SEC", 30, 0, 86400));
 
     c.max_batch              = static_cast<int>(parse_long_env("SPARK_MAX_BATCH", 4, 1, 16));
-    c.max_conns              = static_cast<int>(parse_long_env("SPARK_MAX_CONNS", 64, 4, 1024));
+    c.max_conns              = static_cast<int>(parse_long_env("SPARK_MAX_CONNS", 160, 4, 4096));
     c.max_queue              = static_cast<size_t>(parse_long_env("SPARK_MAX_QUEUE", 128, 4, 4096));
     if (const char* key = std::getenv("SPARK_API_KEY"); key != nullptr) {
         c.api_key = key;

@@ -1,15 +1,22 @@
 #include "comm_internal.hpp"
 #include "spark/comm.hpp"
 #include "spark/memory.hpp"
+#include "spark/runtime_config.hpp"
 
 #include <arpa/inet.h>
 #include <cuda_bf16.h>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
+
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <cstring>
@@ -82,21 +89,85 @@ void recv_all(int fd, void* buf, size_t len) {
     }
 }
 
-// Zero-spin infinite-wait control-plane recv using poll() (immune to SO_RCVTIMEO).
+struct UniqueFd {
+    int fd = -1;
+    UniqueFd() = default;
+    explicit UniqueFd(int f) : fd(f) {}
+    UniqueFd(const UniqueFd&) = delete;
+    UniqueFd& operator=(const UniqueFd&) = delete;
+    UniqueFd(UniqueFd&& o) noexcept : fd(o.fd) { o.fd = -1; }
+    UniqueFd& operator=(UniqueFd&& o) noexcept {
+        if (this != &o) {
+            reset();
+            fd = o.fd;
+            o.fd = -1;
+        }
+        return *this;
+    }
+    ~UniqueFd() { reset(); }
+    void reset(int nfd = -1) noexcept {
+        if (fd >= 0) ::close(fd);
+        fd = nfd;
+    }
+    int release() noexcept {
+        int t = fd;
+        fd = -1;
+        return t;
+    }
+};
+
+void resolve_ipv4_endpoint(const std::string& host, int port, sockaddr_in& out_addr) {
+    struct addrinfo hints{};
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    struct addrinfo* res = nullptr;
+    std::string port_str = std::to_string(port);
+    int rc = ::getaddrinfo(host.c_str(), port_str.c_str(), &hints, &res);
+    if (rc != 0 || !res) {
+        throw std::runtime_error("Failed to resolve IPv4 peer address '" + host + ":" + port_str +
+                                 "': " + ::gai_strerror(rc));
+    }
+    std::memcpy(&out_addr, res->ai_addr, sizeof(sockaddr_in));
+    ::freeaddrinfo(res);
+}
+
+// Bounded-wait control-plane recv using poll() configured via RuntimeConfig::global().ctrl_timeout_sec.
 void recv_all_ctrl_blocking(int fd, void* buf, size_t len) {
+    if (len == 0) return;
     uint8_t* p = static_cast<uint8_t*>(buf);
     size_t got = 0;
+    const int cfg_sec = RuntimeConfig::global().ctrl_timeout_sec;
+    const int64_t first_byte_ms = (cfg_sec > 0)
+        ? std::clamp<int64_t>(static_cast<int64_t>(cfg_sec) * 1000LL, 15000LL, 86400000LL)
+        : -1LL;
+    auto phase_deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(first_byte_ms > 0 ? first_byte_ms : 0);
     while (got < len) {
+        int timeout_ms = -1;
+        if (cfg_sec > 0) {
+            auto now = std::chrono::steady_clock::now();
+            auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(phase_deadline - now).count();
+            if (rem <= 0) {
+                throw std::runtime_error("TCP ctrl poll timed out");
+            }
+            timeout_ms = static_cast<int>(std::min<int64_t>(rem, 86400000LL));
+        }
         struct pollfd pfd{};
         pfd.fd = fd;
         pfd.events = POLLIN;
-        int pr = ::poll(&pfd, 1, -1);
+        int pr = ::poll(&pfd, 1, timeout_ms);
         if (pr < 0) {
             if (errno == EINTR) continue;
             throw std::runtime_error("TCP ctrl poll failed");
         }
+        if (pr == 0) {
+            throw std::runtime_error("TCP ctrl poll timed out");
+        }
         if (pfd.revents & (POLLERR | POLLNVAL)) {
             throw std::runtime_error("TCP ctrl socket error");
+        }
+        if ((pfd.revents & POLLHUP) && !(pfd.revents & POLLIN)) {
+            throw std::runtime_error("TCP ctrl peer disconnected (POLLHUP)");
         }
         ssize_t n = ::recv(fd, p + got, len - got, 0);
         if (n < 0) {
@@ -105,6 +176,9 @@ void recv_all_ctrl_blocking(int fd, void* buf, size_t len) {
         }
         if (n == 0) throw std::runtime_error("TCP ctrl peer disconnected");
         got += static_cast<size_t>(n);
+        if (cfg_sec > 0 && got < len) {
+            phase_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(15000);
+        }
     }
 }
 
@@ -182,17 +256,26 @@ public:
             if (rank_ > 0) {
                 accept_th = std::thread([&]() {
                     try {
-                        for (int i = 0; i < rank_; ++i) {
-                            int cfd = ::accept(listen_fd, nullptr, nullptr);
-                            if (cfd < 0) throw std::runtime_error("accept() failed");
-                            set_sock_opts(cfd);
-                            int32_t peer_rank = -1;
-                            recv_all(cfd, &peer_rank, sizeof(peer_rank));
-                            if (peer_rank < 0 || peer_rank >= rank_ || peer_fds_[peer_rank] >= 0) {
-                                ::close(cfd);
-                                throw std::runtime_error("Unexpected or duplicate peer_rank on accept");
+                        int accepted = 0;
+                        while (accepted < rank_) {
+                            UniqueFd cfd(::accept(listen_fd, nullptr, nullptr));
+                            if (cfd.fd < 0) {
+                                if (errno == EINTR) continue;
+                                throw std::runtime_error("accept() failed");
                             }
-                            peer_fds_[peer_rank] = cfd;
+                            set_sock_opts(cfd.fd);
+                            int32_t peer_rank = -1;
+                            try {
+                                recv_all(cfd.fd, &peer_rank, sizeof(peer_rank));
+                            } catch (const std::exception&) {
+                                // Ignore stray/empty port-probe connections without aborting bootstrap
+                                continue;
+                            }
+                            if (peer_rank < 0 || peer_rank >= rank_ || peer_fds_[peer_rank] >= 0) {
+                                continue;
+                            }
+                            peer_fds_[peer_rank] = cfd.release();
+                            ++accepted;
                         }
                     } catch (...) {
                         accept_err = std::current_exception();
@@ -206,32 +289,27 @@ public:
                 int pp = 0;
                 parse_host_port(topo.peer_addrs[p], ph, pp);
                 sockaddr_in addr{};
-                addr.sin_family = AF_INET;
-                addr.sin_port = htons(static_cast<uint16_t>(pp));
-                if (inet_pton(AF_INET, ph.c_str(), &addr.sin_addr) != 1) {
-                    throw std::runtime_error("Invalid IPv4 peer address: " + ph);
-                }
-                int fd = -1;
-                for (int attempt = 0; attempt < 100; ++attempt) {
-                    fd = ::socket(AF_INET, SOCK_STREAM, 0);
-                    if (fd < 0) {
+                resolve_ipv4_endpoint(ph, pp, addr);
+                UniqueFd fd;
+                for (int attempt = 0; attempt < 200; ++attempt) {
+                    fd.reset(::socket(AF_INET, SOCK_STREAM, 0));
+                    if (fd.fd < 0) {
                         std::this_thread::sleep_for(std::chrono::milliseconds(50));
                         continue;
                     }
-                    if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0) {
+                    if (::connect(fd.fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0) {
                         break;
                     }
-                    ::close(fd);
-                    fd = -1;
+                    fd.reset();
                     std::this_thread::sleep_for(std::chrono::milliseconds(50));
                 }
-                if (fd < 0) {
+                if (fd.fd < 0) {
                     throw std::runtime_error("Failed to connect to peer " + topo.peer_addrs[p]);
                 }
-                set_sock_opts(fd);
+                set_sock_opts(fd.fd);
                 int32_t my_r = rank_;
-                send_all(fd, &my_r, sizeof(my_r));
-                peer_fds_[p] = fd;
+                send_all(fd.fd, &my_r, sizeof(my_r));
+                peer_fds_[p] = fd.release();
             }
 
             if (accept_th.joinable()) accept_th.join();
@@ -257,18 +335,25 @@ public:
 
     void all_reduce_sum_f32_host(float* buf, size_t count) override {
         if (count == 0) return;
-        std::vector<float> local(buf, buf + count);
-        std::vector<float> peer_buf(count);
+        std::vector<float> all_vals(static_cast<size_t>(world_size_) * count);
+        float* my_slice = all_vals.data() + static_cast<size_t>(rank_) * count;
+        std::memcpy(my_slice, buf, count * sizeof(float));
         for (int p = 0; p < world_size_; ++p) {
             if (p == rank_) continue;
+            float* peer_slice = all_vals.data() + static_cast<size_t>(p) * count;
             if (rank_ < p) {
-                send_all(peer_fds_[p], local.data(), count * sizeof(float));
-                recv_all(peer_fds_[p], peer_buf.data(), count * sizeof(float));
+                send_all(peer_fds_[p], my_slice, count * sizeof(float));
+                recv_all(peer_fds_[p], peer_slice, count * sizeof(float));
             } else {
-                recv_all(peer_fds_[p], peer_buf.data(), count * sizeof(float));
-                send_all(peer_fds_[p], local.data(), count * sizeof(float));
+                recv_all(peer_fds_[p], peer_slice, count * sizeof(float));
+                send_all(peer_fds_[p], my_slice, count * sizeof(float));
             }
-            for (size_t i = 0; i < count; ++i) buf[i] += peer_buf[i];
+        }
+        // Accumulate in deterministic canonical rank order (0 .. world_size_ - 1)
+        std::memcpy(buf, all_vals.data(), count * sizeof(float));
+        for (int p = 1; p < world_size_; ++p) {
+            const float* src = all_vals.data() + static_cast<size_t>(p) * count;
+            for (size_t i = 0; i < count; ++i) buf[i] += src[i];
         }
     }
 

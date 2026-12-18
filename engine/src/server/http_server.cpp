@@ -23,6 +23,7 @@
 #include <csignal>
 #include <cstring>
 #include <ctime>
+#include <fstream>
 #include <random>
 #include <sstream>
 #include <stdexcept>
@@ -47,7 +48,7 @@ uint64_t generate_random_seed(uint64_t seq) {
     return s ? s : 1ULL;
 }
 
-uint64_t current_rss_bytes() {
+uint64_t max_rss_bytes() {
 #ifdef __linux__
     struct rusage ru{};
     if (::getrusage(RUSAGE_SELF, &ru) == 0 && ru.ru_maxrss > 0) {
@@ -55,6 +56,31 @@ uint64_t current_rss_bytes() {
     }
 #endif
     return 0;
+}
+
+uint64_t live_resident_bytes() {
+#ifdef __linux__
+    std::ifstream f("/proc/self/statm");
+    uint64_t total_pages = 0, rss_pages = 0;
+    if (f >> total_pages >> rss_pages) {
+        long page_sz = ::sysconf(_SC_PAGESIZE);
+        if (page_sz > 0) {
+            return rss_pages * static_cast<uint64_t>(page_sz);
+        }
+    }
+    return max_rss_bytes();
+#else
+    return 0;
+#endif
+}
+
+bool poll_socket_disconnected(int fd) noexcept {
+    if (fd < 0) return false;
+    struct pollfd pfd{};
+    pfd.fd = fd;
+    pfd.events = 0;
+    int rc = ::poll(&pfd, 1, 0);
+    return rc > 0 && ((pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) != 0);
 }
 
 }  // namespace
@@ -65,6 +91,7 @@ OpenAIServer::OpenAIServer(DeepSeekV41Model& model,
                            std::string served_model_name)
     : model_(model), tokenizer_(tokenizer), comm_(std::move(comm)), served_model_name_(std::move(served_model_name)) {
     const auto& rcfg = RuntimeConfig::global();
+    default_expert_topp_ = model_.default_expert_topp();
     max_batch_ = rcfg.max_batch;
     max_concurrent_conns_ = rcfg.max_conns;
     max_pending_reqs_ = rcfg.max_queue;
@@ -109,6 +136,9 @@ std::string OpenAIServer::handle_metrics() const {
         << "# HELP spark_requests_errors_total Total inference requests that failed\n"
         << "# TYPE spark_requests_errors_total counter\n"
         << "spark_requests_errors_total " << metrics_requests_errors_.load(std::memory_order_relaxed) << "\n"
+        << "# HELP spark_http_errors_total Total HTTP 4xx/5xx error responses returned\n"
+        << "# TYPE spark_http_errors_total counter\n"
+        << "spark_http_errors_total " << metrics_http_errors_.load(std::memory_order_relaxed) << "\n"
         << "# HELP spark_active_connections Current active HTTP connections\n"
         << "# TYPE spark_active_connections gauge\n"
         << "spark_active_connections " << active_conns_.load(std::memory_order_relaxed) << "\n"
@@ -136,9 +166,12 @@ std::string OpenAIServer::handle_metrics() const {
         << "# HELP spark_radix_cache_used_bytes RadixAttention prefix cache memory usage in bytes\n"
         << "# TYPE spark_radix_cache_used_bytes gauge\n"
         << "spark_radix_cache_used_bytes " << rc.current_bytes << "\n"
+        << "# HELP spark_process_resident_bytes Process live resident set size in bytes\n"
+        << "# TYPE spark_process_resident_bytes gauge\n"
+        << "spark_process_resident_bytes " << live_resident_bytes() << "\n"
         << "# HELP spark_process_max_rss_bytes Process peak resident set size in bytes\n"
         << "# TYPE spark_process_max_rss_bytes gauge\n"
-        << "spark_process_max_rss_bytes " << current_rss_bytes() << "\n";
+        << "spark_process_max_rss_bytes " << max_rss_bytes() << "\n";
     return oss.str();
 }
 
@@ -187,11 +220,8 @@ std::string OpenAIServer::build_chat_json(const std::string& req_id,
             << ",\"prompt_tokens_details\":{\"cached_tokens\":" << st.cached_prompt_tokens << "}}}";
     } else {
         const std::string raw_reply = decode_preserving_markup(clean_ids);
-        auto parsed = parse_assistant_completion(raw_reply, thinking);
-        if (!has_tools) {
-            parsed.tool_calls.clear();
-        }
-        const bool called_tools = !parsed.tool_calls.empty();
+        auto parsed = parse_assistant_completion(raw_reply, thinking, has_tools);
+        const bool called_tools = has_tools && !parsed.tool_calls.empty();
         const std::string finish_reason = called_tools
             ? "tool_calls"
             : (hit_eos ? "stop" : (static_cast<int>(out_ids.size()) >= max_new_tokens ? "length" : "stop"));
@@ -221,11 +251,19 @@ std::string OpenAIServer::build_chat_json(const std::string& req_id,
 }
 
 void OpenAIServer::handle_client(int client_fd) {
+    auto send_err = [&](const std::string& status,
+                        const std::string& message,
+                        const std::string& type = "invalid_request_error",
+                        const std::string& code = "") {
+        metrics_http_errors_.fetch_add(1, std::memory_order_relaxed);
+        http::send_openai_error(client_fd, status, message, type, code);
+    };
+
     http::HttpRequest req;
     std::string err_status, err_msg;
     if (!http::read_http_request(client_fd, req, err_status, err_msg)) {
         if (!err_status.empty()) {
-            http::send_openai_error(client_fd, err_status, err_msg);
+            send_err(err_status, err_msg);
         }
         return;
     }
@@ -249,6 +287,7 @@ void OpenAIServer::handle_client(int client_fd) {
 
     if (req.method == "GET" && req.path == "/ready") {
         if (stop_requested_.load() || g_signal_stop || bound_port_.load() <= 0) {
+            metrics_http_errors_.fetch_add(1, std::memory_order_relaxed);
             http::send_http_response(client_fd, "503 Service Unavailable", "application/json", "{\"ready\":false}");
         } else {
             http::send_http_response(client_fd, "200 OK", "application/json", "{\"ready\":true}");
@@ -256,7 +295,12 @@ void OpenAIServer::handle_client(int client_fd) {
         return;
     }
 
-    // Optional Bearer token authentication on /metrics and /v1/* endpoints (RFC 7235 case-insensitive scheme, constant-time compare).
+    if (req.method == "GET" && req.path == "/metrics") {
+        http::send_http_response(client_fd, "200 OK", "text/plain; version=0.0.4; charset=utf-8", handle_metrics());
+        return;
+    }
+
+    // Optional Bearer token authentication on /v1/* endpoints (RFC 7235 case-insensitive scheme, constant-time compare).
     auto check_bearer_auth = [&]() -> bool {
         if (api_key_.empty()) return true;
         auto it = req.headers.find("authorization");
@@ -275,19 +319,8 @@ void OpenAIServer::handle_client(int client_fd) {
         return diff == 0u;
     };
 
-    if (req.method == "GET" && req.path == "/metrics") {
-        if (!check_bearer_auth()) {
-            http::send_openai_error(client_fd, "401 Unauthorized", "Invalid or missing API key",
-                                    "authentication_error", "invalid_api_key");
-            return;
-        }
-        http::send_http_response(client_fd, "200 OK", "text/plain; version=0.0.4; charset=utf-8", handle_metrics());
-        return;
-    }
-
     if (!check_bearer_auth()) {
-        http::send_openai_error(client_fd, "401 Unauthorized", "Invalid or missing API key",
-                                "authentication_error", "invalid_api_key");
+        send_err("401 Unauthorized", "Invalid or missing API key", "authentication_error", "invalid_api_key");
         return;
     }
 
@@ -299,43 +332,70 @@ void OpenAIServer::handle_client(int client_fd) {
     const bool is_chat = (req.method == "POST" && req.path == "/v1/chat/completions");
     const bool is_comp = (req.method == "POST" && req.path == "/v1/completions");
     if (!is_chat && !is_comp) {
-        http::send_openai_error(client_fd, "404 Not Found", "Endpoint not found: " + req.path,
-                                "invalid_request_error", "not_found");
+        send_err("404 Not Found", "Endpoint not found: " + req.path, "invalid_request_error", "not_found");
+        return;
+    }
+
+    // Enforce inference connection cap on POST /v1/* while leaving probe headroom for /health, /ready, /metrics, OPTIONS.
+    if (active_conns_.load(std::memory_order_relaxed) > max_concurrent_conns_) {
+        send_err("503 Service Unavailable", "Too many concurrent inference connections", "server_error");
         return;
     }
 
     JsonValue root;
     std::string jerr;
     if (!JsonParser::parse(req.body, root, &jerr) || !root.is_object()) {
-        http::send_openai_error(client_fd, "400 Bad Request",
-                                "Invalid JSON body: " + (jerr.empty() ? "root must be an object" : jerr));
+        send_err("400 Bad Request", "Invalid JSON body: " + (jerr.empty() ? "root must be an object" : jerr));
         return;
     }
 
     auto pr = std::make_shared<PendingChatReq>();
     pr->is_completion = is_comp;
+    pr->client_fd = client_fd;
+    pr->client_disconnected = std::make_shared<std::atomic<bool>>(false);
+    struct ClientDisconnectGuard {
+        std::shared_ptr<std::atomic<bool>> flag;
+        ~ClientDisconnectGuard() {
+            if (flag) flag->store(true, std::memory_order_relaxed);
+        }
+    } disc_guard{pr->client_disconnected};
+
     const uint64_t seq = req_seq_.fetch_add(1);
     pr->request_id = (is_comp ? "cmpl-spark-" : "chatcmpl-spark-") + std::to_string(seq);
     pr->created_ts = static_cast<int64_t>(std::time(nullptr));
 
-    if (const auto* v = root.find("stream")) {
+    if (const auto* v = root.find("stream"); v && !v->is_null()) {
         if (!v->is_bool()) {
-            http::send_openai_error(client_fd, "400 Bad Request", "'stream' must be a boolean");
+            send_err("400 Bad Request", "'stream' must be a boolean");
             return;
         }
         pr->stream = v->bool_val;
     }
 
+    if (const auto* so = root.find("stream_options"); so && !so->is_null()) {
+        if (!so->is_object()) {
+            send_err("400 Bad Request", "'stream_options' must be an object");
+            return;
+        }
+        if (const auto* iu = so->find("include_usage"); iu && !iu->is_null()) {
+            if (!iu->is_bool()) {
+                send_err("400 Bad Request", "'stream_options.include_usage' must be a boolean");
+                return;
+            }
+            pr->include_usage = iu->bool_val;
+        }
+    }
+
     const auto* max_tok_v = root.find("max_completion_tokens");
     if (!max_tok_v) max_tok_v = root.find("max_tokens");
     if (max_tok_v && !max_tok_v->is_null()) {
-        if (!max_tok_v->is_number()) {
-            http::send_openai_error(client_fd, "400 Bad Request", "'max_tokens' must be an integer");
+        int64_t mt = 0;
+        if (!max_tok_v->is_strict_int(mt)) {
+            send_err("400 Bad Request", "'max_tokens' must be an integer");
             return;
         }
-        int64_t mt = max_tok_v->as_int(-1);
         if (mt <= 0) {
-            http::send_openai_error(client_fd, "400 Bad Request", "'max_tokens' must be >= 1");
+            send_err("400 Bad Request", "'max_tokens' must be >= 1");
             return;
         }
         pr->params.max_new_tokens = static_cast<int>(std::min<int64_t>(mt, model_.config().runtime_max_seq_len));
@@ -343,12 +403,12 @@ void OpenAIServer::handle_client(int client_fd) {
 
     if (const auto* v = root.find("temperature"); v && !v->is_null()) {
         if (!v->is_number()) {
-            http::send_openai_error(client_fd, "400 Bad Request", "'temperature' must be a number");
+            send_err("400 Bad Request", "'temperature' must be a number");
             return;
         }
         double t = v->as_double();
         if (!std::isfinite(t) || t < 0.0 || t > 2.0) {
-            http::send_openai_error(client_fd, "400 Bad Request", "'temperature' must be in [0.0, 2.0]");
+            send_err("400 Bad Request", "'temperature' must be in [0.0, 2.0]");
             return;
         }
         pr->params.temperature = static_cast<float>(t);
@@ -356,50 +416,50 @@ void OpenAIServer::handle_client(int client_fd) {
 
     if (const auto* v = root.find("top_p"); v && !v->is_null()) {
         if (!v->is_number()) {
-            http::send_openai_error(client_fd, "400 Bad Request", "'top_p' must be a number");
+            send_err("400 Bad Request", "'top_p' must be a number");
             return;
         }
         double tp = v->as_double();
         if (!std::isfinite(tp) || tp <= 0.0 || tp > 1.0) {
-            http::send_openai_error(client_fd, "400 Bad Request", "'top_p' must be in (0.0, 1.0]");
+            send_err("400 Bad Request", "'top_p' must be in (0.0, 1.0]");
             return;
         }
         pr->params.top_p = static_cast<float>(tp);
     }
 
     if (const auto* v = root.find("top_k"); v && !v->is_null()) {
-        if (!v->is_number()) {
-            http::send_openai_error(client_fd, "400 Bad Request", "'top_k' must be an integer");
+        int64_t tk = 0;
+        if (!v->is_strict_int(tk)) {
+            send_err("400 Bad Request", "'top_k' must be an integer");
             return;
         }
-        int64_t tk = v->as_int(0);
         if (tk <= 0) {
-            http::send_openai_error(client_fd, "400 Bad Request", "'top_k' must be >= 1");
+            send_err("400 Bad Request", "'top_k' must be >= 1");
             return;
         }
         pr->params.top_k = static_cast<int>(std::min<int64_t>(tk, model_.config().vocab_size));
     }
 
     if (const auto* v = root.find("seed"); v && !v->is_null()) {
-        if (!v->is_number()) {
-            http::send_openai_error(client_fd, "400 Bad Request", "'seed' must be an integer");
+        int64_t sd = 0;
+        if (!v->is_strict_int(sd)) {
+            send_err("400 Bad Request", "'seed' must be an integer");
             return;
         }
-        int64_t sd = v->as_int(42);
         pr->params.seed = (sd == 0) ? 1ULL : static_cast<uint64_t>(sd);
     } else {
         pr->params.seed = generate_random_seed(seq);
     }
 
-    pr->params.expert_topp = model_.expert_topp();
+    pr->params.expert_topp = model_.default_expert_topp();
     if (const auto* v = root.find("expert_topp"); v && !v->is_null()) {
         if (!v->is_number()) {
-            http::send_openai_error(client_fd, "400 Bad Request", "'expert_topp' must be a number");
+            send_err("400 Bad Request", "'expert_topp' must be a number");
             return;
         }
         double et = v->as_double();
         if (!std::isfinite(et) || et <= 0.0 || et > 1.0) {
-            http::send_openai_error(client_fd, "400 Bad Request", "'expert_topp' must be in (0.0, 1.0]");
+            send_err("400 Bad Request", "'expert_topp' must be in (0.0, 1.0]");
             return;
         }
         pr->params.expert_topp = static_cast<float>(et);
@@ -408,7 +468,7 @@ void OpenAIServer::handle_client(int client_fd) {
     if (is_chat) {
         const auto* msgs_v = root.find("messages");
         if (!msgs_v || !msgs_v->is_array() || msgs_v->arr_val.empty()) {
-            http::send_openai_error(client_fd, "400 Bad Request", "'messages' must be a non-empty array");
+            send_err("400 Bad Request", "'messages' must be a non-empty array");
             return;
         }
         std::vector<ChatMessage> messages;
@@ -416,12 +476,12 @@ void OpenAIServer::handle_client(int client_fd) {
         std::vector<std::string> raw_image_urls;
         for (const auto& m : msgs_v->arr_val) {
             if (!m.is_object()) {
-                http::send_openai_error(client_fd, "400 Bad Request", "Each element in 'messages' must be an object");
+                send_err("400 Bad Request", "Each element in 'messages' must be an object");
                 return;
             }
             const auto* role_v = m.find("role");
             if (!role_v || !role_v->is_string() || role_v->str_val.empty()) {
-                http::send_openai_error(client_fd, "400 Bad Request", "Each message must have a non-empty string 'role'");
+                send_err("400 Bad Request", "Each message must have a non-empty string 'role'");
                 return;
             }
             ChatMessage cm;
@@ -429,14 +489,14 @@ void OpenAIServer::handle_client(int client_fd) {
             if (const auto* cont_v = m.find("content")) {
                 std::string cerr;
                 if (!http::extract_content_blocks(*cont_v, cm.content, cm.content_blocks, cerr)) {
-                    http::send_openai_error(client_fd, "400 Bad Request", cerr);
+                    send_err("400 Bad Request", cerr);
                     return;
                 }
                 for (const auto& blk : cm.content_blocks) {
                     if (blk.type == "image_url") {
                         if (cm.role != "user") {
-                            http::send_openai_error(client_fd, "400 Bad Request",
-                                                    "image_url content blocks are only supported in 'user' messages");
+                            send_err("400 Bad Request",
+                                     "image_url content blocks are only supported in 'user' messages");
                             return;
                         }
                         raw_image_urls.push_back(blk.image_url);
@@ -449,28 +509,59 @@ void OpenAIServer::handle_client(int client_fd) {
             if (const auto* tcid_v = m.find("tool_call_id"); tcid_v && tcid_v->is_string()) {
                 cm.tool_call_id = tcid_v->str_val;
             }
-            if (const auto* tcs_v = m.find("tool_calls"); tcs_v && tcs_v->is_array()) {
+            if (const auto* tcs_v = m.find("tool_calls"); tcs_v && !tcs_v->is_null()) {
+                if (!tcs_v->is_array()) {
+                    send_err("400 Bad Request", "'tool_calls' must be an array");
+                    return;
+                }
                 for (const auto& tc_item : tcs_v->arr_val) {
-                    if (!tc_item.is_object()) continue;
-                    ToolCall tc;
-                    if (const auto* idv = tc_item.find("id"); idv && idv->is_string()) tc.id = idv->str_val;
-                    if (const auto* fnv = tc_item.find("function"); fnv && fnv->is_object()) {
-                        if (const auto* nv = fnv->find("name"); nv && nv->is_string()) tc.name = nv->str_val;
-                        if (const auto* av = fnv->find("arguments")) {
-                            tc.arguments = av->is_string() ? av->str_val : json_stringify(*av);
-                        }
+                    if (!tc_item.is_object()) {
+                        send_err("400 Bad Request", "Each element in 'tool_calls' must be an object");
+                        return;
                     }
-                    if (!tc.name.empty()) cm.tool_calls.push_back(std::move(tc));
+                    const auto* fnv = tc_item.find("function");
+                    if (!fnv || !fnv->is_object()) {
+                        send_err("400 Bad Request", "Each tool_call must contain a 'function' object");
+                        return;
+                    }
+                    const auto* nv = fnv->find("name");
+                    if (!nv || !nv->is_string() || nv->str_val.empty()) {
+                        send_err("400 Bad Request", "Each tool_call function must have a non-empty string 'name'");
+                        return;
+                    }
+                    ToolCall tc;
+                    if (const auto* idv = tc_item.find("id"); idv && !idv->is_null()) {
+                        if (!idv->is_string()) {
+                            send_err("400 Bad Request", "tool_call 'id' must be a string");
+                            return;
+                        }
+                        tc.id = idv->str_val;
+                    }
+                    tc.name = nv->str_val;
+                    if (const auto* av = fnv->find("arguments"); av && !av->is_null()) {
+                        tc.arguments = av->is_string() ? av->str_val : json_stringify(*av);
+                    } else {
+                        tc.arguments = "{}";
+                    }
+                    cm.tool_calls.push_back(std::move(tc));
                 }
             }
             messages.push_back(std::move(cm));
         }
 
         bool thinking = true;
-        if (const auto* tv = root.find("enable_thinking"); tv && tv->is_bool()) {
+        if (const auto* tv = root.find("enable_thinking"); tv && !tv->is_null()) {
+            if (!tv->is_bool()) {
+                send_err("400 Bad Request", "'enable_thinking' must be a boolean");
+                return;
+            }
             thinking = tv->bool_val;
         } else if (const auto* ctk = root.find("chat_template_kwargs"); ctk && ctk->is_object()) {
-            if (const auto* et = ctk->find("enable_thinking"); et && et->is_bool()) {
+            if (const auto* et = ctk->find("enable_thinking"); et && !et->is_null()) {
+                if (!et->is_bool()) {
+                    send_err("400 Bad Request", "'chat_template_kwargs.enable_thinking' must be a boolean");
+                    return;
+                }
                 thinking = et->bool_val;
             }
         }
@@ -482,36 +573,48 @@ void OpenAIServer::handle_client(int client_fd) {
         const bool has_v41_sys = (tokenizer_.token_id("<\xEF\xBD\x9C" "System\xEF\xBD\x9C>") >= 0);
         render_opts.reasoning_effort = (thinking && has_v41_sys) ? 75 : 0;
         if (const auto* re_v = root.find("reasoning_effort"); re_v && !re_v->is_null()) {
-            if (re_v->is_number()) {
-                render_opts.reasoning_effort = std::clamp(static_cast<int>(re_v->as_int(75)), 1, 100);
+            int64_t re_int = 0;
+            if (re_v->is_strict_int(re_int)) {
+                if (re_int < 1 || re_int > 100) {
+                    send_err("400 Bad Request", "'reasoning_effort' integer must be in [1, 100]");
+                    return;
+                }
+                render_opts.reasoning_effort = static_cast<int>(re_int);
             } else if (re_v->is_string()) {
                 if (re_v->str_val == "low") render_opts.reasoning_effort = 50;
                 else if (re_v->str_val == "medium" || re_v->str_val == "high") render_opts.reasoning_effort = 75;
                 else if (re_v->str_val == "max") render_opts.reasoning_effort = 100;
                 else {
-                    http::send_openai_error(client_fd, "400 Bad Request",
-                                            "'reasoning_effort' must be an integer [1,100] or one of 'low','medium','high','max'");
+                    send_err("400 Bad Request",
+                             "'reasoning_effort' must be an integer [1,100] or one of 'low','medium','high','max'");
                     return;
                 }
+            } else {
+                send_err("400 Bad Request",
+                         "'reasoning_effort' must be an integer [1,100] or one of 'low','medium','high','max'");
+                return;
             }
         }
 
         // Parse OpenAI `tools` and `tool_choice`
         if (const auto* tools_v = root.find("tools"); tools_v && !tools_v->is_null()) {
             if (!tools_v->is_array()) {
-                http::send_openai_error(client_fd, "400 Bad Request", "'tools' must be an array");
+                send_err("400 Bad Request", "'tools' must be an array");
                 return;
             }
             for (const auto& titem : tools_v->arr_val) {
-                if (!titem.is_object()) continue;
+                if (!titem.is_object()) {
+                    send_err("400 Bad Request", "Each element in 'tools' must be an object");
+                    return;
+                }
                 const JsonValue* fn_obj = titem.find("function");
                 if (!fn_obj || !fn_obj->is_object()) {
-                    http::send_openai_error(client_fd, "400 Bad Request", "Each tool must contain a 'function' object");
+                    send_err("400 Bad Request", "Each tool must contain a 'function' object");
                     return;
                 }
                 const auto* name_v = fn_obj->find("name");
                 if (!name_v || !name_v->is_string() || name_v->str_val.empty()) {
-                    http::send_openai_error(client_fd, "400 Bad Request", "Each tool function must have a non-empty 'name'");
+                    send_err("400 Bad Request", "Each tool function must have a non-empty 'name'");
                     return;
                 }
                 ToolDefinition td;
@@ -527,13 +630,12 @@ void OpenAIServer::handle_client(int client_fd) {
                 }
                 render_opts.tools.push_back(std::move(td));
             }
-            pr->has_tools = !render_opts.tools.empty();
         }
         if (const auto* tc_v = root.find("tool_choice"); tc_v && !tc_v->is_null()) {
             if (tc_v->is_string()) {
                 if (tc_v->str_val != "auto" && tc_v->str_val != "none" && tc_v->str_val != "required") {
-                    http::send_openai_error(client_fd, "400 Bad Request",
-                                            "'tool_choice' string must be 'auto', 'none', or 'required'");
+                    send_err("400 Bad Request",
+                             "'tool_choice' string must be 'auto', 'none', or 'required'");
                     return;
                 }
                 render_opts.tool_choice = tc_v->str_val;
@@ -541,26 +643,26 @@ void OpenAIServer::handle_client(int client_fd) {
                 const auto* fn = tc_v->find("function");
                 const auto* fn_name = (fn && fn->is_object()) ? fn->find("name") : nullptr;
                 if (!fn_name || !fn_name->is_string() || fn_name->str_val.empty()) {
-                    http::send_openai_error(client_fd, "400 Bad Request",
-                                            "'tool_choice' object must specify function.name");
+                    send_err("400 Bad Request", "'tool_choice' object must specify function.name");
                     return;
                 }
                 render_opts.tool_choice = "function:" + fn_name->str_val;
             } else {
-                http::send_openai_error(client_fd, "400 Bad Request", "Invalid 'tool_choice'");
+                send_err("400 Bad Request", "Invalid 'tool_choice'");
                 return;
             }
         }
+        pr->has_tools = !render_opts.tools.empty() && (render_opts.tool_choice != "none");
 
         // Parse OpenAI `response_format` (json_object / json_schema)
         if (const auto* rf_v = root.find("response_format"); rf_v && !rf_v->is_null()) {
             if (!rf_v->is_object()) {
-                http::send_openai_error(client_fd, "400 Bad Request", "'response_format' must be an object");
+                send_err("400 Bad Request", "'response_format' must be an object");
                 return;
             }
             const auto* rtype = rf_v->find("type");
             if (!rtype || !rtype->is_string()) {
-                http::send_openai_error(client_fd, "400 Bad Request", "'response_format.type' must be a string");
+                send_err("400 Bad Request", "'response_format.type' must be a string");
                 return;
             }
             const int32_t think_end_id = tokenizer_.token_id("</think>");
@@ -574,23 +676,21 @@ void OpenAIServer::handle_client(int client_fd) {
                 const auto* js_obj = rf_v->find("json_schema");
                 const auto* sch = (js_obj && js_obj->is_object()) ? js_obj->find("schema") : nullptr;
                 if (!sch || !sch->is_object()) {
-                    http::send_openai_error(client_fd, "400 Bad Request",
-                                            "'response_format.json_schema.schema' must be a JSON Schema object");
+                    send_err("400 Bad Request",
+                             "'response_format.json_schema.schema' must be a JSON Schema object");
                     return;
                 }
                 auto dec = std::make_shared<JsonSchemaConstrainedDecoder>();
                 std::string serr;
                 if (!dec->init_json_schema(*sch, get_or_build_vocab_index(), model_.config().eos_token_id,
                                            thinking, think_end_id, &serr)) {
-                    http::send_openai_error(client_fd, "400 Bad Request",
-                                            "Invalid JSON Schema in response_format: " + serr);
+                    send_err("400 Bad Request", "Invalid JSON Schema in response_format: " + serr);
                     return;
                 }
                 pr->constrained = std::move(dec);
                 render_opts.response_format_schema_json = json_stringify(*sch);
             } else if (rtype->str_val != "text") {
-                http::send_openai_error(client_fd, "400 Bad Request",
-                                        "Unsupported response_format.type: " + rtype->str_val);
+                send_err("400 Bad Request", "Unsupported response_format.type: " + rtype->str_val);
                 return;
             }
         }
@@ -598,13 +698,12 @@ void OpenAIServer::handle_client(int client_fd) {
         // Decode and preprocess any VL images in content_blocks (enforce <= 64 matching multi-rank wire cap)
         if (!raw_image_urls.empty()) {
             if (raw_image_urls.size() > 64) {
-                http::send_openai_error(client_fd, "400 Bad Request",
-                                        "Too many images in a single request (max 64)");
+                send_err("400 Bad Request", "Too many images in a single request (max 64)");
                 return;
             }
             if (!model_.has_vision()) {
-                http::send_openai_error(client_fd, "400 Bad Request",
-                                        "This checkpoint has no Vision Encoder weights; rebuild .spkw with --include-vision");
+                send_err("400 Bad Request",
+                         "This checkpoint has no Vision Encoder weights; rebuild .spkw with --include-vision");
                 return;
             }
             pr->images.reserve(raw_image_urls.size());
@@ -612,19 +711,20 @@ void OpenAIServer::handle_client(int client_fd) {
                 RgbImage rgb;
                 std::string ierr;
                 if (!decode_image_url(url, rgb, &ierr)) {
-                    http::send_openai_error(client_fd, "400 Bad Request", "Failed to decode image_url: " + ierr);
+                    send_err("400 Bad Request", "Failed to decode image_url: " + ierr);
                     return;
                 }
                 ImageInput img_in;
                 if (!preprocess_image(rgb, model_.config(), img_in, &ierr)) {
-                    http::send_openai_error(client_fd, "400 Bad Request", "Failed to preprocess image: " + ierr);
+                    send_err("400 Bad Request", "Failed to preprocess image: " + ierr);
                     return;
                 }
                 pr->images.push_back(std::move(img_in));
             }
         }
 
-        const bool use_v41_opts = pr->has_tools ||
+        const bool use_v41_opts = has_v41_sys ||
+                                  pr->has_tools ||
                                   !render_opts.response_format_schema_json.empty() ||
                                   !raw_image_urls.empty() ||
                                   render_opts.reasoning_effort > 0 ||
@@ -660,6 +760,11 @@ void OpenAIServer::handle_client(int client_fd) {
                         expanded.push_back(tid);
                     }
                 }
+                if (img_cursor != pr->images.size()) {
+                    send_err("400 Bad Request",
+                             "Image placeholder token count mismatch during chat template expansion");
+                    return;
+                }
                 pr->prompt_ids = std::move(expanded);
             } else {
                 pr->prompt_ids = std::move(base_ids);
@@ -674,26 +779,27 @@ void OpenAIServer::handle_client(int client_fd) {
     } else {
         const auto* p_v = root.find("prompt");
         if (!p_v || !p_v->is_string() || p_v->str_val.empty()) {
-            http::send_openai_error(client_fd, "400 Bad Request", "'prompt' must be a non-empty string");
+            send_err("400 Bad Request", "'prompt' must be a non-empty string");
             return;
         }
         pr->prompt_ids = tokenizer_.encode(p_v->str_val, false);
     }
 
     if (pr->prompt_ids.empty()) {
-        http::send_openai_error(client_fd, "400 Bad Request", "Encoded prompt must not be empty");
+        send_err("400 Bad Request", "Encoded prompt must not be empty");
         return;
     }
     const int max_seq = model_.config().runtime_max_seq_len;
     if (static_cast<int>(pr->prompt_ids.size()) > max_seq) {
-        http::send_openai_error(client_fd, "400 Bad Request",
-                                "Prompt token count (" + std::to_string(pr->prompt_ids.size()) +
-                                    ") exceeds model context limit (" + std::to_string(max_seq) + ")");
+        send_err("400 Bad Request",
+                 "Prompt token count (" + std::to_string(pr->prompt_ids.size()) +
+                     ") exceeds model context limit (" + std::to_string(max_seq) + ")");
         return;
     }
     const int avail_new = std::max(1, max_seq - static_cast<int>(pr->prompt_ids.size()) + 1);
     pr->params.max_new_tokens = std::min(pr->params.max_new_tokens, avail_new);
 
+    static constexpr size_t kMaxPendingSseChunks = 4096;
     struct StreamState {
         std::mutex mu;
         std::condition_variable cv;
@@ -703,7 +809,7 @@ void OpenAIServer::handle_client(int client_fd) {
         bool streamed_any = false;
         bool write_ok = true;
         bool gen_done = false;
-        explicit StreamState(bool thinking) : parser(thinking) {}
+        StreamState(bool thinking, bool has_tools) : parser(thinking, has_tools) {}
     };
     std::shared_ptr<StreamState> sstate;
     const int32_t eos_id = model_.config().eos_token_id;
@@ -763,9 +869,10 @@ void OpenAIServer::handle_client(int client_fd) {
     if (pr->stream) {
         // Only start ToolStreamParser in Thinking phase if the tokenizer actually supports </think>
         const bool stream_think = (!pr->is_completion && pr->thinking && tokenizer_.token_id("</think>") >= 0);
-        sstate = std::make_shared<StreamState>(stream_think);
+        sstate = std::make_shared<StreamState>(stream_think, pr->has_tools);
+        auto disc = pr->client_disconnected;
         // Non-blocking GPU-thread callback: formats SSE JSON into sstate->out_chunks and wakes client writer thread!
-        pr->on_token = [sstate, eos_id, decode_for_stream, queue_stream_deltas,
+        pr->on_token = [sstate, disc, eos_id, decode_for_stream, queue_stream_deltas,
                         this, req_id = pr->request_id,
                         created_ts = pr->created_ts, is_comp = pr->is_completion](int32_t tok) {
             std::lock_guard<std::mutex> lk(sstate->mu);
@@ -782,6 +889,11 @@ void OpenAIServer::handle_client(int client_fd) {
                 auto deltas = sstate->parser.feed(piece);
                 queue_stream_deltas(deltas, sstate->out_chunks);
             }
+            if (sstate->out_chunks.size() > kMaxPendingSseChunks) {
+                sstate->write_ok = false;
+                sstate->out_chunks.clear();
+                if (disc) disc->store(true, std::memory_order_relaxed);
+            }
             sstate->cv.notify_one();
         };
         pr->on_done = [sstate]() {
@@ -796,46 +908,48 @@ void OpenAIServer::handle_client(int client_fd) {
         // Fast check without holding queue_mu_ across blocking socket writes!
         std::lock_guard<std::mutex> lk(queue_mu_);
         if (stop_requested_.load() || g_signal_stop) {
-            http::send_openai_error(client_fd, "503 Service Unavailable", "Server is shutting down", "server_error");
+            send_err("503 Service Unavailable", "Server is shutting down", "server_error");
             return;
         }
         if (pending_.size() >= max_pending_reqs_) {
-            http::send_openai_error(client_fd, "503 Service Unavailable", "Server request queue is full", "server_error");
+            send_err("503 Service Unavailable", "Server request queue is full", "server_error");
             return;
         }
     }
     if (pr->stream) {
         // Send SSE HTTP headers on the client thread OUTSIDE queue_mu_!
-        std::string sse_hdr =
-            "HTTP/1.1 200 OK\r\n"
-            "Content-Type: text/event-stream; charset=utf-8\r\n"
-            "Cache-Control: no-cache\r\n"
-            "Access-Control-Allow-Origin: *\r\n"
-            "Connection: close\r\n\r\n";
-        if (!http::send_all_str(client_fd, sse_hdr)) return;
+        std::string sse_hdr = http::build_sse_http_headers();
+        if (!http::send_all_str(client_fd, sse_hdr)) {
+            pr->client_disconnected->store(true, std::memory_order_relaxed);
+            return;
+        }
         if (!pr->is_completion) {
             std::string role = "assistant";
-            std::string empty;
             std::string init_chunk = "data: " + http::build_sse_chunk_json(
                 pr->request_id, pr->created_ts, served_model_name_, false,
-                &role, &empty, nullptr) + "\n\n";
-            if (!http::send_all_str(client_fd, init_chunk)) return;
+                &role, nullptr, nullptr) + "\n\n";
+            if (!http::send_all_str(client_fd, init_chunk)) {
+                pr->client_disconnected->store(true, std::memory_order_relaxed);
+                return;
+            }
         }
     }
     {
         std::lock_guard<std::mutex> lk(queue_mu_);
         if (stop_requested_.load() || g_signal_stop) {
             if (!pr->stream) {
-                http::send_openai_error(client_fd, "503 Service Unavailable", "Server is shutting down", "server_error");
+                send_err("503 Service Unavailable", "Server is shutting down", "server_error");
             } else {
+                metrics_http_errors_.fetch_add(1, std::memory_order_relaxed);
                 http::send_all_str(client_fd, "data: {\"error\":{\"message\":\"Server is shutting down\"}}\n\ndata: [DONE]\n\n");
             }
             return;
         }
         if (pending_.size() >= max_pending_reqs_) {
             if (!pr->stream) {
-                http::send_openai_error(client_fd, "503 Service Unavailable", "Server request queue is full", "server_error");
+                send_err("503 Service Unavailable", "Server request queue is full", "server_error");
             } else {
+                metrics_http_errors_.fetch_add(1, std::memory_order_relaxed);
                 http::send_all_str(client_fd, "data: {\"error\":{\"message\":\"Server request queue is full\"}}\n\ndata: [DONE]\n\n");
             }
             return;
@@ -864,6 +978,7 @@ void OpenAIServer::handle_client(int client_fd) {
                 }
             }
             if (!send_ok) {
+                pr->client_disconnected->store(true, std::memory_order_relaxed);
                 std::lock_guard<std::mutex> lk(sstate->mu);
                 sstate->write_ok = false;
                 sstate->out_chunks.clear();
@@ -878,11 +993,16 @@ void OpenAIServer::handle_client(int client_fd) {
     } catch (const std::exception& e) {
         metrics_requests_errors_.fetch_add(1, std::memory_order_relaxed);
         if (!pr->stream) {
-            http::send_openai_error(client_fd, "500 Internal Server Error", e.what(), "server_error");
+            send_err("500 Internal Server Error", e.what(), "server_error");
         } else {
+            metrics_http_errors_.fetch_add(1, std::memory_order_relaxed);
             std::string err_ev = "data: {\"error\":{\"message\":\"" + json_escape(e.what()) + "\"}}\n\ndata: [DONE]\n\n";
             http::send_all_str(client_fd, err_ev);
         }
+        return;
+    }
+
+    if (pr->client_disconnected->load(std::memory_order_relaxed) && res.stats.prompt_tokens == 0) {
         return;
     }
 
@@ -942,7 +1062,14 @@ void OpenAIServer::handle_client(int client_fd) {
                                : (static_cast<int>(res.out_ids.size()) >= pr->params.max_new_tokens ? "length" : "stop"));
                 final_chunks.push_back("data: " + http::build_sse_chunk_json(
                     pr->request_id, pr->created_ts, served_model_name_, pr->is_completion,
-                    nullptr, nullptr, &finish_reason) + "\n\ndata: [DONE]\n\n");
+                    nullptr, nullptr, &finish_reason) + "\n\n");
+                if (pr->include_usage) {
+                    final_chunks.push_back("data: " + http::build_sse_usage_chunk_json(
+                        pr->request_id, pr->created_ts, served_model_name_, pr->is_completion,
+                        res.stats.prompt_tokens, res.stats.generated_tokens,
+                        res.stats.cached_prompt_tokens) + "\n\n");
+                }
+                final_chunks.push_back("data: [DONE]\n\n");
             }
         }
         for (const auto& c : final_chunks) {
@@ -1007,7 +1134,39 @@ void OpenAIServer::serve(const std::string& host, int port) {
                    << "/v1 (model=" << served_model_name_ << ", max_batch=" << max_batch_
                    << ", auth=" << (api_key_.empty() ? "off" : "bearer") << ")");
 
-    std::thread accept_th([this, sfd]() {
+    static constexpr int kProbeConnHeadroom = 16;
+    std::thread accept_th;
+    struct ServerShutdownGuard {
+        OpenAIServer* self;
+        std::thread& accept_thread;
+        void (*prev_int)(int);
+        void (*prev_term)(int);
+        ~ServerShutdownGuard() {
+            self->stop_requested_.store(true);
+            if (self->listen_fd_ >= 0) {
+                ::shutdown(self->listen_fd_, SHUT_RDWR);
+            }
+            if (accept_thread.joinable()) {
+                accept_thread.join();
+            }
+            if (self->listen_fd_ >= 0) {
+                ::close(self->listen_fd_);
+                self->listen_fd_ = -1;
+            }
+            self->bound_port_.store(0);
+            {
+                std::unique_lock<std::mutex> clk(self->conns_mu_);
+                for (int fd : self->active_client_fds_) {
+                    ::shutdown(fd, SHUT_RDWR);
+                }
+                self->conns_cv_.wait(clk, [s = self]() { return s->active_conns_.load() == 0; });
+            }
+            std::signal(SIGINT, prev_int);
+            std::signal(SIGTERM, prev_term);
+        }
+    } shutdown_guard{this, accept_th, prev_sigint, prev_sigterm};
+
+    accept_th = std::thread([this, sfd]() {
         while (!stop_requested_.load() && !g_signal_stop) {
             struct pollfd pfd{};
             pfd.fd = sfd;
@@ -1016,8 +1175,9 @@ void OpenAIServer::serve(const std::string& host, int port) {
             if (pr <= 0) continue;
             int cfd = ::accept(sfd, nullptr, nullptr);
             if (cfd < 0) continue;
-            if (active_conns_.fetch_add(1) >= max_concurrent_conns_) {
+            if (active_conns_.fetch_add(1) >= max_concurrent_conns_ + kProbeConnHeadroom) {
                 active_conns_.fetch_sub(1);
+                metrics_http_errors_.fetch_add(1, std::memory_order_relaxed);
                 struct timeval stv{}; stv.tv_sec = 1;
                 setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof(stv));
                 http::send_openai_error(cfd, "503 Service Unavailable", "Too many concurrent connections", "server_error");
@@ -1034,11 +1194,9 @@ void OpenAIServer::serve(const std::string& host, int port) {
                         OpenAIServer* self;
                         int fd;
                         ~ConnGuard() {
-                            {
-                                std::lock_guard<std::mutex> clk(self->conns_mu_);
-                                auto it = std::find(self->active_client_fds_.begin(), self->active_client_fds_.end(), fd);
-                                if (it != self->active_client_fds_.end()) self->active_client_fds_.erase(it);
-                            }
+                            std::lock_guard<std::mutex> clk(self->conns_mu_);
+                            auto it = std::find(self->active_client_fds_.begin(), self->active_client_fds_.end(), fd);
+                            if (it != self->active_client_fds_.end()) self->active_client_fds_.erase(it);
                             ::close(fd);
                             if (self->active_conns_.fetch_sub(1) == 1) {
                                 self->conns_cv_.notify_all();
@@ -1052,16 +1210,19 @@ void OpenAIServer::serve(const std::string& host, int port) {
                     }
                 }).detach();
             } catch (const std::exception& e) {
+                metrics_http_errors_.fetch_add(1, std::memory_order_relaxed);
+                struct timeval stv{}; stv.tv_sec = 1;
+                setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof(stv));
+                http::send_openai_error(cfd, "503 Service Unavailable", "Failed to spawn worker thread", "server_error");
                 {
                     std::lock_guard<std::mutex> clk(conns_mu_);
                     auto it = std::find(active_client_fds_.begin(), active_client_fds_.end(), cfd);
                     if (it != active_client_fds_.end()) active_client_fds_.erase(it);
+                    ::close(cfd);
+                    if (active_conns_.fetch_sub(1) == 1) {
+                        conns_cv_.notify_all();
+                    }
                 }
-                if (active_conns_.fetch_sub(1) == 1) conns_cv_.notify_all();
-                struct timeval stv{}; stv.tv_sec = 1;
-                setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof(stv));
-                http::send_openai_error(cfd, "503 Service Unavailable", "Failed to spawn worker thread", "server_error");
-                ::close(cfd);
                 SPARK_LOG_ERROR("Client thread spawn failed: " << e.what());
             }
         }
@@ -1069,9 +1230,21 @@ void OpenAIServer::serve(const std::string& host, int port) {
 
     auto last_keepalive = std::chrono::steady_clock::now();
     bool fatal_cluster_error = false;
+    auto is_req_abandoned = [](const std::shared_ptr<PendingChatReq>& r) noexcept -> bool {
+        if (!r) return true;
+        if (r->client_disconnected && r->client_disconnected->load(std::memory_order_relaxed)) {
+            return true;
+        }
+        if (poll_socket_disconnected(r->client_fd)) {
+            if (r->client_disconnected) r->client_disconnected->store(true, std::memory_order_relaxed);
+            return true;
+        }
+        return false;
+    };
 
     while (!stop_requested_.load() && !g_signal_stop) {
         std::vector<std::shared_ptr<PendingChatReq>> batch;
+        std::vector<std::shared_ptr<PendingChatReq>> abandoned;
         {
             std::unique_lock<std::mutex> lk(queue_mu_);
             queue_cv_.wait_for(lk, std::chrono::milliseconds(200), [this]() {
@@ -1082,11 +1255,25 @@ void OpenAIServer::serve(const std::string& host, int port) {
                 return r->constrained != nullptr || !r->images.empty();
             };
             while (!pending_.empty() && static_cast<int>(batch.size()) < max_batch_ * 2) {
-                if (!batch.empty() && is_solo_req(pending_.front())) break;
+                if (is_req_abandoned(pending_.front())) {
+                    abandoned.push_back(std::move(pending_.front()));
+                    pending_.pop_front();
+                    continue;
+                }
+                if (!batch.empty()) {
+                    if (is_solo_req(pending_.front())) break;
+                    if (std::fabs(pending_.front()->params.expert_topp - batch.front()->params.expert_topp) > 1e-6f) {
+                        break;
+                    }
+                }
                 batch.push_back(std::move(pending_.front()));
                 pending_.pop_front();
                 if (is_solo_req(batch.back())) break;
             }
+        }
+        for (auto& ar : abandoned) {
+            try { ar->promise.set_value(PendingResult{}); } catch (...) {}
+            if (ar->on_done) ar->on_done();
         }
         if (batch.empty()) {
             if (comm_ && comm_->world_size() > 1) {
@@ -1122,21 +1309,59 @@ void OpenAIServer::serve(const std::string& host, int port) {
                         comm_->broadcast_ctrl_bytes_host(img_bytes.data(), img_bytes.size(), 0);
                     }
                 }
+                std::exception_ptr cb_err = nullptr;
                 std::function<void(float*, int)> logit_proc;
-                std::function<void(int32_t)> wrapped_on_token = r->on_token;
+                std::function<void(int32_t)> wrapped_on_token;
                 if (r->constrained) {
                     auto dec = r->constrained;
-                    logit_proc = [dec](float* logits, int V) { dec->mask_logits(logits, V); };
-                    auto orig_cb = r->on_token;
-                    wrapped_on_token = [dec, orig_cb](int32_t tok) {
-                        dec->accept_token(tok);
-                        if (orig_cb) orig_cb(tok);
+                    auto disc = r->client_disconnected;
+                    logit_proc = [dec, disc, &cb_err](float* logits, int V) noexcept {
+                        if (cb_err) return;
+                        try {
+                            dec->mask_logits(logits, V);
+                        } catch (...) {
+                            cb_err = std::current_exception();
+                            if (disc) disc->store(true, std::memory_order_relaxed);
+                        }
                     };
                 }
+                if (r->constrained || r->on_token) {
+                    auto dec = r->constrained;
+                    auto orig_cb = r->on_token;
+                    auto disc = r->client_disconnected;
+                    wrapped_on_token = [dec, orig_cb, disc, &cb_err](int32_t tok) noexcept {
+                        if (cb_err) return;
+                        try {
+                            if (dec) dec->accept_token(tok);
+                            if (orig_cb) orig_cb(tok);
+                        } catch (...) {
+                            cb_err = std::current_exception();
+                            if (disc) disc->store(true, std::memory_order_relaxed);
+                        }
+                    };
+                }
+                auto should_stop = [disc = r->client_disconnected, cfd = r->client_fd, &cb_err, this]() noexcept -> bool {
+                    if (cb_err != nullptr ||
+                        stop_requested_.load(std::memory_order_relaxed) ||
+                        g_signal_stop != 0) {
+                        return true;
+                    }
+                    if (disc && disc->load(std::memory_order_relaxed)) return true;
+                    if (poll_socket_disconnected(cfd)) {
+                        if (disc) disc->store(true, std::memory_order_relaxed);
+                        return true;
+                    }
+                    return false;
+                };
                 GenerationStats st{};
                 auto out_ids = model_.generate(r->prompt_ids, r->params, &st, wrapped_on_token, logit_proc,
-                                               r->images.empty() ? nullptr : &r->images);
-                r->promise.set_value(PendingResult{std::move(out_ids), st});
+                                               r->images.empty() ? nullptr : &r->images,
+                                               should_stop);
+                if (cb_err) {
+                    try { r->promise.set_exception(cb_err); } catch (...) {}
+                } else {
+                    r->promise.set_value(PendingResult{std::move(out_ids), st});
+                }
                 if (r->on_done) r->on_done();
             } else {
                 std::vector<BatchRequest> breqs;
@@ -1154,9 +1379,34 @@ void OpenAIServer::serve(const std::string& host, int port) {
                     }
                 }
                 for (auto& r : batch) breqs.push_back(BatchRequest{r->prompt_ids, r->params});
-                auto results = model_.generate_batch(breqs, max_batch_, nullptr);
+                std::vector<std::exception_ptr> slot_errs(batch.size(), nullptr);
+                auto on_slot_token = [&batch, &slot_errs](int idx, int32_t tok) noexcept {
+                    if (idx < 0 || static_cast<size_t>(idx) >= batch.size()) return;
+                    const size_t u = static_cast<size_t>(idx);
+                    if (slot_errs[u]) return;
+                    try {
+                        if (batch[u]->on_token) batch[u]->on_token(tok);
+                    } catch (...) {
+                        slot_errs[u] = std::current_exception();
+                        if (batch[u]->client_disconnected) {
+                            batch[u]->client_disconnected->store(true, std::memory_order_relaxed);
+                        }
+                    }
+                };
+                auto should_stop_slot = [&batch, &slot_errs, &is_req_abandoned, this](int idx) noexcept -> bool {
+                    if (stop_requested_.load(std::memory_order_relaxed) || g_signal_stop != 0) return true;
+                    if (idx < 0 || static_cast<size_t>(idx) >= batch.size()) return true;
+                    const size_t u = static_cast<size_t>(idx);
+                    if (slot_errs[u] != nullptr) return true;
+                    return is_req_abandoned(batch[u]);
+                };
+                auto results = model_.generate_batch(breqs, max_batch_, nullptr, on_slot_token, should_stop_slot);
                 for (size_t i = 0; i < batch.size(); ++i) {
-                    batch[i]->promise.set_value(PendingResult{std::move(results[i].output_tokens), results[i].stats});
+                    if (slot_errs[i]) {
+                        try { batch[i]->promise.set_exception(slot_errs[i]); } catch (...) {}
+                    } else {
+                        batch[i]->promise.set_value(PendingResult{std::move(results[i].output_tokens), results[i].stats});
+                    }
                     if (batch[i]->on_done) batch[i]->on_done();
                 }
             }
@@ -1175,6 +1425,9 @@ void OpenAIServer::serve(const std::string& host, int port) {
     }
 
     stop_requested_.store(true);
+    if (listen_fd_ >= 0) {
+        ::shutdown(listen_fd_, SHUT_RDWR);
+    }
     if (accept_th.joinable()) accept_th.join();
     if (listen_fd_ >= 0) {
         ::close(listen_fd_);
@@ -1211,9 +1464,6 @@ void OpenAIServer::serve(const std::string& host, int port) {
         }
         conns_cv_.wait(clk, [this]() { return active_conns_.load() == 0; });
     }
-
-    std::signal(SIGINT, prev_sigint);
-    std::signal(SIGTERM, prev_sigterm);
 }
 
 }  // namespace spark

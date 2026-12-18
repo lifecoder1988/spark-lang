@@ -54,7 +54,8 @@ std::string render_dsml_tools_section(const std::vector<ToolDefinition>& tools,
 // Parse a completed model output string into {reasoning_content, content, tool_calls}.
 // Tolerant to optional leading <think> tag, whitespace around DSML tags, and raw/escaped JSON params.
 ParsedAssistantMessage parse_assistant_completion(std::string_view raw_text,
-                                                  bool thinking_enabled = true);
+                                                  bool thinking_enabled = true,
+                                                  bool has_tools = true);
 
 // Serialize OpenAI-compatible tool_calls JSON array:
 // [{"id":"call_spark_1","type":"function","function":{"name":"...","arguments":"..."}}]
@@ -77,7 +78,7 @@ public:
         ToolCall tool_call;
     };
 
-    explicit ToolStreamParser(bool thinking_enabled = true);
+    explicit ToolStreamParser(bool thinking_enabled = true, bool has_tools = true);
 
     std::vector<Delta> feed(std::string_view chunk);
     std::vector<Delta> finish();
@@ -97,6 +98,10 @@ private:
     void parse_completed_invokes(std::vector<Delta>& out, bool final_flush);
 
     Phase phase_;
+    bool thinking_enabled_ = true;
+    bool has_tools_ = true;
+    bool stripped_leading_think_ = false;
+    bool strip_post_think_newline_ = false;
     std::string buf_;
     std::string dsml_buf_;
     std::vector<ToolCall> emitted_tools_;

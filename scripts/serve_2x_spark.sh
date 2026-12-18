@@ -11,78 +11,126 @@ Usage:
   RANK0_WEIGHTS=/path/to/rank0.spkw \
   RANK1_WEIGHTS=/path/to/rank1.spkw \
   TOKENIZER=/path/to/tokenizer.json \
-  bash scripts/serve_2x_spark.sh [options]
+  bash scripts/serve_2x_spark.sh --rank1-host <host> --peers <ip0:p0,ip1:p1> [options]
 
 Options:
-  --rank0-host <host>      SSH host or 'local' for rank 0 (default: local)
-  --rank1-host <host>      SSH host for rank 1 (default: spark-node1)
-  --peers <ip0:p0,ip1:p1>  RoCE/TCP peer bootstrap endpoints (default: 10.0.0.1:29500,10.0.0.2:29500)
-  --vision-spkw <path>     Optional standalone 32-layer vision.spkw sidecar path
-  --engram <l1,l14>        Optional comma-separated .spke Engram paths (same path on both ranks)
-  --overlay <ablit.spko>   Optional .spko abliteration overlay path
-  --host <bind_ip>         HTTP bind host on rank 0 (default: 0.0.0.0)
-  --port <port>            HTTP port on rank 0 (default: 8888)
-  --bin <path>             Path to spark-infer binary (default: ~/spark-lang/engine/build/spark-infer)
-  --transport <mode>       auto|rdma|tcp (default: auto)
-  --dry-run                Print resolved commands without executing
-  -h, --help               Show this help
+  --rank0-host <host>        SSH host or 'local' for rank 0 (default: local, or $RANK0_HOST)
+  --rank1-host <host>        SSH host for rank 1 (required, or $RANK1_HOST)
+  --peers <ip0:p0,ip1:p1>    RoCE/TCP peer bootstrap endpoints (required, or $PEERS)
+  --engram <l1,l14>          Optional comma-separated .spke Engram paths (same path on both ranks)
+  --overlay <ablit.spko>     Optional .spko abliteration overlay path
+  --vision-spkw <vis.spkw>   Optional standalone vision.spkw path (same path on both ranks)
+  --model-name <name>        Served OpenAI model ID (default: DeepSeek-V4.1-Flash-1214)
+  --host <bind_ip>           HTTP bind host on rank 0 (default: 0.0.0.0)
+  --port <port>              HTTP port on rank 0 (default: 8888)
+  --bin <path>               Path to spark-infer binary (default: ~/spark-lang/engine/build/spark-infer)
+  --transport <mode>         auto|rdma|tcp (default: auto)
+  --dry-run                  Print resolved commands without executing
+  -h, --help                 Show this help
 EOF
 }
 
-RANK0_HOST="local"
-RANK1_HOST="spark-node1"
-PEERS="10.0.0.1:29500,10.0.0.2:29500"
-VISION_SPKW=""
-ENGRAM=""
-OVERLAY=""
-HTTP_HOST="0.0.0.0"
-HTTP_PORT="8888"
-BIN_PATH="\${HOME}/spark-lang/engine/build/spark-infer"
-TRANSPORT="auto"
+RANK0_HOST="${RANK0_HOST:-local}"
+RANK1_HOST="${RANK1_HOST:-}"
+PEERS="${PEERS:-}"
+ENGRAM="${ENGRAM:-}"
+OVERLAY="${OVERLAY:-}"
+VISION_SPKW="${VISION_SPKW:-}"
+MODEL_NAME="${MODEL_NAME:-DeepSeek-V4.1-Flash-1214}"
+HTTP_HOST="${HTTP_HOST:-0.0.0.0}"
+HTTP_PORT="${HTTP_PORT:-8888}"
+BIN_PATH="${BIN_PATH:-}"
+TRANSPORT="${TRANSPORT:-auto}"
 DRY_RUN=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --rank0-host) RANK0_HOST="$2"; shift 2 ;;
-    --rank1-host) RANK1_HOST="$2"; shift 2 ;;
+    --rank0-host)  RANK0_HOST="$2"; shift 2 ;;
+    --rank1-host)  RANK1_HOST="$2"; shift 2 ;;
     --peers)       PEERS="$2"; shift 2 ;;
-    --vision-spkw) VISION_SPKW="$2"; shift 2 ;;
     --engram)      ENGRAM="$2"; shift 2 ;;
-    --overlay)    OVERLAY="$2"; shift 2 ;;
-    --host)       HTTP_HOST="$2"; shift 2 ;;
-    --port)       HTTP_PORT="$2"; shift 2 ;;
-    --bin)        BIN_PATH="$2"; shift 2 ;;
-    --transport)  TRANSPORT="$2"; shift 2 ;;
-    --dry-run)    DRY_RUN=1; shift ;;
-    -h|--help)    usage; exit 0 ;;
-    *)            echo "Unknown option: $1" >&2; usage; exit 1 ;;
+    --overlay)     OVERLAY="$2"; shift 2 ;;
+    --vision-spkw) VISION_SPKW="$2"; shift 2 ;;
+    --model-name)  MODEL_NAME="$2"; shift 2 ;;
+    --host)        HTTP_HOST="$2"; shift 2 ;;
+    --port)        HTTP_PORT="$2"; shift 2 ;;
+    --bin)         BIN_PATH="$2"; shift 2 ;;
+    --transport)   TRANSPORT="$2"; shift 2 ;;
+    --dry-run)     DRY_RUN=1; shift ;;
+    -h|--help)     usage; exit 0 ;;
+    *)             echo "Unknown option: $1" >&2; usage; exit 1 ;;
   esac
 done
 
 : "${RANK0_WEIGHTS:?RANK0_WEIGHTS must be set}"
 : "${RANK1_WEIGHTS:?RANK1_WEIGHTS must be set}"
 : "${TOKENIZER:?TOKENIZER must be set}"
+: "${RANK1_HOST:?--rank1-host (or RANK1_HOST) must be set}"
+: "${PEERS:?--peers (or PEERS) must be set (e.g. 10.200.0.1:29500,10.200.0.2:29500)}"
 
-COMMON_FLAGS="--world-size 2 --peers ${PEERS} --transport ${TRANSPORT} --tokenizer ${TOKENIZER}"
-[[ -n "${VISION_SPKW}" ]] && COMMON_FLAGS+=" --vision-spkw ${VISION_SPKW}"
-[[ -n "${ENGRAM}" ]] && COMMON_FLAGS+=" --engram ${ENGRAM}"
-[[ -n "${OVERLAY}" ]] && COMMON_FLAGS+=" --overlay ${OVERLAY}"
+COMMON_ARGS=(--world-size 2 --peers "${PEERS}" --transport "${TRANSPORT}" --tokenizer "${TOKENIZER}")
+[[ -n "${ENGRAM}" ]] && COMMON_ARGS+=(--engram "${ENGRAM}")
+[[ -n "${OVERLAY}" ]] && COMMON_ARGS+=(--overlay "${OVERLAY}")
+[[ -n "${VISION_SPKW}" ]] && COMMON_ARGS+=(--vision-spkw "${VISION_SPKW}")
 
-# Propagate consistent SPARK_* runtime environment variables to both nodes
-PROP_ENV=""
-for var in SPARK_LOG_LEVEL SPARK_RADIX_CACHE_MB SPARK_ENGRAM_CACHE_MB SPARK_PREFILL_CHUNK \
-           SPARK_EXPERT_TOPP SPARK_RDMA_FP32 SPARK_RDMA_DUAL_KB SPARK_DISABLE_DECODE_GRAPH \
-           SPARK_DISABLE_RADIX_CACHE SPARK_OPTIMAL_STOP SPARK_COPY_DRAFTER SPARK_MAX_BATCH; do
+# Propagate all SPARK_* runtime variables consistently (excluding SPARK_API_KEY from worker ranks)
+WORKER_ENV=()
+for var in "${!SPARK_@}"; do
+  [[ "${var}" == "SPARK_API_KEY" ]] && continue
   if [[ -n "${!var:-}" ]]; then
-    PROP_ENV+="${var}=${!var} "
+    WORKER_ENV+=("${var}=${!var}")
   fi
 done
+RANK0_ENV=("${WORKER_ENV[@]}")
+RANK0_LOG_ENV=("${WORKER_ENV[@]}")
+if [[ -n "${SPARK_API_KEY:-}" ]]; then
+  RANK0_ENV+=("SPARK_API_KEY=${SPARK_API_KEY}")
+  RANK0_LOG_ENV+=("SPARK_API_KEY=<REDACTED>")
+fi
 
-CMD_R1="${PROP_ENV}${BIN_PATH} serve --rank 1 --weights ${RANK1_WEIGHTS} ${COMMON_FLAGS}"
-CMD_R0="${PROP_ENV}${BIN_PATH} serve --rank 0 --weights ${RANK0_WEIGHTS} ${COMMON_FLAGS} --host ${HTTP_HOST} --port ${HTTP_PORT}"
+format_remote_cmd() {
+  local bin_expr="$1"; shift
+  local out=""
+  local tok esc
+  for tok in "$@"; do
+    printf -v esc '%q' "${tok}"
+    out+="${esc} "
+  done
+  printf '%s' "${out}${bin_expr}"
+}
+
+build_ssh_cmd() {
+  local -n env_ref=$1
+  local bin_arg="$2"
+  shift 2
+  local cmd=""
+  local kv esc
+  for kv in "${env_ref[@]}"; do
+    printf -v esc '%q' "${kv}"
+    cmd+="${esc} "
+  done
+  if [[ -z "${bin_arg}" ]]; then
+    cmd+="\"\$HOME/spark-lang/engine/build/spark-infer\""
+  else
+    printf -v esc '%q' "${bin_arg}"
+    cmd+="${esc}"
+  fi
+  local a
+  for a in "$@"; do
+    printf -v esc '%q' "${a}"
+    cmd+=" ${esc}"
+  done
+  printf '%s' "${cmd}"
+}
+
+ARGS_R1=(serve --rank 1 --weights "${RANK1_WEIGHTS}" "${COMMON_ARGS[@]}")
+ARGS_R0=(serve --rank 0 --weights "${RANK0_WEIGHTS}" "${COMMON_ARGS[@]}" --model-name "${MODEL_NAME}" --host "${HTTP_HOST}" --port "${HTTP_PORT}")
+
+CMD_R1="$(build_ssh_cmd WORKER_ENV "${BIN_PATH}" "${ARGS_R1[@]}")"
+LOG_R0="$(build_ssh_cmd RANK0_LOG_ENV "${BIN_PATH}" "${ARGS_R0[@]}")"
 
 echo "[serve_2x_spark] Rank 1 (${RANK1_HOST}): ${CMD_R1}"
-echo "[serve_2x_spark] Rank 0 (${RANK0_HOST}): ${CMD_R0}"
+echo "[serve_2x_spark] Rank 0 (${RANK0_HOST}): ${LOG_R0}"
 if [[ "${DRY_RUN}" -eq 1 ]]; then
   exit 0
 fi
@@ -96,12 +144,14 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-ssh -tt "${RANK1_HOST}" "${CMD_R1}" &
+ssh -n -tt "${RANK1_HOST}" "${CMD_R1}" &
 WORKER_PID=$!
 sleep 1
 
 if [[ "${RANK0_HOST}" == "local" ]]; then
-  eval "${CMD_R0}"
+  LOCAL_BIN="${BIN_PATH:-${HOME}/spark-lang/engine/build/spark-infer}"
+  env "${RANK0_ENV[@]}" "${LOCAL_BIN}" "${ARGS_R0[@]}"
 else
+  CMD_R0="$(build_ssh_cmd RANK0_ENV "${BIN_PATH}" "${ARGS_R0[@]}")"
   ssh -tt "${RANK0_HOST}" "${CMD_R0}"
 fi

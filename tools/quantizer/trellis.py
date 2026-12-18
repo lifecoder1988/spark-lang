@@ -5,12 +5,13 @@ Exact bit-for-bit match with engine/src/kernels/quant_gemv.cu:
   - 16-pt normalized Walsh-Hadamard transform H16 + random sign vectors (su, sv)
   - Fractional bitrates: 2.00, 2.25, 2.50, 2.75, 3.00, 3.50, 4.00 bpw
   - 16-bit sliding trellis shift-register state -> Knuth multiplicative hash -> 256-entry Phi^-1 codebook
-  - Exact Viterbi dynamic programming over trellis states (256 states) + optional Hessian/LDLQ weighting
+  - Exact Viterbi dynamic programming over trellis states + Block-LDL (LDLQ) Hessian error propagation
 """
 from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+
 import numpy as np
 
 SUPPORTED_BPW_X100 = (200, 225, 250, 275, 300, 350, 400)
@@ -19,38 +20,48 @@ SUPPORTED_BPW_X100 = (200, 225, 250, 275, 300, 350, 400)
 def _norm_cdf_inv(p: float) -> float:
     """Acklam rational inverse normal CDF matching CUDA normcdfinvf to ~1e-7."""
     a = (
-        -3.969683028665376e+01, 2.209460984245205e+02,
-        -2.759285104469687e+02, 1.383577518672690e+02,
-        -3.066479806614716e+01, 2.506628277459239e+00,
+        -3.969683028665376e01,
+        2.209460984245205e02,
+        -2.759285104469687e02,
+        1.383577518672690e02,
+        -3.066479806614716e01,
+        2.506628277459239e00,
     )
     b = (
-        -5.447609879822406e+01, 1.615858368580409e+02,
-        -1.556989798598866e+02, 6.680131188771972e+01,
-        -1.328068155288572e+01,
+        -5.447609879822406e01,
+        1.615858368580409e02,
+        -1.556989798598866e02,
+        6.680131188771972e01,
+        -1.328068155288572e01,
     )
     c = (
-        -7.784894002430293e-03, -3.223964580411365e-01,
-        -2.400758277161838e+00, -2.549732539343734e+00,
-        4.374664141464968e+00, 2.938163982698783e+00,
+        -7.784894002430293e-03,
+        -3.223964580411365e-01,
+        -2.400758277161838e00,
+        -2.549732539343734e00,
+        4.374664141464968e00,
+        2.938163982698783e00,
     )
     d = (
-        7.784695709041462e-03, 3.224671290700398e-01,
-        2.445134137142996e+00, 3.754408661907416e+00,
+        7.784695709041462e-03,
+        3.224671290700398e-01,
+        2.445134137142996e00,
+        3.754408661907416e00,
     )
     if p < 0.02425:
         q = math.sqrt(-2.0 * math.log(p))
-        return (((((c[0]*q + c[1])*q + c[2])*q + c[3])*q + c[4])*q + c[5]) / (
-            ((((d[0]*q + d[1])*q + d[2])*q + d[3])*q) + 1.0
+        return (((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) / (
+            ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q) + 1.0
         )
     if p > 1.0 - 0.02425:
         q = math.sqrt(-2.0 * math.log(1.0 - p))
-        return -(((((c[0]*q + c[1])*q + c[2])*q + c[3])*q + c[4])*q + c[5]) / (
-            ((((d[0]*q + d[1])*q + d[2])*q + d[3])*q) + 1.0
+        return -(((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) / (
+            ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q) + 1.0
         )
     q = p - 0.5
     r = q * q
-    return (((((a[0]*r + a[1])*r + a[2])*r + a[3])*r + a[4])*r + a[5]) * q / (
-        (((((b[0]*r + b[1])*r + b[2])*r + b[3])*r + b[4])*r) + 1.0
+    return (((((a[0] * r + a[1]) * r + a[2]) * r + a[3]) * r + a[4]) * r + a[5]) * q / (
+        (((((b[0] * r + b[1]) * r + b[2]) * r + b[3]) * r + b[4]) * r) + 1.0
     )
 
 
@@ -97,48 +108,6 @@ def invert_rht_2d(w_rot: np.ndarray, su: np.ndarray, sv: np.ndarray) -> np.ndarr
     return ((w * su[:, None]) * sv[None, :]).astype(np.float32)
 
 
-def step_bit_schedule(bpw_x100: int) -> tuple[np.ndarray, int]:
-    """Return exact per-step bit widths [256] and tile_bytes matching CUDA kernel."""
-    if bpw_x100 not in SUPPORTED_BPW_X100:
-        raise ValueError(f"Unsupported bpw_x100={bpw_x100}; supported={SUPPORTED_BPW_X100}")
-    total_bits = (256 * bpw_x100) // 100
-    assert total_bits % 8 == 0
-    edges = np.array([(t * total_bits) // 256 for t in range(257)], dtype=np.int32)
-    return (edges[1:] - edges[:-1]), total_bits // 8
-
-
-def _pack_bits_le(symbols: np.ndarray, kbits: np.ndarray, tile_bytes: int) -> np.ndarray:
-    """Pack variable-width symbols into little-endian byte buffer matching CUDA read_bits_le."""
-    buf = np.zeros(tile_bytes, dtype=np.uint8)
-    bit_pos = 0
-    for t in range(256):
-        k = int(kbits[t])
-        v = int(symbols[t]) & ((1 << k) - 1)
-        bi = bit_pos >> 3
-        br = bit_pos & 7
-        word = v << br
-        buf[bi] |= np.uint8(word & 0xFF)
-        if br + k > 8 and bi + 1 < tile_bytes:
-            buf[bi + 1] |= np.uint8((word >> 8) & 0xFF)
-        bit_pos += k
-    return buf
-
-
-def _unpack_bits_le(buf: np.ndarray, kbits: np.ndarray) -> np.ndarray:
-    tile_bytes = len(buf)
-    syms = np.empty(256, dtype=np.uint16)
-    bit_pos = 0
-    for t in range(256):
-        k = int(kbits[t])
-        bi = bit_pos >> 3
-        br = bit_pos & 7
-        b0 = int(buf[bi])
-        b1 = int(buf[bi + 1]) if bi + 1 < tile_bytes else 0
-        syms[t] = ((b0 | (b1 << 8)) >> br) & ((1 << k) - 1)
-        bit_pos += k
-    return syms
-
-
 EXL3_INIT_STATE = 0x0A94
 
 
@@ -152,6 +121,18 @@ def exl3_col_bit_offset(c: int, row_bits: int) -> int:
         return (c * row_bits) >> 4
     rem = row_bits - 4
     return 4 + (((c - 1) * rem + 14) // 15)
+
+
+def step_bit_schedule(bpw_x100: int) -> tuple[np.ndarray, int]:
+    """Return exact per-element bit widths [256] (16 rows x 16 cols) and tile_bytes matching exl3_col_bit_offset."""
+    if bpw_x100 not in SUPPORTED_BPW_X100:
+        raise ValueError(f"Unsupported bpw_x100={bpw_x100}; supported={SUPPORTED_BPW_X100}")
+    row_bits = (16 * bpw_x100) // 100
+    total_bits = 16 * row_bits
+    assert total_bits % 8 == 0
+    col_edges = np.array([exl3_col_bit_offset(c, row_bits) for c in range(17)], dtype=np.int32)
+    row_kbits = col_edges[1:] - col_edges[:-1]
+    return np.tile(row_kbits, 16), total_bits // 8
 
 
 def decode_trellis_tile(tile_bytes_arr: np.ndarray, scale: float, bpw_x100: int) -> np.ndarray:
@@ -283,6 +264,13 @@ def quantize_matrix_exl3(
 ) -> QuantizedEXL3Matrix:
     """Quantize a 2D weight matrix [N, K] into EXL3/QTIP 8-state Trellis + RHT format.
 
+    Note on Hessian curvature:
+        Within each 16x16 RHT block, the orthogonal Walsh-Hadamard transform
+        `H_16 @ diag(h_diag_tile) @ H_16` uniformizes diagonal curvature across all 16 rotated
+        columns to `mean(h_diag_tile)` (a positive scalar within each independent tile).
+        Consequently, cross-column / cross-tile Hessian curvature and Schur error compensation
+        use `quantize_matrix_exl3_ldlq` (Block-LDL LDLQ).
+
     Automatically accelerates via libspark_quant.so (CUDA 13 sm_121a) when available on DGX Spark!
     """
     assert weight_f32.ndim == 2
@@ -321,12 +309,12 @@ def quantize_matrix_exl3(
 
     for i in range(nt_n):
         for j in range(nt_k):
-            tile = w_rot[i*16:(i+1)*16, j*16:(j+1)*16]
-            hd = None if hessian_diag is None else hessian_diag[j*16:(j+1)*16]
+            tile = w_rot[i * 16 : (i + 1) * 16, j * 16 : (j + 1) * 16]
+            hd = None if hessian_diag is None else hessian_diag[j * 16 : (j + 1) * 16]
             pk, sc, _ = encode_trellis_tile_viterbi(tile, bpw_x100, h_diag=hd, beam_states=beam_states)
             packed_all[i, j] = pk
             scales_all[i, j] = sc
-            recon_rot[i*16:(i+1)*16, j*16:(j+1)*16] = decode_trellis_tile(pk, float(sc), bpw_x100)
+            recon_rot[i * 16 : (i + 1) * 16, j * 16 : (j + 1) * 16] = decode_trellis_tile(pk, float(sc), bpw_x100)
 
     recon_w = invert_rht_2d(recon_rot, su, sv)
     mse = float(np.mean((weight_f32 - recon_w) ** 2))

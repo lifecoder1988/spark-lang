@@ -6,7 +6,7 @@ DGX Spark (NVIDIA Blackwell GB10 `sm_121a`, 128 GB Unified LPDDR5X, Dual Connect
 
 - **Dual Cluster Topologies**
   - **2× DGX Spark (`world_size=2`)**: EXL3/QTIP Trellis EAQ (~2.85 bpw routed MoE, ~98 GiB/node resident weights), lossless MXFP8/MXFP4 dense & MTP layers, NVMe `O_DIRECT` Engram tables.
-  - **3× DGX Spark (`world_size=3`)**: Native lossless MXFP4 + MXFP8 (`286.13 GiB` total / `~98 GiB`/node, EP=3).
+  - **3× DGX Spark (`world_size=3`)**: Native lossless MXFP4 + MXFP8 (`286.13 GiB` total / `~98 GiB`/node, TP=3 or EP=3).
 - **Exact DeepSeek-V4.1-Flash-1214 Numerical Contract**: RMSNorm (`eps=1e-20`), Single-Pass mHC (20-iter Sinkhorn), CSA2 Sparse Attention + Inverse RoPE + grouped `wo_a`, `sqrt(softplus(x))` router gate (with VL `bias_vl`), clamped SwiGLU (`limit=10.0`), Confidence-Adaptive DSpark speculative decoding, and RadixAttention prefix KV cache.
 - **Production OpenAI API Server**: Zero-dependency HTTP/1.1 + true token-by-token SSE streaming (`/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health`, `/ready`, `/metrics`), RFC 8259 JSON parser, Byte-Level BPE tokenizer with special-token injection protection, optional Bearer authentication, and zero-spin multi-rank control plane.
 - **OpenAI Tools (Function Calling)**: Official DeepSeek-V4.1 `<｜DSML｜ calls>` / `<｜DSML｜ invoke>` / `<｜DSML｜ parameter>` template rendering, `tool_result` reordering, `tool_choice` (`auto`/`none`/`required`/function), and non-streaming + 1-byte-safe streaming `ToolStreamParser`.
@@ -32,7 +32,10 @@ spark-lang/
 │   ├── quantizer/           # EXL3/QTIP EAQ quantizer, .spkw/.spke/vision packer, spark-repack
 │   ├── abliterate/          # Concept-cone norm-preserving abliteration & .spko builder
 │   └── tests/               # Python unit & official 1214 parity tests
-├── scripts/                 # Sync/build/test and 2x cluster launch scripts
+├── web/
+│   ├── playground.html      # Zero-build OpenAI Chat/Tools/Vision/Thinking Playground UI
+│   └── guide/               # Interactive 15-chapter architecture & source code guide
+├── scripts/                 # 8-gate arch_gate.py, sync/build/test, and 2x/3x cluster launchers
 ├── docs/                    # Architecture, ADRs, domain rules, API conventions, runbooks
 └── openspec/                # Baseline specifications & archived design records
 ```
@@ -64,7 +67,7 @@ python3 -m tools.quantizer.cli pack-vision \
   --out /path/to/vision.spkw
 ```
 
-### 3. Serve OpenAI API (Single-Node or 2× DGX Spark)
+### 3. Serve OpenAI API (Single-Node, 2×, or 3× DGX Spark)
 
 ```bash
 # Single node (with optional standalone 32-layer vision sidecar)
@@ -74,8 +77,12 @@ python3 -m tools.quantizer.cli pack-vision \
   --tokenizer /path/to/tokenizer.json \
   --host 0.0.0.0 --port 8888
 
-# 2x DGX Spark cluster helper (see docs/runbooks/README.md)
+# 2x / 3x DGX Spark cluster helpers (see docs/runbooks/README.md)
 bash scripts/serve_2x_spark.sh --help
+bash scripts/serve_3x_spark.sh --help
+
+# Run 8-gate architecture, ABI & sanitization hard gate
+python3 scripts/arch_gate.py
 ```
 
 ## Documentation

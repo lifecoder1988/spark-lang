@@ -13,7 +13,7 @@ applies_to:
 
 ## 术语
 
-- **双轨 RoCE v2**：两台 DGX Spark 通过 `rocep1s0f0`（`10.0.0.0/24`）与 `roceP2p1s0f0`（`10.0.1.0/24`）两条 200GbE ConnectX-7 直连链路并行传输。
+- **双轨 RoCE v2**：两台 DGX Spark 通过 `rocep1s0f0`（如 `10.200.0.0/24`）与 `roceP2p1s0f0`（如 `10.201.0.0/24`）两条 200GbE ConnectX-7 直连链路并行传输。
 - **三角直连（3 机无交换机）**：三台 DGX Spark 每台两个 CX7 口两两直连（A↔B、B↔C、C↔A），构成无交换机全互联拓扑。
 
 ## 硬限制（不可违反）

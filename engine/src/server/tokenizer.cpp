@@ -5,7 +5,9 @@
 #include <cctype>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <limits>
+#include <queue>
 #include <sstream>
 #include <string_view>
 #include <unordered_map>
@@ -120,157 +122,331 @@ inline size_t decode_utf8_cp(std::string_view s, size_t pos, uint32_t& cp) {
     return 1;
 }
 
-inline bool is_cjk_cp(uint32_t cp) {
+inline bool is_cjk_han_cp(uint32_t cp) {
     return (cp >= 0x4E00u && cp <= 0x9FFFu) ||
            (cp >= 0x3400u && cp <= 0x4DBFu) ||
            (cp >= 0xF900u && cp <= 0xFAFFu) ||
-           (cp >= 0x20000u && cp <= 0x2A6DFu);
+           (cp >= 0x20000u && cp <= 0x2FA1Fu);
 }
 
-inline bool is_letter_cp(uint32_t cp) {
-    if ((cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z')) return true;
-    if (cp >= 0xC0u && cp <= 0x024Fu && cp != 0xD7u && cp != 0xF7u) return true;  // Latin Extended
-    if (cp >= 0x0400u && cp <= 0x04FFu) return true;  // Cyrillic
-    if (cp >= 0x0370u && cp <= 0x03FFu) return true;  // Greek
-    if (cp >= 0x3040u && cp <= 0x30FFu) return true;  // Hiragana/Katakana
-    if (cp >= 0xAC00u && cp <= 0xD7AFu) return true;  // Hangul
+inline bool is_kana_cp(uint32_t cp) {
+    return (cp >= 0x3040u && cp <= 0x30FFu) ||  // Hiragana (3040..309F) + Katakana (30A0..30FF)
+           (cp >= 0x31F0u && cp <= 0x31FFu);    // Katakana Phonetic Extensions
+}
+
+inline bool is_cjk_or_kana_cp(uint32_t cp) {
+    return is_cjk_han_cp(cp) || is_kana_cp(cp);
+}
+
+inline bool is_ascii_alpha_cp(uint32_t cp) {
+    return (cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z');
+}
+
+inline bool is_ascii_punct_cp(uint32_t cp) {
+    return (cp >= 0x21u && cp <= 0x2Fu) ||
+           (cp >= 0x3Au && cp <= 0x40u) ||
+           (cp >= 0x5Bu && cp <= 0x60u) ||
+           (cp >= 0x7Bu && cp <= 0x7Eu);
+}
+
+inline bool is_newline_cp(uint32_t cp) {
+    return cp == '\n' || cp == '\r';
+}
+
+inline bool is_whitespace_cp(uint32_t cp) {
+    return cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' || cp == '\v' || cp == '\f' ||
+           cp == 0x0085u || cp == 0x00A0u || cp == 0x1680u ||
+           (cp >= 0x2000u && cp <= 0x200Au) || cp == 0x2028u || cp == 0x2029u ||
+           cp == 0x202Fu || cp == 0x205Fu || cp == 0x3000u;
+}
+
+inline bool is_unicode_number_cp(uint32_t cp) {
+    if (cp >= '0' && cp <= '9') return true;
+    if (cp == 0x00B2u || cp == 0x00B3u || cp == 0x00B9u) return true;
+    if (cp >= 0x00BCu && cp <= 0x00BEu) return true;
+    if (cp >= 0x0660u && cp <= 0x0669u) return true;
+    if (cp >= 0x06F0u && cp <= 0x06F9u) return true;
+    if (cp >= 0x0966u && cp <= 0x096Fu) return true;
+    if (cp >= 0x2150u && cp <= 0x218Fu) return true;
+    if (cp >= 0x2460u && cp <= 0x249Bu) return true;
+    if (cp >= 0x24EAu && cp <= 0x24FFu) return true;
+    if (cp >= 0xFF10u && cp <= 0xFF19u) return true;
     return false;
 }
 
-inline bool is_digit_cp(uint32_t cp) { return cp >= '0' && cp <= '9'; }
-inline bool is_newline_cp(uint32_t cp) { return cp == '\n' || cp == '\r'; }
-inline bool is_horiz_ws_cp(uint32_t cp) { return cp == ' ' || cp == '\t'; }
+inline bool is_combining_mark_cp(uint32_t cp) {
+    return (cp >= 0x0300u && cp <= 0x036Fu) ||
+           (cp >= 0x0483u && cp <= 0x0489u) ||
+           (cp >= 0x0591u && cp <= 0x05BDu) ||
+           (cp >= 0x064Bu && cp <= 0x065Fu) ||
+           (cp >= 0x0900u && cp <= 0x0903u) ||
+           (cp >= 0x093Au && cp <= 0x094Fu) ||
+           (cp >= 0x0E31u && cp <= 0x0E3Au) ||
+           (cp >= 0x0E47u && cp <= 0x0E4Eu) ||
+           (cp >= 0x1AB0u && cp <= 0x1AFFu) ||
+           (cp >= 0x1DC0u && cp <= 0x1DFFu) ||
+           (cp >= 0x20D0u && cp <= 0x20FFu) ||
+           (cp >= 0xFE00u && cp <= 0xFE0Fu) ||
+           (cp >= 0xFE20u && cp <= 0xFE2Fu);
+}
 
-// DeepSeek-V3/V4 Byte-Level BPE pre-tokenizer matching official tokenizer.json Split stages:
-//   1. Digits grouped 1..3 (DeepSeek splits digits individually or <=3; DeepSeek-V3 uses \p{N}{1,3})
-//   2. CJK ideographs split cleanly
-//   3. English contractions ('s, 't, 're, 've, 'm, 'll, 'd)
-//   4. Optional single leading space + letters, or punctuation/symbols, or whitespace/newlines
-void pretokenize_deepseek(std::string_view text, std::vector<std::string_view>& out) {
-    out.clear();
+inline bool is_punct_or_symbol_cp(uint32_t cp) {
+    if (is_ascii_punct_cp(cp)) return true;
+    if (cp < 0x80u) return false;
+    if (cp >= 0x00A1u && cp <= 0x00BFu) {
+        if (cp == 0x00AAu || cp == 0x00B2u || cp == 0x00B3u || cp == 0x00B5u ||
+            cp == 0x00B9u || cp == 0x00BAu || (cp >= 0x00BCu && cp <= 0x00BEu)) {
+            return false;
+        }
+        return true;
+    }
+    if (cp == 0x00D7u || cp == 0x00F7u) return true;
+    if (cp == 0x037Eu || cp == 0x0387u || cp == 0x0589u || cp == 0x058Au) return true;
+    if ((cp >= 0x2010u && cp <= 0x2027u) || (cp >= 0x2030u && cp <= 0x205Eu)) return true;
+    if (cp >= 0x20A0u && cp <= 0x20CFu) return true;
+    if (cp >= 0x2100u && cp <= 0x214Fu) return true;
+    if (cp >= 0x2190u && cp <= 0x2BFFu) return true;
+    if (cp >= 0x3001u && cp <= 0x303Fu) return true;
+    if ((cp >= 0xFE10u && cp <= 0xFE19u) || (cp >= 0xFE30u && cp <= 0xFE6Fu)) return true;
+    if ((cp >= 0xFF01u && cp <= 0xFF0Fu) || (cp >= 0xFF1Au && cp <= 0xFF20u) ||
+        (cp >= 0xFF3Bu && cp <= 0xFF40u) || (cp >= 0xFF5Bu && cp <= 0xFF65u) ||
+        (cp >= 0xFFE0u && cp <= 0xFFEEu)) {
+        return true;
+    }
+    if (cp == 0xFFFDu) return true;
+    if (cp >= 0x1F000u && cp <= 0x1FAFFu) return true;
+    return false;
+}
+
+inline bool is_unicode_letter_cp(uint32_t cp) {
+    if (is_ascii_alpha_cp(cp)) return true;
+    if (cp < 0x80u) return false;
+    if (is_cjk_or_kana_cp(cp)) return true;
+    if ((cp >= 0xFF21u && cp <= 0xFF3Au) || (cp >= 0xFF41u && cp <= 0xFF5Au)) return true;
+    if ((cp >= 0xFF66u && cp <= 0xFF9Fu)) return true;  // Halfwidth Katakana
+    if (cp < 0x00A0u || (cp >= 0xE000u && cp <= 0xF8FFu) || cp >= 0xF0000u) return false;
+    if (is_whitespace_cp(cp) || is_unicode_number_cp(cp) ||
+        is_combining_mark_cp(cp) || is_punct_or_symbol_cp(cp)) {
+        return false;
+    }
+    if (cp >= 0x2000u && cp <= 0x206Fu) return false;  // Format / general punctuation controls
+    return true;
+}
+
+inline bool is_letter_or_mark_cp(uint32_t cp) {
+    return is_unicode_letter_cp(cp) || is_combining_mark_cp(cp);
+}
+
+// DeepSeek-V3/V4 Byte-Level BPE 3-stage pre-tokenizer matching official tokenizer.json Sequence([Split, Split, Split]):
+//   Stage 1 (Isolated): \p{N}{1,3}
+//   Stage 2 (Isolated): [一-龥぀-ゟ゠-ヿ]+  (separates CJK Han & Hiragana/Katakana cleanly from Latin/other scripts)
+//   Stage 3 (Isolated): [!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+
+//                     | [^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+
+//                     |  ?[\p{P}\p{S}]+[\r\n]*
+//                     | \s*[\r\n]+
+//                     | \s+(?!\S)
+//                     | \s+
+void pretokenize_stage3(std::string_view text, std::vector<std::string_view>& out) {
     size_t i = 0;
     const size_t n = text.size();
     while (i < n) {
         uint32_t cp = 0;
         size_t len = decode_utf8_cp(text, i, cp);
 
-        // 1. Newlines (\r\n or consecutive \n)
-        if (is_newline_cp(cp)) {
-            size_t j = i + len;
-            while (j < n) {
-                uint32_t c2 = 0;
-                size_t l2 = decode_utf8_cp(text, j, c2);
-                if (!is_newline_cp(c2)) break;
-                j += l2;
-            }
-            out.push_back(text.substr(i, j - i));
-            i = j;
-            continue;
-        }
-
-        // 2. English contractions ('s, 't, 're, 've, 'm, 'll, 'd)
-        if (cp == '\'' && i + 1 < n) {
-            char c1 = static_cast<char>(std::tolower(static_cast<unsigned char>(text[i + 1])));
-            if (c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd') {
-                out.push_back(text.substr(i, 2));
-                i += 2;
+        // Branch 1: [!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+
+        if (is_ascii_punct_cp(cp) && i + len < n) {
+            uint32_t cp2 = 0;
+            size_t len2 = decode_utf8_cp(text, i + len, cp2);
+            if (is_ascii_alpha_cp(cp2)) {
+                size_t j = i + len + len2;
+                while (j < n) {
+                    uint32_t c3 = 0;
+                    size_t l3 = decode_utf8_cp(text, j, c3);
+                    if (!is_ascii_alpha_cp(c3)) break;
+                    j += l3;
+                }
+                out.push_back(text.substr(i, j - i));
+                i = j;
                 continue;
             }
-            if (i + 2 < n) {
-                char c2 = static_cast<char>(std::tolower(static_cast<unsigned char>(text[i + 2])));
-                if ((c1 == 'r' && c2 == 'e') || (c1 == 'v' && c2 == 'e') || (c1 == 'l' && c2 == 'l')) {
-                    out.push_back(text.substr(i, 3));
-                    i += 3;
-                    continue;
-                }
-            }
         }
 
-        // 3. Digits (DeepSeek splits each digit / 1-digit groups in V3/V4 tokenizer)
-        if (is_digit_cp(cp)) {
-            out.push_back(text.substr(i, len));
-            i += len;
-            continue;
-        }
-
-        // 4. CJK Han ideographs (contiguous Han runs let BPE merge multi-char Chinese words!)
-        if (is_cjk_cp(cp)) {
+        // Branch 2: [^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+
+        if (is_letter_or_mark_cp(cp)) {
             size_t j = i + len;
             while (j < n) {
                 uint32_t c2 = 0;
                 size_t l2 = decode_utf8_cp(text, j, c2);
-                if (!is_cjk_cp(c2)) break;
+                if (!is_letter_or_mark_cp(c2)) break;
                 j += l2;
             }
             out.push_back(text.substr(i, j - i));
             i = j;
             continue;
         }
-
-        // 5. Letters (with no leading space)
-        if (is_letter_cp(cp)) {
-            size_t j = i + len;
-            while (j < n) {
-                uint32_t c2 = 0;
-                size_t l2 = decode_utf8_cp(text, j, c2);
-                if (!is_letter_cp(c2)) break;
-                j += l2;
-            }
-            out.push_back(text.substr(i, j - i));
-            i = j;
-            continue;
-        }
-
-        // 6. Horizontal whitespace: single space before letters/punct attaches to the word; runs stay grouped
-        if (is_horiz_ws_cp(cp)) {
-            size_t j = i + len;
-            if (cp == ' ' && j < n) {
-                uint32_t next_cp = 0;
-                size_t next_len = decode_utf8_cp(text, j, next_cp);
-                if (is_letter_cp(next_cp)) {
-                    size_t k = j + next_len;
-                    while (k < n) {
-                        uint32_t c2 = 0;
-                        size_t l2 = decode_utf8_cp(text, k, c2);
-                        if (!is_letter_cp(c2)) break;
-                        k += l2;
-                    }
-                    out.push_back(text.substr(i, k - i));
-                    i = k;
-                    continue;
-                }
-            }
-            while (j < n) {
-                uint32_t c2 = 0;
-                size_t l2 = decode_utf8_cp(text, j, c2);
-                if (!is_horiz_ws_cp(c2)) break;
-                // Keep final space before a letter attached to the following word
-                if (c2 == ' ' && j + l2 < n) {
+        if (!is_newline_cp(cp) && !is_unicode_letter_cp(cp) && !is_punct_or_symbol_cp(cp) && i + len < n) {
+            uint32_t cp2 = 0;
+            size_t len2 = decode_utf8_cp(text, i + len, cp2);
+            if (is_letter_or_mark_cp(cp2)) {
+                size_t j = i + len + len2;
+                while (j < n) {
                     uint32_t c3 = 0;
-                    decode_utf8_cp(text, j + l2, c3);
-                    if (is_letter_cp(c3)) break;
+                    size_t l3 = decode_utf8_cp(text, j, c3);
+                    if (!is_letter_or_mark_cp(c3)) break;
+                    j += l3;
                 }
-                j += l2;
+                out.push_back(text.substr(i, j - i));
+                i = j;
+                continue;
             }
-            out.push_back(text.substr(i, j - i));
-            i = j;
-            continue;
         }
 
-        // 7. Punctuation / symbols (group contiguous identical/non-letter/non-digit/non-ws punctuation)
-        {
+        // Branch 3:  ?[\p{P}\p{S}]+[\r\n]*
+        if (is_punct_or_symbol_cp(cp) || (cp == ' ' && i + len < n)) {
+            size_t p_start = i;
+            bool matched_punct = false;
+            if (is_punct_or_symbol_cp(cp)) {
+                matched_punct = true;
+                p_start = i + len;
+            } else if (cp == ' ' && i + len < n) {
+                uint32_t cp2 = 0;
+                size_t len2 = decode_utf8_cp(text, i + len, cp2);
+                if (is_punct_or_symbol_cp(cp2)) {
+                    matched_punct = true;
+                    p_start = i + len + len2;
+                }
+            }
+            if (matched_punct) {
+                size_t j = p_start;
+                while (j < n) {
+                    uint32_t c2 = 0;
+                    size_t l2 = decode_utf8_cp(text, j, c2);
+                    if (!is_punct_or_symbol_cp(c2)) break;
+                    j += l2;
+                }
+                while (j < n) {
+                    uint32_t c2 = 0;
+                    size_t l2 = decode_utf8_cp(text, j, c2);
+                    if (!is_newline_cp(c2)) break;
+                    j += l2;
+                }
+                out.push_back(text.substr(i, j - i));
+                i = j;
+                continue;
+            }
+        }
+
+        // Branches 4, 5, 6: \s*[\r\n]+ | \s+(?!\S) | \s+
+        if (is_whitespace_cp(cp)) {
             size_t j = i + len;
+            size_t last_nl_end = is_newline_cp(cp) ? j : 0;
+            size_t prev_ws_pos = i;
+            size_t ws_count = 1;
             while (j < n) {
                 uint32_t c2 = 0;
                 size_t l2 = decode_utf8_cp(text, j, c2);
-                if (is_letter_cp(c2) || is_digit_cp(c2) || is_cjk_cp(c2) ||
-                    is_horiz_ws_cp(c2) || is_newline_cp(c2) || c2 == '\'') {
-                    break;
-                }
+                if (!is_whitespace_cp(c2)) break;
+                prev_ws_pos = j;
                 j += l2;
+                ++ws_count;
+                if (is_newline_cp(c2)) last_nl_end = j;
             }
-            out.push_back(text.substr(i, j - i));
-            i = j;
+            if (last_nl_end > 0) {
+                // Branch 4: \s*[\r\n]+
+                out.push_back(text.substr(i, last_nl_end - i));
+                i = last_nl_end;
+            } else if (j < n && ws_count >= 2) {
+                // Branch 5: \s+(?!\S) leaves the final whitespace char attached to following \S!
+                out.push_back(text.substr(i, prev_ws_pos - i));
+                i = prev_ws_pos;
+            } else {
+                // Branch 5 (at end-of-piece) or Branch 6 (\s+)
+                out.push_back(text.substr(i, j - i));
+                i = j;
+            }
+            continue;
+        }
+
+        // Unmatched codepoint(s) (e.g. isolated digits from Stage 1 or control chars): group contiguous unmatched span
+        out.push_back(text.substr(i, len));
+        i += len;
+    }
+}
+
+void pretokenize_deepseek(std::string_view text, std::vector<std::string_view>& out) {
+    out.clear();
+    if (text.empty()) return;
+
+    // Stage 1: Isolated Split on \p{N}{1,3}
+    std::vector<std::string_view> stage1;
+    stage1.reserve(text.size() / 3 + 4);
+    {
+        size_t i = 0;
+        size_t gap_start = 0;
+        const size_t n = text.size();
+        while (i < n) {
+            uint32_t cp = 0;
+            size_t len = decode_utf8_cp(text, i, cp);
+            if (is_unicode_number_cp(cp)) {
+                if (i > gap_start) stage1.push_back(text.substr(gap_start, i - gap_start));
+                size_t j = i + len;
+                int digits = 1;
+                while (j < n && digits < 3) {
+                    uint32_t c2 = 0;
+                    size_t l2 = decode_utf8_cp(text, j, c2);
+                    if (!is_unicode_number_cp(c2)) break;
+                    j += l2;
+                    ++digits;
+                }
+                stage1.push_back(text.substr(i, j - i));
+                i = j;
+                gap_start = i;
+            } else {
+                i += len;
+            }
+        }
+        if (gap_start < n) stage1.push_back(text.substr(gap_start));
+    }
+
+    // Stage 2: Isolated Split on [CJK_Han + Hiragana + Katakana]+, piped directly into Stage 3
+    for (std::string_view piece : stage1) {
+        if (piece.empty()) continue;
+        // Fast check: if piece begins with a number from Stage 1, emit directly without Stage 2/3 overhead!
+        uint32_t first_cp = 0;
+        decode_utf8_cp(piece, 0, first_cp);
+        if (is_unicode_number_cp(first_cp)) {
+            out.push_back(piece);
+            continue;
+        }
+        size_t i = 0;
+        size_t gap_start = 0;
+        const size_t n = piece.size();
+        while (i < n) {
+            uint32_t cp = 0;
+            size_t len = decode_utf8_cp(piece, i, cp);
+            if (is_cjk_or_kana_cp(cp)) {
+                if (i > gap_start) {
+                    pretokenize_stage3(piece.substr(gap_start, i - gap_start), out);
+                }
+                // Separate Kana runs from CJK Han runs cleanly so mixed Japanese Kanji+Kana also splits cleanly,
+                // while contiguous Han words and contiguous Kana words each stay intact for BPE merges!
+                const bool want_kana = is_kana_cp(cp);
+                size_t j = i + len;
+                while (j < n) {
+                    uint32_t c2 = 0;
+                    size_t l2 = decode_utf8_cp(piece, j, c2);
+                    if (want_kana ? !is_kana_cp(c2) : !is_cjk_han_cp(c2)) break;
+                    j += l2;
+                }
+                out.push_back(piece.substr(i, j - i));
+                i = j;
+                gap_start = i;
+            } else {
+                i += len;
+            }
+        }
+        if (gap_start < n) {
+            pretokenize_stage3(piece.substr(gap_start), out);
         }
     }
 }
@@ -533,50 +709,92 @@ int32_t Tokenizer::token_id(const std::string& tok) const {
 
 void Tokenizer::encode_bpe_chunk(const std::string& chunk, std::vector<int32_t>& out) const {
     if (chunk.empty()) return;
-    // Fast direct lookup if the entire pre-token is already a single vocab entry and merges exist
     if (!merge_map_.empty()) {
-        std::vector<int32_t> syms;
-        syms.reserve(chunk.size());
-        bool all_bytes_mapped = true;
-        for (unsigned char c : chunk) {
-            int32_t bid = byte_token_id_[c];
-            if (bid < 0) {
-                all_bytes_mapped = false;
-                break;
+        const size_t n = chunk.size();
+        if (n == 1) {
+            int32_t bid = byte_token_id_[static_cast<unsigned char>(chunk[0])];
+            if (bid >= 0) {
+                out.push_back(bid);
+                return;
             }
-            syms.push_back(bid);
-        }
-        if (all_bytes_mapped) {
-            // Exact priority-ordered Byte-Level BPE merge loop (zero string allocations!)
-            while (syms.size() >= 2) {
-                uint32_t best_rank = std::numeric_limits<uint32_t>::max();
-                int32_t best_merged = -1;
-                size_t best_idx = 0;
-                for (size_t i = 0; i + 1 < syms.size(); ++i) {
-                    auto it = merge_map_.find(pack_pair(syms[i], syms[i + 1]));
-                    if (it != merge_map_.end() && it->second.rank < best_rank) {
-                        best_rank = it->second.rank;
-                        best_merged = it->second.merged_id;
-                        best_idx = i;
-                    }
+        } else {
+            struct BpeNode {
+                int32_t sym;
+                int32_t prev;
+                int32_t next;
+                uint32_t ver;
+            };
+            struct HeapItem {
+                uint32_t rank;
+                int32_t merged_id;
+                int32_t left_idx;
+                uint32_t left_ver;
+                int32_t right_idx;
+                uint32_t right_ver;
+                bool operator>(const HeapItem& o) const {
+                    if (rank != o.rank) return rank > o.rank;
+                    return left_idx > o.left_idx;
                 }
-                if (best_merged < 0) break;
-                // Merge all non-overlapping occurrences of the winning pair left-to-right (exact BPE semantics)
-                int32_t left_sym = syms[best_idx];
-                int32_t right_sym = syms[best_idx + 1];
-                size_t write = 0;
-                for (size_t r = 0; r < syms.size(); ) {
-                    if (r + 1 < syms.size() && syms[r] == left_sym && syms[r + 1] == right_sym) {
-                        syms[write++] = best_merged;
-                        r += 2;
-                    } else {
-                        syms[write++] = syms[r++];
-                    }
+            };
+
+            std::vector<BpeNode> nodes(n);
+            bool all_bytes_mapped = true;
+            for (size_t i = 0; i < n; ++i) {
+                int32_t bid = byte_token_id_[static_cast<unsigned char>(chunk[i])];
+                if (bid < 0) {
+                    all_bytes_mapped = false;
+                    break;
                 }
-                syms.resize(write);
+                nodes[i] = BpeNode{
+                    bid,
+                    static_cast<int32_t>(i) - 1,
+                    (i + 1 < n) ? static_cast<int32_t>(i + 1) : -1,
+                    0u
+                };
             }
-            out.insert(out.end(), syms.begin(), syms.end());
-            return;
+            if (all_bytes_mapped) {
+                // O(N log N) priority-ordered Byte-Level BPE via indexed doubly-linked list + min-heap!
+                std::priority_queue<HeapItem, std::vector<HeapItem>, std::greater<HeapItem>> pq;
+                auto try_push = [&](int32_t l, int32_t r) {
+                    if (l < 0 || r < 0) return;
+                    auto it = merge_map_.find(pack_pair(nodes[l].sym, nodes[r].sym));
+                    if (it != merge_map_.end()) {
+                        pq.push(HeapItem{
+                            it->second.rank,
+                            it->second.merged_id,
+                            l, nodes[l].ver,
+                            r, nodes[r].ver
+                        });
+                    }
+                };
+                for (size_t i = 0; i + 1 < n; ++i) {
+                    try_push(static_cast<int32_t>(i), static_cast<int32_t>(i + 1));
+                }
+                while (!pq.empty()) {
+                    HeapItem top = pq.top();
+                    pq.pop();
+                    int32_t l = top.left_idx;
+                    int32_t r = top.right_idx;
+                    if (nodes[l].ver != top.left_ver ||
+                        nodes[r].ver != top.right_ver ||
+                        nodes[l].next != r) {
+                        continue;
+                    }
+                    nodes[l].sym = top.merged_id;
+                    ++nodes[l].ver;
+                    int32_t nxt = nodes[r].next;
+                    nodes[l].next = nxt;
+                    if (nxt >= 0) nodes[nxt].prev = l;
+                    nodes[r].ver = std::numeric_limits<uint32_t>::max();
+
+                    try_push(nodes[l].prev, l);
+                    try_push(l, nxt);
+                }
+                for (int32_t cur = 0; cur >= 0; cur = nodes[cur].next) {
+                    out.push_back(nodes[cur].sym);
+                }
+                return;
+            }
         }
     }
 
@@ -695,43 +913,90 @@ std::string Tokenizer::decode_token_stream(int32_t id, std::string& utf8_carry, 
     utf8_carry += decode_token(id, skip_special);
     if (utf8_carry.empty()) return "";
 
-    // Find the longest valid complete UTF-8 prefix; hold incomplete trailing 1-3 bytes in utf8_carry!
-    size_t valid_end = 0;
+    // Strict RFC 3629 UTF-8 streaming decoder:
+    // - Holds incomplete valid 1..3 byte prefixes at the tail in `utf8_carry`.
+    // - Replaces invalid/overlong/surrogate/out-of-range maximal subparts with U+FFFD ("\xEF\xBF\xBD").
+    std::string emit;
+    emit.reserve(utf8_carry.size());
     size_t i = 0;
     const size_t n = utf8_carry.size();
     while (i < n) {
         unsigned char c = static_cast<unsigned char>(utf8_carry[i]);
-        size_t need = 1;
-        if ((c & 0x80) == 0) need = 1;
-        else if ((c & 0xE0) == 0xC0) need = 2;
-        else if ((c & 0xF0) == 0xE0) need = 3;
-        else if ((c & 0xF8) == 0xF0) need = 4;
-        else {
-            // Invalid stray continuation byte: emit it so stream never stalls
-            valid_end = ++i;
+        if (c < 0x80u) {
+            emit.push_back(static_cast<char>(c));
+            ++i;
             continue;
         }
-        if (i + need > n) {
-            // Incomplete multi-byte UTF-8 sequence at tail — wait for next token!
-            break;
-        }
-        bool ok = true;
-        for (size_t k = 1; k < need; ++k) {
-            if ((static_cast<unsigned char>(utf8_carry[i + k]) & 0xC0) != 0x80) {
-                ok = false;
-                break;
+        if (c >= 0xC2u && c <= 0xDFu) {
+            if (i + 1 >= n) break;  // Incomplete valid 2-byte prefix
+            unsigned char c1 = static_cast<unsigned char>(utf8_carry[i + 1]);
+            if (c1 >= 0x80u && c1 <= 0xBFu) {
+                emit.append(utf8_carry.data() + i, 2);
+                i += 2;
+            } else {
+                emit += "\xEF\xBF\xBD";
+                ++i;
             }
+            continue;
         }
-        if (!ok) {
-            valid_end = ++i;
-        } else {
-            i += need;
-            valid_end = i;
+        if (c >= 0xE0u && c <= 0xEFu) {
+            if (i + 1 >= n) break;  // Incomplete valid 3-byte prefix (1 byte)
+            unsigned char c1 = static_cast<unsigned char>(utf8_carry[i + 1]);
+            bool c1_ok = (c == 0xE0u) ? (c1 >= 0xA0u && c1 <= 0xBFu)
+                       : (c == 0xEDu) ? (c1 >= 0x80u && c1 <= 0x9Fu)
+                                      : (c1 >= 0x80u && c1 <= 0xBFu);
+            if (!c1_ok) {
+                emit += "\xEF\xBF\xBD";
+                ++i;
+                continue;
+            }
+            if (i + 2 >= n) break;  // Incomplete valid 3-byte prefix (2 bytes)
+            unsigned char c2 = static_cast<unsigned char>(utf8_carry[i + 2]);
+            if (c2 >= 0x80u && c2 <= 0xBFu) {
+                emit.append(utf8_carry.data() + i, 3);
+                i += 3;
+            } else {
+                emit += "\xEF\xBF\xBD";
+                i += 2;
+            }
+            continue;
         }
+        if (c >= 0xF0u && c <= 0xF4u) {
+            if (i + 1 >= n) break;  // Incomplete valid 4-byte prefix (1 byte)
+            unsigned char c1 = static_cast<unsigned char>(utf8_carry[i + 1]);
+            bool c1_ok = (c == 0xF0u) ? (c1 >= 0x90u && c1 <= 0xBFu)
+                       : (c == 0xF4u) ? (c1 >= 0x80u && c1 <= 0x8Fu)
+                                      : (c1 >= 0x80u && c1 <= 0xBFu);
+            if (!c1_ok) {
+                emit += "\xEF\xBF\xBD";
+                ++i;
+                continue;
+            }
+            if (i + 2 >= n) break;  // Incomplete valid 4-byte prefix (2 bytes)
+            unsigned char c2 = static_cast<unsigned char>(utf8_carry[i + 2]);
+            if (!(c2 >= 0x80u && c2 <= 0xBFu)) {
+                emit += "\xEF\xBF\xBD";
+                i += 2;
+                continue;
+            }
+            if (i + 3 >= n) break;  // Incomplete valid 4-byte prefix (3 bytes)
+            unsigned char c3 = static_cast<unsigned char>(utf8_carry[i + 3]);
+            if (c3 >= 0x80u && c3 <= 0xBFu) {
+                emit.append(utf8_carry.data() + i, 4);
+                i += 4;
+            } else {
+                emit += "\xEF\xBF\xBD";
+                i += 3;
+            }
+            continue;
+        }
+        // Invalid lead/continuation byte (0x80..0xC1, 0xF5..0xFF)
+        emit += "\xEF\xBF\xBD";
+        ++i;
     }
-    if (valid_end == 0) return "";
-    std::string emit = utf8_carry.substr(0, valid_end);
-    utf8_carry.erase(0, valid_end);
+    if (i > 0) {
+        utf8_carry.erase(0, i);
+    }
     return emit;
 }
 
@@ -991,25 +1256,134 @@ std::vector<int32_t> Tokenizer::format_chat_ids(const std::vector<ChatMessage>& 
         auto v = encode(s, false);
         out.insert(out.end(), v.begin(), v.end());
     };
-    // Encode DSML template sections safely: ONLY emit exact DSML delimiter token ｜DSML｜ via append_sp,
-    // while encoding all untrusted tool schemas / arguments with allow_special=false so clients CANNOT
-    // inject <｜System｜>, <｜User｜>, <｜end▁of▁sentence｜>, or </think> control tokens!
-    const std::string dsml_tok = "\xEF\xBD\x9C" "DSML" "\xEF\xBD\x9C";
-    auto append_dsml_safe = [&](const std::string& s) {
-        if (s.empty()) return;
-        size_t pos = 0;
-        while (pos < s.size()) {
-            size_t found = s.find(dsml_tok, pos);
-            if (found == std::string::npos) {
-                append_text(s.substr(pos));
-                break;
+    // Strict injection-proof DSML encoding: emit the real ｜DSML｜ special token ONLY for
+    // template-owned structural tags, and encode ALL tool names, descriptions, schemas,
+    // tool_choice names, and tool_call arguments strictly with allow_special = false!
+    static constexpr const char* kDsmlTok = "\xEF\xBD\x9C" "DSML" "\xEF\xBD\x9C";
+    auto append_tools_section_safe = [&](const std::vector<ToolDefinition>& tools,
+                                         const std::string& tool_choice) {
+        if (tools.empty() || tool_choice == "none") return;
+        std::string seg;
+        auto flush_seg = [&]() {
+            if (!seg.empty()) {
+                append_text(seg);
+                seg.clear();
             }
-            if (found > pos) {
-                append_text(s.substr(pos, found - pos));
+        };
+        auto emit_dsml = [&]() {
+            flush_seg();
+            append_sp(kDsmlTok);
+        };
+
+        seg += "\n\n## Tools\n\n"
+               "You have access to a set of tools to help answer the user's question. "
+               "You can invoke tools by writing a \"<";
+        emit_dsml();
+        seg += " calls>\" block like the following:\n\n<";
+        emit_dsml();
+        seg += " calls>\n<";
+        emit_dsml();
+        seg += " invoke name=\"$TOOL_NAME\">\n<";
+        emit_dsml();
+        seg += " parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</";
+        emit_dsml();
+        seg += " parameter>\n...\n</";
+        emit_dsml();
+        seg += " invoke>\n<";
+        emit_dsml();
+        seg += " invoke name=\"$TOOL_NAME2\">\n...\n</";
+        emit_dsml();
+        seg += " invoke>\n</";
+        emit_dsml();
+        seg += " calls>\n\n"
+               "String parameters should be specified as is and set `string=\"true\"`. "
+               "For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\n"
+               "If thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\n"
+               "Otherwise, output directly after </think> with tool calls or final response.\n\n"
+               "### Available Tool Schemas\n\n";
+
+        for (const auto& t : tools) {
+            std::string full_name = t.namespace_name.empty() ? t.name : (t.namespace_name + "::" + t.name);
+            seg += "{\"name\":\"";
+            seg += json_escape(full_name);
+            seg += "\"";
+            if (!t.description.empty()) {
+                seg += ",\"description\":\"";
+                seg += json_escape(t.description);
+                seg += "\"";
             }
-            append_sp(dsml_tok.c_str());
-            pos = found + dsml_tok.size();
+            seg += ",\"parameters\":";
+            if (!t.parameters_json.empty()) {
+                seg += t.parameters_json;
+            } else {
+                seg += "{\"type\":\"object\",\"properties\":{}}";
+            }
+            seg += "}\n";
         }
+        seg += "\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n";
+        if (tool_choice == "required") {
+            seg += "\nYou MUST invoke at least one of the available tools above in your response.\n";
+        } else if (tool_choice.rfind("function:", 0) == 0 && tool_choice.size() > 9) {
+            seg += "\nYou MUST invoke the tool named \"";
+            seg += tool_choice.substr(9);
+            seg += "\" in your response.\n";
+        }
+        flush_seg();
+    };
+
+    auto append_tool_calls_safe = [&](const std::vector<ToolCall>& calls) {
+        if (calls.empty()) return;
+        std::string seg;
+        auto flush_seg = [&]() {
+            if (!seg.empty()) {
+                append_text(seg);
+                seg.clear();
+            }
+        };
+        auto emit_dsml = [&]() {
+            flush_seg();
+            append_sp(kDsmlTok);
+        };
+
+        seg += "\n\n<";
+        emit_dsml();
+        seg += " calls>\n";
+        for (const auto& tc : calls) {
+            std::string full_name = tc.namespace_name.empty()
+                ? tc.name
+                : (tc.namespace_name + "::" + tc.name);
+            seg += "<";
+            emit_dsml();
+            seg += " invoke name=\"";
+            seg += full_name;
+            seg += "\">\n";
+            JsonValue args_v;
+            if (!tc.arguments.empty() && JsonParser::parse(tc.arguments, args_v) && args_v.is_object()) {
+                for (const auto& [k, v] : args_v.obj_val) {
+                    seg += "<";
+                    emit_dsml();
+                    seg += " parameter name=\"";
+                    seg += k;
+                    if (v.is_string()) {
+                        seg += "\" string=\"true\">";
+                        seg += v.str_val;
+                    } else {
+                        seg += "\" string=\"false\">";
+                        seg += json_stringify(v);
+                    }
+                    seg += "</";
+                    emit_dsml();
+                    seg += " parameter>\n";
+                }
+            }
+            seg += "</";
+            emit_dsml();
+            seg += " invoke>\n";
+        }
+        seg += "</";
+        emit_dsml();
+        seg += " calls>";
+        flush_seg();
     };
 
     bool has_leading_sys = !norm.empty() && (norm[0].role == "system" || norm[0].role == "developer");
@@ -1030,7 +1404,7 @@ std::vector<int32_t> Tokenizer::format_chat_ids(const std::vector<ChatMessage>& 
         }
         append_text(leading_sys);
         if (!opts.tools.empty() && opts.tool_choice != "none") {
-            append_dsml_safe(render_dsml_tools_section(opts.tools, opts.tool_choice));
+            append_tools_section_safe(opts.tools, opts.tool_choice);
         }
         if (!opts.response_format_schema_json.empty()) {
             append_text("\n\n## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n" +
@@ -1077,7 +1451,7 @@ std::vector<int32_t> Tokenizer::format_chat_ids(const std::vector<ChatMessage>& 
             }
             append_text(m.content);
             if (!m.tool_calls.empty()) {
-                append_dsml_safe(render_dsml_tool_calls(m.tool_calls));
+                append_tool_calls_safe(m.tool_calls);
             }
             append_sp(kEosTok);
         }

@@ -1,4 +1,7 @@
 #include "gemm_internal.cuh"
+#include "moe_internal.cuh"
+
+#include <algorithm>
 
 namespace spark {
 namespace kernels {
@@ -85,6 +88,20 @@ struct Mxfp8ActScratch {
         out_sc = slot->d_sc;
         return true;
     }
+
+    void release(cudaStream_t stream) {
+        std::lock_guard<std::mutex> lk(mu);
+        for (int i = 0; i < kMaxStreams; ++i) {
+            if (slots[i].used.load(std::memory_order_relaxed) && slots[i].stream == stream) {
+                (void)cudaStreamSynchronize(stream);
+                if (slots[i].d_fp8) { (void)cudaFree(slots[i].d_fp8); slots[i].d_fp8 = nullptr; }
+                if (slots[i].d_sc) { (void)cudaFree(slots[i].d_sc); slots[i].d_sc = nullptr; }
+                slots[i].cap_elems = 0;
+                slots[i].stream = nullptr;
+                slots[i].used.store(false, std::memory_order_release);
+            }
+        }
+    }
 };
 static Mxfp8ActScratch g_mxfp8_act_scratch;
 
@@ -115,8 +132,8 @@ __global__ void quant_bf16_to_mxfp8_row32_kernel(
     const uint32_t mask4 = 0xFu << (tid & 28);
     amax = fmaxf(amax, __shfl_xor_sync(mask4, amax, 1));
     amax = fmaxf(amax, __shfl_xor_sync(mask4, amax, 2));
-    uint8_t su8 = qg_ue8m0_ceil(amax * (1.0f / 448.0f));
-    float inv = 1.0f / __uint_as_float(static_cast<uint32_t>(su8) << 23);
+    uint8_t su8 = qg_ue8m0_ceil(amax / 448.0f);
+    float inv = 1.0f / ue8m0_decode(su8);
     uint16_t q0 = f32x2_to_e4m3x2(f[0].x * inv, f[0].y * inv);
     uint16_t q1 = f32x2_to_e4m3x2(f[1].x * inv, f[1].y * inv);
     uint16_t q2 = f32x2_to_e4m3x2(f[2].x * inv, f[2].y * inv);
@@ -426,8 +443,8 @@ __global__ void mxfp8_hw_tc_gemm_16x64x64_kernel(
             }
             amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, 1));
             amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, 2));
-            uint8_t su8 = qg_ue8m0_ceil(amax * (1.0f / 448.0f));
-            float inv = 1.0f / __uint_as_float(static_cast<uint32_t>(su8) << 23);
+            uint8_t su8 = qg_ue8m0_ceil(amax / 448.0f);
+            float inv = 1.0f / ue8m0_decode(su8);
             uint16_t q0 = f32x2_to_e4m3x2(f[0].x * inv, f[0].y * inv);
             uint16_t q1 = f32x2_to_e4m3x2(f[1].x * inv, f[1].y * inv);
             uint16_t q2 = f32x2_to_e4m3x2(f[2].x * inv, f[2].y * inv);
@@ -560,8 +577,8 @@ __global__ void mxfp8_fp8_tc_gemm_kernel(
                 }
                 amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, 1));
                 amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, 2));
-                uint8_t su8 = qg_ue8m0_ceil(amax * (1.0f / 448.0f));
-                float inv = 1.0f / __uint_as_float(static_cast<uint32_t>(su8) << 23);
+                uint8_t su8 = qg_ue8m0_ceil(amax / 448.0f);
+                float inv = 1.0f / ue8m0_decode(su8);
                 uint16_t q0 = f32x2_to_e4m3x2(f[0].x * inv, f[0].y * inv);
                 uint16_t q1 = f32x2_to_e4m3x2(f[1].x * inv, f[1].y * inv);
                 uint16_t q2 = f32x2_to_e4m3x2(f[2].x * inv, f[2].y * inv);
@@ -712,13 +729,24 @@ __global__ void tc_batched_gemm_kernel(
                 int c0 = k0 + ko + tid4 * 2;
                 int c1 = c0 + 8;
                 if constexpr (W_MODE == 0) {
-                    const __nv_bfloat16* wr = static_cast<const __nv_bfloat16*>(w_data) + static_cast<size_t>(w_row) * K;
-                    b0 = *reinterpret_cast<const uint32_t*>(wr + c0);
-                    b1 = *reinterpret_cast<const uint32_t*>(wr + c1);
+                    const uint16_t* wr16 = reinterpret_cast<const uint16_t*>(
+                        static_cast<const __nv_bfloat16*>(w_data) + static_cast<size_t>(w_row) * K);
+                    uint32_t b0_lo = __ldg(wr16 + c0);
+                    uint32_t b0_hi = __ldg(wr16 + c0 + 1);
+                    uint32_t b1_lo = __ldg(wr16 + c1);
+                    uint32_t b1_hi = __ldg(wr16 + c1 + 1);
+                    b0 = b0_lo | (b0_hi << 16);
+                    b1 = b1_lo | (b1_hi << 16);
                 } else if constexpr (W_MODE == 1) {
-                    const uint16_t* wr2 = reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(w_data) + static_cast<size_t>(w_row) * K);
-                    float2 f0 = hw_e4m3x2_to_f32x2(__ldg(wr2 + (c0 >> 1)));
-                    float2 f1 = hw_e4m3x2_to_f32x2(__ldg(wr2 + (c1 >> 1)));
+                    const uint8_t* wr = static_cast<const uint8_t*>(w_data) + static_cast<size_t>(w_row) * K;
+                    auto ld_u16 = [](const uint8_t* p) -> uint16_t {
+                        if ((reinterpret_cast<uintptr_t>(p) & 1u) == 0u) {
+                            return __ldg(reinterpret_cast<const uint16_t*>(p));
+                        }
+                        return static_cast<uint16_t>(__ldg(p)) | (static_cast<uint16_t>(__ldg(p + 1)) << 8);
+                    };
+                    float2 f0 = hw_e4m3x2_to_f32x2(ld_u16(wr + c0));
+                    float2 f1 = hw_e4m3x2_to_f32x2(ld_u16(wr + c1));
                     b0 = pack_f32x2_to_bf16x2(f0.x * sc, f0.y * sc);
                     b1 = pack_f32x2_to_bf16x2(f1.x * sc, f1.y * sc);
                 } else {
@@ -758,12 +786,30 @@ __global__ void tc_batched_gemm_kernel(
 template <typename OutT>
 void launch_mxfp8_tc_impl(const __nv_bfloat16* x, const uint8_t* wd, const uint8_t* ws,
                           OutT* y, int M, int N, int K, bool accumulate, cudaStream_t stream) {
+    if (M <= 0 || N <= 0 || K <= 0) return;
+    const bool aligned16 = ((reinterpret_cast<uintptr_t>(x) & 15u) == 0u) &&
+                           ((reinterpret_cast<uintptr_t>(wd) & 15u) == 0u);
+    if (!aligned16 || (K % 32 != 0)) {
+        if (K % 32 != 0) {
+            throw std::invalid_argument("launch_mxfp8_tc_impl: K must be a multiple of 32");
+        }
+        constexpr int kMaxChunkM = 65535 * 16;
+        for (int m0 = 0; m0 < M; m0 += kMaxChunkM) {
+            int cm = std::min(M - m0, kMaxChunkM);
+            dim3 grid((N + 31) / 32, (cm + 15) / 16);
+            launch_pdl(tc_batched_gemm_kernel<OutT, 1>, grid, dim3(128), 0, stream,
+                       x + static_cast<size_t>(m0) * K, wd, ws,
+                       y + static_cast<size_t>(m0) * N, cm, N, K, accumulate);
+        }
+        return;
+    }
     uint8_t* act_fp8 = nullptr;
     uint8_t* act_sc = nullptr;
-    if (M > 64 && (K % 64 == 0) && N >= 256 &&
+    if (M > 64 && (K % 64 == 0) && N >= 256 && ((M + 63) / 64 <= 65535) &&
         g_mxfp8_act_scratch.acquire(static_cast<size_t>(M) * K, stream, act_fp8, act_sc)) {
-        int qblks = ((M * (K >> 5)) + 63) / 64;
+        int qblks = static_cast<int>(((static_cast<int64_t>(M) * (K >> 5)) + 63) / 64);
         quant_bf16_to_mxfp8_row32_kernel<<<qblks, 256, 0, stream>>>(x, act_fp8, act_sc, M, K);
+        SPARK_KERNEL_CHECK();
         dim3 grid((N + 127) / 128, (M + 63) / 64);
         launch_pdl(mxfp8_hw_tc_gemm_64x128x64_kernel<OutT, false>, grid, dim3(256), 0, stream,
             act_fp8, act_sc, wd, ws, y, M, N, K, 1, N, accumulate);
@@ -780,9 +826,14 @@ void launch_mxfp8_tc_impl(const __nv_bfloat16* x, const uint8_t* wd, const uint8
         launch_pdl(mxfp8_fp8_tc_gemm_kernel<OutT, 64, 64, 2, 4, false>, grid, dim3(256), 0, stream,
             x, wd, ws, y, M, N, K, 1, N, accumulate);
     } else {
-        dim3 grid((N + 63) / 64, (M + 127) / 128);
-        launch_pdl(mxfp8_fp8_tc_gemm_kernel<OutT, 128, 64, 4, 2, false>, grid, dim3(256), 0, stream,
-            x, wd, ws, y, M, N, K, 1, N, accumulate);
+        constexpr int kMaxChunkM = 65535 * 128;
+        for (int m0 = 0; m0 < M; m0 += kMaxChunkM) {
+            int cm = std::min(M - m0, kMaxChunkM);
+            dim3 grid((N + 63) / 64, (cm + 127) / 128);
+            launch_pdl(mxfp8_fp8_tc_gemm_kernel<OutT, 128, 64, 4, 2, false>, grid, dim3(256), 0, stream,
+                x + static_cast<size_t>(m0) * K, wd, ws,
+                y + static_cast<size_t>(m0) * N, cm, N, K, 1, N, accumulate);
+        }
     }
 }
 
@@ -1024,16 +1075,27 @@ __global__ void bf16_tc_gemm_64x128x32_kernel(
             store_elem(r1, c0 + 1, acc[mi][ni][3]);
         }
     }
+    pdl_trigger_next();
+}
+
+void release_mxfp8_act_scratch(cudaStream_t stream) {
+    g_mxfp8_act_scratch.release(stream);
 }
 
 void launch_tc_batched_gemm_bf16(const __nv_bfloat16* x, const void* w, const uint8_t* ws,
                                  __nv_bfloat16* y, int M, int N, int K, int mode, bool accumulate, cudaStream_t stream) {
+    if (M <= 0 || N <= 0 || K <= 0) return;
     if (mode == 0 && (K % 32 == 0) &&
         (((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(w)) & 15u) == 0)) {
         if (M >= 32 || (M > 16 && N >= 4096)) {
-            dim3 grid((N + 127) / 128, (M + 63) / 64);
-            launch_pdl(bf16_tc_gemm_64x128x32_kernel<__nv_bfloat16>, grid, dim3(256), 0, stream,
-                       x, static_cast<const __nv_bfloat16*>(w), y, M, N, K, accumulate);
+            constexpr int kMaxChunkM = 65535 * 64;
+            for (int m0 = 0; m0 < M; m0 += kMaxChunkM) {
+                int cm = std::min(M - m0, kMaxChunkM);
+                dim3 grid((N + 127) / 128, (cm + 63) / 64);
+                launch_pdl(bf16_tc_gemm_64x128x32_kernel<__nv_bfloat16>, grid, dim3(256), 0, stream,
+                           x + static_cast<size_t>(m0) * K, static_cast<const __nv_bfloat16*>(w),
+                           y + static_cast<size_t>(m0) * N, cm, N, K, accumulate);
+            }
             return;
         }
         if (M >= 9) {
@@ -1043,24 +1105,36 @@ void launch_tc_batched_gemm_bf16(const __nv_bfloat16* x, const void* w, const ui
             return;
         }
     }
-    dim3 grid((N + 31) / 32, (M + 15) / 16);
-    if (mode == 0) {
-        launch_pdl(tc_batched_gemm_kernel<__nv_bfloat16, 0>, grid, dim3(128), 0, stream, x, w, ws, y, M, N, K, accumulate);
-    } else if (mode == 1) {
-        launch_pdl(tc_batched_gemm_kernel<__nv_bfloat16, 1>, grid, dim3(128), 0, stream, x, w, ws, y, M, N, K, accumulate);
-    } else {
-        launch_pdl(tc_batched_gemm_kernel<__nv_bfloat16, 2>, grid, dim3(128), 0, stream, x, w, ws, y, M, N, K, accumulate);
+    constexpr int kMaxChunkM = 65535 * 16;
+    for (int m0 = 0; m0 < M; m0 += kMaxChunkM) {
+        int cm = std::min(M - m0, kMaxChunkM);
+        dim3 grid((N + 31) / 32, (cm + 15) / 16);
+        const __nv_bfloat16* x_chunk = x + static_cast<size_t>(m0) * K;
+        __nv_bfloat16* y_chunk = y + static_cast<size_t>(m0) * N;
+        if (mode == 0) {
+            launch_pdl(tc_batched_gemm_kernel<__nv_bfloat16, 0>, grid, dim3(128), 0, stream, x_chunk, w, ws, y_chunk, cm, N, K, accumulate);
+        } else if (mode == 1) {
+            launch_pdl(tc_batched_gemm_kernel<__nv_bfloat16, 1>, grid, dim3(128), 0, stream, x_chunk, w, ws, y_chunk, cm, N, K, accumulate);
+        } else {
+            launch_pdl(tc_batched_gemm_kernel<__nv_bfloat16, 2>, grid, dim3(128), 0, stream, x_chunk, w, ws, y_chunk, cm, N, K, accumulate);
+        }
     }
 }
 
 void launch_tc_batched_gemm_f32(const __nv_bfloat16* x, const void* w, const uint8_t* ws,
                                 float* y, int M, int N, int K, int mode, bool accumulate, cudaStream_t stream) {
+    if (M <= 0 || N <= 0 || K <= 0) return;
     if (mode == 0 && (K % 32 == 0) &&
         (((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(w)) & 15u) == 0)) {
         if (M >= 32 || (M > 16 && N >= 4096)) {
-            dim3 grid((N + 127) / 128, (M + 63) / 64);
-            launch_pdl(bf16_tc_gemm_64x128x32_kernel<float>, grid, dim3(256), 0, stream,
-                       x, static_cast<const __nv_bfloat16*>(w), y, M, N, K, accumulate);
+            constexpr int kMaxChunkM = 65535 * 64;
+            for (int m0 = 0; m0 < M; m0 += kMaxChunkM) {
+                int cm = std::min(M - m0, kMaxChunkM);
+                dim3 grid((N + 127) / 128, (cm + 63) / 64);
+                launch_pdl(bf16_tc_gemm_64x128x32_kernel<float>, grid, dim3(256), 0, stream,
+                           x + static_cast<size_t>(m0) * K, static_cast<const __nv_bfloat16*>(w),
+                           y + static_cast<size_t>(m0) * N, cm, N, K, accumulate);
+            }
             return;
         }
         if (M >= 9) {
@@ -1070,13 +1144,19 @@ void launch_tc_batched_gemm_f32(const __nv_bfloat16* x, const void* w, const uin
             return;
         }
     }
-    dim3 grid((N + 31) / 32, (M + 15) / 16);
-    if (mode == 0) {
-        launch_pdl(tc_batched_gemm_kernel<float, 0>, grid, dim3(128), 0, stream, x, w, ws, y, M, N, K, accumulate);
-    } else if (mode == 1) {
-        launch_pdl(tc_batched_gemm_kernel<float, 1>, grid, dim3(128), 0, stream, x, w, ws, y, M, N, K, accumulate);
-    } else {
-        launch_pdl(tc_batched_gemm_kernel<float, 2>, grid, dim3(128), 0, stream, x, w, ws, y, M, N, K, accumulate);
+    constexpr int kMaxChunkM = 65535 * 16;
+    for (int m0 = 0; m0 < M; m0 += kMaxChunkM) {
+        int cm = std::min(M - m0, kMaxChunkM);
+        dim3 grid((N + 31) / 32, (cm + 15) / 16);
+        const __nv_bfloat16* x_chunk = x + static_cast<size_t>(m0) * K;
+        float* y_chunk = y + static_cast<size_t>(m0) * N;
+        if (mode == 0) {
+            launch_pdl(tc_batched_gemm_kernel<float, 0>, grid, dim3(128), 0, stream, x_chunk, w, ws, y_chunk, cm, N, K, accumulate);
+        } else if (mode == 1) {
+            launch_pdl(tc_batched_gemm_kernel<float, 1>, grid, dim3(128), 0, stream, x_chunk, w, ws, y_chunk, cm, N, K, accumulate);
+        } else {
+            launch_pdl(tc_batched_gemm_kernel<float, 2>, grid, dim3(128), 0, stream, x_chunk, w, ws, y_chunk, cm, N, K, accumulate);
+        }
     }
 }
 
@@ -1093,6 +1173,13 @@ void launch_mxfp8_tc_gemm_f32(const __nv_bfloat16* x, const uint8_t* wd, const u
 void launch_mxfp8_grouped_wo_a_tc(const __nv_bfloat16* o, const uint8_t* wd, const uint8_t* ws,
                                   __nv_bfloat16* out, int M, int n_local_groups, int o_lora_rank, int group_in_dim,
                                   cudaStream_t stream) {
+    if (M <= 0 || n_local_groups <= 0 || o_lora_rank <= 0 || group_in_dim <= 0) return;
+    if (((reinterpret_cast<uintptr_t>(o) & 15u) != 0u) ||
+        ((reinterpret_cast<uintptr_t>(wd) & 15u) != 0u) ||
+        (o_lora_rank % 64 != 0) || (group_in_dim % 32 != 0)) {
+        throw std::invalid_argument(
+            "launch_mxfp8_grouped_wo_a_tc: requires 16B-aligned pointers, o_lora_rank % 64 == 0, group_in_dim % 32 == 0");
+    }
     const int total = n_local_groups * o_lora_rank;
     if (M <= 16) {
         dim3 grid((total + 63) / 64, (M + 15) / 16);
@@ -1106,13 +1193,14 @@ void launch_mxfp8_grouped_wo_a_tc(const __nv_bfloat16* o, const uint8_t* wd, con
         dim3 grid((total + 63) / 64, (M + 63) / 64);
         launch_pdl(mxfp8_fp8_tc_gemm_kernel<__nv_bfloat16, 64, 64, 2, 4, true>, grid, dim3(256), 0, stream,
             o, wd, ws, out, M, total, group_in_dim, n_local_groups, o_lora_rank, false);
-    } else if (M > 64 && (o_lora_rank % 128 == 0) && (group_in_dim % 64 == 0)) {
+    } else if (M > 64 && (o_lora_rank % 128 == 0) && (group_in_dim % 64 == 0) && ((M + 63) / 64 <= 65535)) {
         const int mg = M * n_local_groups;
         uint8_t* act_fp8 = nullptr;
         uint8_t* act_sc = nullptr;
         if (g_mxfp8_act_scratch.acquire(static_cast<size_t>(mg) * group_in_dim, stream, act_fp8, act_sc)) {
-            int qblks = ((mg * (group_in_dim >> 5)) + 63) / 64;
+            int qblks = static_cast<int>(((static_cast<int64_t>(mg) * (group_in_dim >> 5)) + 63) / 64);
             quant_bf16_to_mxfp8_row32_kernel<<<qblks, 256, 0, stream>>>(o, act_fp8, act_sc, mg, group_in_dim);
+            SPARK_KERNEL_CHECK();
             dim3 grid((total + 127) / 128, (M + 63) / 64);
             launch_pdl(mxfp8_hw_tc_gemm_64x128x64_kernel<__nv_bfloat16, true>, grid, dim3(256), 0, stream,
                 act_fp8, act_sc, wd, ws, out, M, total, group_in_dim, n_local_groups, o_lora_rank, false);
@@ -1122,9 +1210,14 @@ void launch_mxfp8_grouped_wo_a_tc(const __nv_bfloat16* o, const uint8_t* wd, con
                 o, wd, ws, out, M, total, group_in_dim, n_local_groups, o_lora_rank, false);
         }
     } else {
-        dim3 grid((total + 63) / 64, (M + 127) / 128);
-        launch_pdl(mxfp8_fp8_tc_gemm_kernel<__nv_bfloat16, 128, 64, 4, 2, true>, grid, dim3(256), 0, stream,
-            o, wd, ws, out, M, total, group_in_dim, n_local_groups, o_lora_rank, false);
+        constexpr int kMaxChunkM = 65535 * 128;
+        for (int m0 = 0; m0 < M; m0 += kMaxChunkM) {
+            int cm = std::min(M - m0, kMaxChunkM);
+            dim3 grid((total + 63) / 64, (cm + 127) / 128);
+            launch_pdl(mxfp8_fp8_tc_gemm_kernel<__nv_bfloat16, 128, 64, 4, 2, true>, grid, dim3(256), 0, stream,
+                o + static_cast<size_t>(m0) * n_local_groups * group_in_dim, wd, ws,
+                out + static_cast<size_t>(m0) * total, cm, total, group_in_dim, n_local_groups, o_lora_rank, false);
+        }
     }
 }
 

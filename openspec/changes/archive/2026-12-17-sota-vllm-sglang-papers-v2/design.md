@@ -39,4 +39,4 @@ Based on vLLM & SGLang SM90+/SM12x MoE decode pipelines:
 
 - Helper `launch_kernel_pdl(...)` using CUDA 13 `cudaLaunchKernelEx` with `cudaLaunchAttributeProgrammaticStreamSerialization` (`programmaticStreamSerializationAllowed = 1`).
 - Producer kernels call `cudaTriggerProgrammaticLaunchCompletion()` once main outputs are committed (or before epilogue cleanup); consumer kernels call `cudaGridDependencySynchronize()` right before reading producer output (overlapping consumer block startup, parameter setup, and shared-memory/register init with producer tail!).
-- Gated cleanly behind `#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900` and A/B benchmarked on `node0` via `spark-layer-bench`.
+- Gated cleanly behind `#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900` and A/B benchmarked on `node-0` via `spark-layer-bench`.

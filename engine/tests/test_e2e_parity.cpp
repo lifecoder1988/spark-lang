@@ -224,9 +224,12 @@ int test_synthetic_dsv41_forward(bool use_exl3) {
         for (int e = 0; e < c.n_routed_experts; ++e) {
             std::string ep = fp + "experts." + std::to_string(e) + ".";
             if (use_exl3) {
-                b.add_exl3(ep + "w1.weight", c.moe_intermediate_size, c.hidden_size, 275, rng);
-                b.add_exl3(ep + "w3.weight", c.moe_intermediate_size, c.hidden_size, 275, rng);
-                b.add_exl3(ep + "w2.weight", c.hidden_size, c.moe_intermediate_size, 275, rng);
+                // Layer 2 uses mixed per-expert bitwidths (275 + 300 -> uniform_bpw_x100 == 0)
+                // to exercise dynamic EAQ mixed-bpw EXL3 decode, CUDA Graph, and TC prefill!
+                int e_bpw = (l == 2 && (e % 2 == 0)) ? 300 : 275;
+                b.add_exl3(ep + "w1.weight", c.moe_intermediate_size, c.hidden_size, e_bpw, rng);
+                b.add_exl3(ep + "w3.weight", c.moe_intermediate_size, c.hidden_size, e_bpw, rng);
+                b.add_exl3(ep + "w2.weight", c.hidden_size, c.moe_intermediate_size, e_bpw, rng);
             } else {
                 b.add_mxfp4(ep + "w1.weight", c.moe_intermediate_size, c.hidden_size, rng);
                 b.add_mxfp4(ep + "w3.weight", c.moe_intermediate_size, c.hidden_size, rng);
@@ -339,19 +342,45 @@ int test_synthetic_dsv41_forward(bool use_exl3) {
         }
     }
 
-    // Verify P1-C3: expert_topp resets cleanly back to lossless 1.0f after a lossy < 1.0f request!
+    // Verify P1-C3 & GPU scalar expert_topp: per-request expert_topp applies inside generate(),
+    // restores immediately via RAII on exit, AND preserves Decode CUDA Graph + RadixPrefixCache!
     {
-        GenerationParams gp_lossy = gp_cold;
+        GenerationParams gp_lossy = gp_warm;
         gp_lossy.max_new_tokens = 2;
         gp_lossy.expert_topp = 0.6f;
-        model.generate(prompt_b, gp_lossy, nullptr);
-        if (std::fabs(model.expert_topp() - 0.6f) > 1e-5f) {
-            std::cerr << "FAIL: expert_topp did not update to 0.6f!\n";
+        bool saw_active_topp = false;
+        model.generate(prompt_b, gp_lossy, nullptr, [&](int32_t) {
+            if (std::fabs(model.expert_topp() - 0.6f) < 1e-5f) saw_active_topp = true;
+        });
+        if (!saw_active_topp) {
+            std::cerr << "FAIL: expert_topp did not update to 0.6f during generate()!\n";
             return 1;
         }
-        auto out_restored = model.generate(prompt_b, gp_cold, nullptr);
-        if (std::fabs(model.expert_topp() - 1.0f) > 1e-5f || out_restored != out_b_cold) {
-            std::cerr << "FAIL: expert_topp did not reset back to lossless 1.0f!\n";
+        if (std::fabs(model.expert_topp() - 1.0f) > 1e-5f || !model.decode_graph_enabled()) {
+            std::cerr << "FAIL: expert_topp did not RAII-restore to 1.0f or disabled Decode CUDA Graph!\n";
+            return 1;
+        }
+        GenerationStats st_after_topp{};
+        auto out_restored = model.generate(prompt_b, gp_warm, &st_after_topp);
+        if (st_after_topp.cached_prompt_tokens != 48 || out_restored != out_b_cold) {
+            std::cerr << "FAIL: expert_topp poisoned RadixPrefixCache or altered restored lossless output (cached="
+                      << st_after_topp.cached_prompt_tokens << ")!\n";
+            return 1;
+        }
+    }
+
+    // Verify real-time on_slot_token & should_stop_slot early cancellation in generate_batch!
+    {
+        std::vector<std::vector<int32_t>> streamed(2);
+        auto bres_cancel = model.generate_batch(
+            {BatchRequest{prompt_a, gp_cold}, BatchRequest{prompt_b, gp_cold}},
+            2,
+            nullptr,
+            [&](int req_idx, int32_t tok) { streamed[req_idx].push_back(tok); },
+            [&](int req_idx) { return req_idx == 0 && streamed[0].size() >= 3; });
+        if (bres_cancel.size() != 2 || streamed[0].size() != 3 || bres_cancel[1].output_tokens != out_b_cold) {
+            std::cerr << "FAIL: generate_batch on_slot_token / should_stop_slot failed (s0="
+                      << streamed[0].size() << ", s1=" << bres_cancel[1].output_tokens.size() << ")!\n";
             return 1;
         }
     }

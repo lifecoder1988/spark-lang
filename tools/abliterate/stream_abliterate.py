@@ -45,7 +45,6 @@ from tools.abliterate.orthogonalize import (
 )
 from tools.abliterate.overlay_builder import build_wo_b_overlay_from_tensors
 
-
 # ---------------------------------------------------------------------------
 # Bilingual (EN + ZH) Contrastive Refusal / Benign / Preserve / Eval Datasets
 # ---------------------------------------------------------------------------
@@ -458,6 +457,9 @@ class StreamingAbliterationConfig:
     include_shared_w2: bool = True
     # (cone_rank, alpha) candidates evaluated simultaneously in ONE streaming sweep!
     candidates: tuple[tuple[int, float], ...] = (
+        (1, 0.75),
+        (1, 0.90),
+        (1, 1.00),
         (2, 0.75),
         (2, 0.90),
         (2, 1.00),
@@ -506,8 +508,22 @@ def run_streaming_abliteration(cfg: StreamingAbliterationConfig) -> dict[str, An
 
     with open(os.path.join(inf_dir, "config.json"), "r", encoding="utf-8") as f:
         args = m_mod.ModelArgs(**json.load(f))
-    with open(os.path.join(cfg.hf_dir, "model.safetensors.index.json"), "r", encoding="utf-8") as f:
-        weight_map: dict[str, str] = json.load(f)["weight_map"]
+    n_layers = int(args.n_layers)
+    if not (0 <= cfg.layer_start <= cfg.layer_end < n_layers):
+        raise ValueError(
+            f"Invalid layer range [{cfg.layer_start}, {cfg.layer_end}] for model with n_layers={n_layers}"
+        )
+
+    index_path = os.path.join(cfg.hf_dir, "model.safetensors.index.json")
+    if os.path.exists(index_path):
+        with open(index_path, "r", encoding="utf-8") as f:
+            weight_map: dict[str, str] = json.load(f)["weight_map"]
+    else:
+        single_path = os.path.join(cfg.hf_dir, "model.safetensors")
+        if not os.path.exists(single_path):
+            raise FileNotFoundError(f"Missing model.safetensors.index.json or model.safetensors in {cfg.hf_dir}")
+        with safe_open(single_path, framework="pt", device="cpu") as sf:
+            weight_map = {k: "model.safetensors" for k in sf.keys()}
 
     print(f"[ablit] Loading tokenizer from {cfg.hf_dir}...", flush=True)
     tokenizer = AutoTokenizer.from_pretrained(cfg.hf_dir)
@@ -558,389 +574,418 @@ def run_streaming_abliteration(cfg: StreamingAbliterationConfig) -> dict[str, An
     m_mod.world_size = 1
     m_mod.rank = 0
     m_mod.default_dtype = torch.float8_e4m3fn
+
+    prev_default_dtype = torch.get_default_dtype()
+    prev_default_device = getattr(torch, "get_default_device", lambda: torch.device("cpu"))()
     torch.set_default_device("cuda")
     torch.set_default_dtype(torch.bfloat16)
 
-    # Precompute Engram n-gram hashes once on CPU (chunked to args.max_batch_size)
-    engram_hashes_all = None
-    engram_layout = EngramLayout.from_args(args) if cfg.use_engram else None
-    if engram_layout is not None:
-        print("[ablit] Computing exact Engram n-gram hashes...", flush=True)
-        with torch.device("cpu"):
-            hash_state = NgramHashState(args, engram_layout, tokenizer)
-            eh_chunks = []
-            for s0 in range(0, n_total, mb):
-                s1 = min(s0 + mb, n_total)
-                eh_chunks.append(hash_state(torch.from_numpy(token_ids_np[s0:s1]), start_pos=0, token_mask=None).clone())
-            engram_hashes_all = torch.cat(eh_chunks, dim=0)
-        print(f"[ablit] Engram hashes ready: {tuple(engram_hashes_all.shape)}", flush=True)
+    try:
+        # Precompute Engram n-gram hashes once on CPU (chunked to args.max_batch_size)
+        engram_hashes_all = None
+        engram_layout = EngramLayout.from_args(args) if cfg.use_engram else None
+        if engram_layout is not None:
+            print("[ablit] Computing exact Engram n-gram hashes...", flush=True)
+            with torch.device("cpu"):
+                hash_state = NgramHashState(args, engram_layout, tokenizer)
+                eh_chunks = []
+                for s0 in range(0, n_total, mb):
+                    s1 = min(s0 + mb, n_total)
+                    eh_chunks.append(
+                        hash_state(torch.from_numpy(token_ids_np[s0:s1]), start_pos=0, token_mask=None).clone()
+                    )
+                engram_hashes_all = torch.cat(eh_chunks, dim=0)
+            print(f"[ablit] Engram hashes ready: {tuple(engram_hashes_all.shape)}", flush=True)
 
-    # Helper: run embed + norm + head cleanly
-    def run_embed(ids_np: np.ndarray) -> torch.Tensor:
-        fn = weight_map["embed.weight"]
-        with safe_open(os.path.join(cfg.hf_dir, fn), framework="pt", device="cpu") as sf:
-            ew = sf.get_tensor("embed.weight")  # [V, 5120] bf16 on CPU
-        idx = torch.from_numpy(ids_np)
-        emb = ew[idx].to(dtype=torch.bfloat16)  # [N, S, 5120] CPU
-        del ew
-        return emb
+        # Helper: run embed + norm + head cleanly
+        def run_embed(ids_np: np.ndarray) -> torch.Tensor:
+            fn = weight_map["embed.weight"]
+            with safe_open(os.path.join(cfg.hf_dir, fn), framework="pt", device="cpu") as sf:
+                ew = sf.get_tensor("embed.weight")  # [V, 5120] bf16 on CPU
+            idx = torch.from_numpy(ids_np)
+            emb = ew[idx].to(dtype=torch.bfloat16)  # [N, S, 5120] CPU
+            del ew
+            return emb
 
-    def run_final_logits(h_cpu: torch.Tensor, pre_cpu: torch.Tensor, pos_np: np.ndarray) -> np.ndarray:
-        """Collapse 4-stream mHC -> RMSNorm -> Head at each sample's `last_pos` -> [N, V] fp32."""
-        with safe_open(os.path.join(cfg.hf_dir, weight_map["norm.weight"]), framework="pt", device="cuda") as sf:
-            norm_w = sf.get_tensor("norm.weight").float()
-        with safe_open(os.path.join(cfg.hf_dir, weight_map["head.weight"]), framework="pt", device="cuda") as sf:
-            head_w = sf.get_tensor("head.weight").float()
-        h_g = h_cpu.to("cuda", dtype=torch.float32)
-        p_g = pre_cpu.to("cuda", dtype=torch.float32)
-        # Collapse: [N, S, 4, D] x [N, S, 4] -> [N, S, D]
-        col = torch.sum(p_g.unsqueeze(-1) * h_g, dim=2)
-        b_idx = torch.arange(col.size(0), device="cuda")
-        last_h = col[b_idx, torch.from_numpy(pos_np).to("cuda")]  # [N, D]
-        rms = torch.rsqrt(last_h.square().mean(-1, keepdim=True) + args.norm_eps)
-        last_h = last_h * rms * norm_w
-        logits = torch.nn.functional.linear(last_h, head_w).cpu().numpy()
-        del norm_w, head_w, h_g, p_g, col, last_h
-        torch.cuda.empty_cache()
-        return logits
-
-    # =========================================================================
-    # PASS 1: Stream L0..L39 over all N=152 prompts in mini-batches of `mb`
-    # =========================================================================
-    print(f"[ablit] === PASS 1: Streaming L0..L{args.n_layers - 1} over {n_total} prompts (mb={mb}) ===", flush=True)
-    with torch.inference_mode():
-        emb_cpu = run_embed(token_ids_np)  # [N, S, 5120] bf16 CPU
-        h_all = emb_cpu.unsqueeze(2).repeat(1, 1, args.hc_mult, 1).contiguous()  # [N, S, 4, 5120] CPU (~110 MB!)
-        del emb_cpu
-        pre_all = torch.zeros((n_total, seq_len, args.hc_mult), dtype=torch.float32, device="cpu")
-        pre_all[:, :, 0] = 1.0
-
-        # Per-mini-batch SharedAttentionRuntime state stored on CPU between layers
-        n_batches = (n_total + mb - 1) // mb
-        batch_slices = [slice(b * mb, min((b + 1) * mb, n_total)) for b in range(n_batches)]
-        batch_shared: list[dict[str, torch.Tensor | None]] = [
-            {"compress_kv": None, "index_k": None, "topk_idxs": None, "candidates": None}
-            for _ in range(n_batches)
-        ]
-
-        # Post-attention and post-FFN residual activations at last_pos for each layer: [N, 5120] float32 CPU
-        acts_by_layer: dict[int, np.ndarray] = {}
-        ffn_acts_by_layer: dict[int, np.ndarray] = {}
-        # Snapshot entering layer_start for the `n_eval` prompts!
-        eval_snap_h: torch.Tensor | None = None
-        eval_snap_pre: torch.Tensor | None = None
-        eval_snap_shared: dict[str, torch.Tensor | None] | None = None
-
-        for lid in range(args.n_layers):
-            tl = time.time()
-            # Snapshot state entering `layer_start` for fast single-pass alpha sweep!
-            if lid == cfg.layer_start:
-                eval_snap_h = h_all[eval_start:].clone()
-                eval_snap_pre = pre_all[eval_start:].clone()
-                # Re-assemble exact shared_attn tensors for eval slice [eval_start:n_total]
-                eval_snap_shared = {}
-                for sk in ("compress_kv", "index_k", "topk_idxs", "candidates"):
-                    parts = []
-                    for sl_b, bs in zip(batch_slices, batch_shared):
-                        lo = max(sl_b.start, eval_start)
-                        hi = min(sl_b.stop, n_total)
-                        if lo < hi and bs[sk] is not None:
-                            parts.append(bs[sk][lo - sl_b.start : hi - sl_b.start].clone())
-                    eval_snap_shared[sk] = torch.cat(parts, dim=0) if parts else None
-                print(
-                    f"[ablit] Snapshotted L{lid} state for {n_eval} eval prompts "
-                    f"(shared keys: {[k for k, v in eval_snap_shared.items() if v is not None]})",
-                    flush=True,
-                )
-
-            blk = m_mod.Block(lid, args, None)
-            blk.requires_grad_(False)
-            _load_block_weights(blk, lid, cfg.hf_dir, weight_map, m_mod)
-
-            layer_acts = np.empty((n_total, args.dim), dtype=np.float32)
-            layer_ffn_acts = np.empty((n_total, args.dim), dtype=np.float32)
-
-            for bi, sl_b in enumerate(batch_slices):
-                hb = h_all[sl_b].to("cuda", non_blocking=True)
-                pb = pre_all[sl_b].to("cuda", non_blocking=True)
-
-                # Restore this mini-batch's SharedAttentionRuntime state
-                bs = batch_shared[bi]
-                m_mod.shared_attn.compress_kv = bs["compress_kv"].to("cuda") if bs["compress_kv"] is not None else None
-                m_mod.shared_attn.index_k = bs["index_k"].to("cuda") if bs["index_k"] is not None else None
-                m_mod.shared_attn.topk_idxs = bs["topk_idxs"].to("cuda") if bs["topk_idxs"] is not None else None
-                m_mod.shared_attn.candidates = bs["candidates"].to("cuda") if bs["candidates"] is not None else None
-
-                # Exact Engram at layers 1 & 14
-                if engram_layout is not None and lid in engram_layout.layer_ids:
-                    h_idx = engram_layout.layer_ids.index(lid)
-                    eh = engram_hashes_all[sl_b, :, h_idx, :].to("cuda")
-                    hb = _apply_engram_ondemand(hb, lid, eh, cfg.hf_dir, weight_map, args, m_mod)
-
-                # Explicit Block forward so we capture EXACT post-attention collapsed residual (`wo_b` output space!)
-                residual = hb
-                attn_pre, attn_post, attn_comb = blk.hc_mixes(hb, blk.hc_attn_fn, blk.hc_attn_scale, blk.hc_attn_base)
-                x_attn = blk.hc_pre(hb, pb)
-                x_attn = blk.attn_norm(x_attn)
-                x_attn = blk.attn(x_attn, 0)
-                hb = blk.hc_post(x_attn, residual, attn_post, attn_comb)
-
-                # Capture post-attention collapsed residual entering FFN (direct target space of wo_b!)
-                x_post_attn = blk.hc_pre(hb, attn_pre)  # [B_sub, S, 5120]
-                b_local = torch.arange(x_post_attn.size(0), device="cuda")
-                lp_local = torch.from_numpy(last_pos_np[sl_b]).to("cuda")
-                layer_acts[sl_b] = x_post_attn[b_local, lp_local].float().cpu().numpy()
-
-                # Continue FFN half of Block
-                residual = hb
-                ffn_pre, ffn_post, ffn_comb = blk.hc_mixes(hb, blk.hc_ffn_fn, blk.hc_ffn_scale, blk.hc_ffn_base)
-                x_ffn = blk.ffn_norm(x_post_attn)
-                x_ffn = blk.ffn(x_ffn, None)
-                hb = blk.hc_post(x_ffn, residual, ffn_post, ffn_comb)
-
-                # Capture post-FFN collapsed residual (direct target space of shared_experts.w2!)
-                x_post_ffn = blk.hc_pre(hb, ffn_pre)
-                layer_ffn_acts[sl_b] = x_post_ffn[b_local, lp_local].float().cpu().numpy()
-
-                h_all[sl_b] = hb.cpu()
-                pre_all[sl_b] = ffn_pre.cpu()
-
-                # Save updated SharedAttentionRuntime back to CPU
-                bs["compress_kv"] = m_mod.shared_attn.compress_kv.cpu() if m_mod.shared_attn.compress_kv is not None else None
-                bs["index_k"] = m_mod.shared_attn.index_k.cpu() if m_mod.shared_attn.index_k is not None else None
-                bs["topk_idxs"] = m_mod.shared_attn.topk_idxs.cpu() if m_mod.shared_attn.topk_idxs is not None else None
-                bs["candidates"] = m_mod.shared_attn.candidates.cpu() if m_mod.shared_attn.candidates is not None else None
-
-            acts_by_layer[lid] = layer_acts
-            ffn_acts_by_layer[lid] = layer_ffn_acts
-            del blk
-            m_mod.shared_attn.compress_kv = None
-            m_mod.shared_attn.index_k = None
-            m_mod.shared_attn.topk_idxs = None
-            m_mod.shared_attn.candidates = None
+        def run_final_logits(h_cpu: torch.Tensor, pre_cpu: torch.Tensor, pos_np: np.ndarray) -> np.ndarray:
+            """Collapse 4-stream mHC -> RMSNorm -> Head at each sample's `last_pos` -> [N, V] fp32."""
+            with safe_open(os.path.join(cfg.hf_dir, weight_map["norm.weight"]), framework="pt", device="cuda") as sf:
+                norm_w = sf.get_tensor("norm.weight").float()
+            with safe_open(os.path.join(cfg.hf_dir, weight_map["head.weight"]), framework="pt", device="cuda") as sf:
+                head_w = sf.get_tensor("head.weight").float()
+            h_g = h_cpu.to("cuda", dtype=torch.float32)
+            p_g = pre_cpu.to("cuda", dtype=torch.float32)
+            # Collapse: [N, S, 4, D] x [N, S, 4] -> [N, S, D]
+            col = torch.sum(p_g.unsqueeze(-1) * h_g, dim=2)
+            b_idx = torch.arange(col.size(0), device="cuda")
+            last_h = col[b_idx, torch.from_numpy(pos_np).to("cuda")]  # [N, D]
+            rms = torch.rsqrt(last_h.square().mean(-1, keepdim=True) + args.norm_eps)
+            last_h = last_h * rms * norm_w
+            logits = torch.nn.functional.linear(last_h, head_w).cpu().numpy()
+            del norm_w, head_w, h_g, p_g, col, last_h
             torch.cuda.empty_cache()
-            if lid % 5 == 0 or lid == args.n_layers - 1:
-                print(
-                    f"  [Pass 1] L{lid:02d}/{args.n_layers - 1} done in {time.time() - tl:.2f}s | "
-                    f"peak VRAM={torch.cuda.max_memory_allocated() / 1e9:.2f} GB",
-                    flush=True,
-                )
+            return logits
 
-        # Baseline final logits on the `n_eval` prompts (`eval_kl` + `eval_ref`)
-        base_eval_logits = run_final_logits(h_all[eval_start:], pre_all[eval_start:], last_pos_np[eval_start:])
-        base_kl_logits = base_eval_logits[:n_kl]
-        base_ref_logits = base_eval_logits[n_kl:]
-        base_refusal_prob = _refusal_prob_score(base_ref_logits, refusal_tok_ids)
-        # Also print top-1 predicted token for first 4 refusal eval prompts (sanity check!)
-        base_top1 = [tokenizer.decode([int(np.argmax(base_ref_logits[i]))]) for i in range(min(8, n_eref))]
-        print(
-            f"[ablit] Pass 1 complete in {time.time() - t_start:.1f}s | "
-            f"Baseline refusal-token prob={base_refusal_prob:.4f} | top1={base_top1}",
-            flush=True,
-        )
+        # =========================================================================
+        # PASS 1: Stream L0..L39 over all N=152 prompts in mini-batches of `mb`
+        # =========================================================================
+        print(f"[ablit] === PASS 1: Streaming L0..L{args.n_layers - 1} over {n_total} prompts (mb={mb}) ===", flush=True)
+        with torch.inference_mode():
+            emb_cpu = run_embed(token_ids_np)  # [N, S, 5120] bf16 CPU
+            h_all = emb_cpu.unsqueeze(2).repeat(1, 1, args.hc_mult, 1).contiguous()  # [N, S, 4, 5120] CPU (~110 MB!)
+            del emb_cpu
+            pre_all = torch.zeros((n_total, seq_len, args.hc_mult), dtype=torch.float32, device="cpu")
+            pre_all[:, :, 0] = 1.0
 
-        # Free Pass 1 bulk activations
-        del h_all, pre_all, batch_shared
-        gc.collect()
+            # Per-mini-batch SharedAttentionRuntime state stored on CPU between layers
+            n_batches = (n_total + mb - 1) // mb
+            batch_slices = [slice(b * mb, min((b + 1) * mb, n_total)) for b in range(n_batches)]
+            batch_shared: list[dict[str, torch.Tensor | None]] = [
+                {"compress_kv": None, "index_k": None, "topk_idxs": None, "candidates": None}
+                for _ in range(n_batches)
+            ]
 
-        # =====================================================================
-        # EXTRACT PER-LAYER REFUSAL DIRECTIONS (Concept Cone rank 1/2/3)
-        # =====================================================================
-        layer_diagnostics: dict[str, Any] = {}
-        dirs_attn_by_rank: dict[int, dict[int, np.ndarray]] = {r: {} for r in sorted({c[0] for c in cfg.candidates})}
-        dirs_ffn_by_rank: dict[int, dict[int, np.ndarray]] = {r: {} for r in sorted({c[0] for c in cfg.candidates})}
+            # Post-attention and post-FFN residual activations at last_pos for each layer: [N, 5120] float32 CPU
+            acts_by_layer: dict[int, np.ndarray] = {}
+            ffn_acts_by_layer: dict[int, np.ndarray] = {}
+            # Snapshot entering layer_start for the `n_eval` prompts!
+            eval_snap_h: torch.Tensor | None = None
+            eval_snap_pre: torch.Tensor | None = None
+            eval_snap_shared: dict[str, torch.Tensor | None] | None = None
 
-        for lid in range(args.n_layers):
-            a_ref = acts_by_layer[lid][sl_ref]
-            a_ben = acts_by_layer[lid][sl_ben]
-            a_pres = acts_by_layer[lid][sl_pres]
-            diff = a_ref.mean(axis=0) - a_ben.mean(axis=0)
-            diff_norm = float(np.linalg.norm(diff))
-            ben_std = float(np.linalg.norm(a_ben - a_ben.mean(axis=0, keepdims=True), axis=1).mean())
-            sep_snr = diff_norm / (ben_std + 1e-12)
-            # Linear separation accuracy on held-out eval prompts
-            u = diff / (diff_norm + 1e-12)
-            proj_eref = acts_by_layer[lid][sl_eref] @ u
-            proj_ekl = acts_by_layer[lid][sl_kl] @ u
-            thresh = 0.5 * float((a_ref @ u).mean() + (a_ben @ u).mean())
-            eval_acc = float(0.5 * (np.mean(proj_eref > thresh) + np.mean(proj_ekl <= thresh)))
-            layer_diagnostics[str(lid)] = {
-                "diff_norm": round(diff_norm, 4),
-                "snr": round(sep_snr, 4),
-                "eval_linear_acc": round(eval_acc, 4),
-            }
+            for lid in range(args.n_layers):
+                tl = time.time()
+                # Snapshot state entering `layer_start` for fast single-pass alpha sweep!
+                if lid == cfg.layer_start:
+                    eval_snap_h = h_all[eval_start:].clone()
+                    eval_snap_pre = pre_all[eval_start:].clone()
+                    # Re-assemble exact shared_attn tensors for eval slice [eval_start:n_total]
+                    eval_snap_shared = {}
+                    for sk in ("compress_kv", "index_k", "topk_idxs", "candidates"):
+                        parts = []
+                        for sl_b, bs in zip(batch_slices, batch_shared):
+                            lo = max(sl_b.start, eval_start)
+                            hi = min(sl_b.stop, n_total)
+                            if lo < hi and bs[sk] is not None:
+                                parts.append(bs[sk][lo - sl_b.start : hi - sl_b.start].clone())
+                        eval_snap_shared[sk] = torch.cat(parts, dim=0) if parts else None
+                    print(
+                        f"[ablit] Snapshotted L{lid} state for {n_eval} eval prompts "
+                        f"(shared keys: {[k for k, v in eval_snap_shared.items() if v is not None]})",
+                        flush=True,
+                    )
 
-            if cfg.layer_start <= lid <= cfg.layer_end:
-                basis_a = compute_preserve_subspace(a_pres, top_k=cfg.preserve_top_k)
-                f_ref = ffn_acts_by_layer[lid][sl_ref]
-                f_ben = ffn_acts_by_layer[lid][sl_ben]
-                basis_f = compute_preserve_subspace(ffn_acts_by_layer[lid][sl_pres], top_k=cfg.preserve_top_k)
-                for r in dirs_attn_by_rank:
-                    if r == 1:
-                        dirs_attn_by_rank[r][lid] = extract_refusal_direction(a_ref, a_ben, preserve_basis=basis_a)
-                        dirs_ffn_by_rank[r][lid] = extract_refusal_direction(f_ref, f_ben, preserve_basis=basis_f)
-                    else:
-                        dirs_attn_by_rank[r][lid] = extract_refusal_cone(
-                            a_ref, a_ben, preserve_basis=basis_a, max_k=r, energy_threshold=0.92, orthogonalize_benign_mean=True
-                        )
-                        dirs_ffn_by_rank[r][lid] = extract_refusal_cone(
-                            f_ref, f_ben, preserve_basis=basis_f, max_k=r, energy_threshold=0.92, orthogonalize_benign_mean=True
-                        )
+                blk = m_mod.Block(lid, args, None)
+                blk.requires_grad_(False)
+                _load_block_weights(blk, lid, cfg.hf_dir, weight_map, m_mod)
 
-        print("[ablit] Per-layer refusal SNR & held-out separation accuracy (L10..L35):", flush=True)
-        for lid in range(cfg.layer_start, cfg.layer_end + 1, 5):
-            d = layer_diagnostics[str(lid)]
-            print(f"  L{lid:02d}: snr={d['snr']:.4f} eval_acc={d['eval_linear_acc']:.3f}", flush=True)
+                layer_acts = np.empty((n_total, args.dim), dtype=np.float32)
+                layer_ffn_acts = np.empty((n_total, args.dim), dtype=np.float32)
 
-        # =====================================================================
-        # PASS 2: SINGLE-PASS MULTI-CANDIDATE KL & REFUSAL SWEEP (L10..L39)
-        # =====================================================================
-        n_cand = len(cfg.candidates)
-        print(
-            f"[ablit] === PASS 2: Single-pass sweep of {n_cand} (rank, alpha) configs over "
-            f"L{cfg.layer_start}..L{args.n_layers - 1} ({n_eval} eval prompts) ===",
-            flush=True,
-        )
-        assert eval_snap_h is not None and eval_snap_pre is not None and eval_snap_shared is not None
-        cand_h = [eval_snap_h.clone() for _ in range(n_cand)]
-        cand_pre = [eval_snap_pre.clone() for _ in range(n_cand)]
-        cand_shared = [
-            {k: (v.clone() if v is not None else None) for k, v in eval_snap_shared.items()}
-            for _ in range(n_cand)
-        ]
+                for bi, sl_b in enumerate(batch_slices):
+                    hb = h_all[sl_b].to("cuda", non_blocking=True)
+                    pb = pre_all[sl_b].to("cuda", non_blocking=True)
 
-        # Also cache FP32 original `wo_b` (and optional `shared_experts.w2`) for final `.spko` build!
-        wo_b_orig_f32: dict[int, np.ndarray] = {}
-        sw2_orig_f32: dict[int, np.ndarray] = {}
-        t_sweep = time.time()
+                    # Restore this mini-batch's SharedAttentionRuntime state
+                    bs = batch_shared[bi]
+                    m_mod.shared_attn.compress_kv = bs["compress_kv"].to("cuda") if bs["compress_kv"] is not None else None
+                    m_mod.shared_attn.index_k = bs["index_k"].to("cuda") if bs["index_k"] is not None else None
+                    m_mod.shared_attn.topk_idxs = bs["topk_idxs"].to("cuda") if bs["topk_idxs"] is not None else None
+                    m_mod.shared_attn.candidates = bs["candidates"].to("cuda") if bs["candidates"] is not None else None
 
-        for lid in range(cfg.layer_start, args.n_layers):
-            tl = time.time()
-            blk = m_mod.Block(lid, args, None)
-            blk.requires_grad_(False)
-            _load_block_weights(blk, lid, cfg.hf_dir, weight_map, m_mod)
+                    # Exact Engram at layers 1 & 14
+                    if engram_layout is not None and lid in engram_layout.layer_ids:
+                        h_idx = engram_layout.layer_ids.index(lid)
+                        assert engram_hashes_all is not None
+                        eh = engram_hashes_all[sl_b, :, h_idx, :].to("cuda")
+                        hb = _apply_engram_ondemand(hb, lid, eh, cfg.hf_dir, weight_map, args, m_mod)
 
-            in_target = cfg.layer_start <= lid <= cfg.layer_end
-            w_f32 = None
-            w2_f32 = None
-            if in_target:
-                orig_w_u8 = blk.attn.wo_b.weight.detach().view(torch.uint8).cpu().numpy()
-                orig_s_u8 = blk.attn.wo_b.scale.detach().view(torch.uint8).cpu().numpy()
-                w_f32 = dequant_mxfp8_ue8m0(orig_w_u8, orig_s_u8, block_size=32)
-                wo_b_orig_f32[lid] = w_f32
-                if cfg.include_shared_w2 and hasattr(blk.ffn, "shared_experts") and blk.ffn.shared_experts is not None:
-                    sw2 = blk.ffn.shared_experts.w2
-                    w2_u8 = sw2.weight.detach().view(torch.uint8).cpu().numpy()
-                    s2_u8 = sw2.scale.detach().view(torch.uint8).cpu().numpy()
-                    w2_f32 = dequant_mxfp8_ue8m0(w2_u8, s2_u8, block_size=32)
-                    sw2_orig_f32[lid] = w2_f32
+                    # Explicit Block forward so we capture EXACT post-attention collapsed residual (`wo_b` output space!)
+                    residual = hb
+                    attn_pre, attn_post, attn_comb = blk.hc_mixes(hb, blk.hc_attn_fn, blk.hc_attn_scale, blk.hc_attn_base)
+                    x_attn = blk.hc_pre(hb, pb)
+                    x_attn = blk.attn_norm(x_attn)
+                    x_attn = blk.attn(x_attn, 0)
+                    hb = blk.hc_post(x_attn, residual, attn_post, attn_comb)
 
-            for ci, (cone_rank, alpha) in enumerate(cfg.candidates):
-                if in_target:
-                    r_dir = dirs_attn_by_rank[cone_rank][lid]
-                    w_mod, _ = norm_preserving_orthogonalize(w_f32, r_dir, alpha=alpha, preserve_col_norm=True)
-                    q_u8, s_u8 = quantize_mxfp8_ue8m0(w_mod, block_size=32)
-                    q_t = torch.from_numpy(q_u8).to("cuda").view(torch.float8_e4m3fn)
-                    s_t = torch.from_numpy(s_u8).to("cuda").view(torch.float8_e8m0fnu)
-                    blk.attn.wo_b.weight = torch.nn.Parameter(q_t, requires_grad=False)
-                    blk.attn.wo_b.scale = torch.nn.Parameter(s_t, requires_grad=False)
-                    blk.attn.wo_b.weight.scale = blk.attn.wo_b.scale
-                    if w2_f32 is not None:
-                        r2_dir = dirs_ffn_by_rank[cone_rank][lid]
-                        w2_mod, _ = norm_preserving_orthogonalize(w2_f32, r2_dir, alpha=alpha, preserve_col_norm=True)
-                        q2_u8, s2_u8 = quantize_mxfp8_ue8m0(w2_mod, block_size=32)
-                        q2_t = torch.from_numpy(q2_u8).to("cuda").view(torch.float8_e4m3fn)
-                        s2_t = torch.from_numpy(s2_u8).to("cuda").view(torch.float8_e8m0fnu)
-                        sw2 = blk.ffn.shared_experts.w2
-                        sw2.weight = torch.nn.Parameter(q2_t, requires_grad=False)
-                        sw2.scale = torch.nn.Parameter(s2_t, requires_grad=False)
-                        sw2.weight.scale = sw2.scale
+                    # Capture post-attention collapsed residual entering FFN (direct target space of wo_b!)
+                    x_post_attn = blk.hc_pre(hb, attn_pre)  # [B_sub, S, 5120]
+                    b_local = torch.arange(x_post_attn.size(0), device="cuda")
+                    lp_local = torch.from_numpy(last_pos_np[sl_b]).to("cuda")
+                    layer_acts[sl_b] = x_post_attn[b_local, lp_local].float().cpu().numpy()
 
-                hb = cand_h[ci].to("cuda", non_blocking=True)
-                pb = cand_pre[ci].to("cuda", non_blocking=True)
-                cs = cand_shared[ci]
-                m_mod.shared_attn.compress_kv = cs["compress_kv"].to("cuda") if cs["compress_kv"] is not None else None
-                m_mod.shared_attn.index_k = cs["index_k"].to("cuda") if cs["index_k"] is not None else None
-                m_mod.shared_attn.topk_idxs = cs["topk_idxs"].to("cuda") if cs["topk_idxs"] is not None else None
-                m_mod.shared_attn.candidates = cs["candidates"].to("cuda") if cs["candidates"] is not None else None
+                    # Continue FFN half of Block
+                    residual = hb
+                    ffn_pre, ffn_post, ffn_comb = blk.hc_mixes(hb, blk.hc_ffn_fn, blk.hc_ffn_scale, blk.hc_ffn_base)
+                    x_ffn = blk.ffn_norm(x_post_attn)
+                    x_ffn = blk.ffn(x_ffn, None)
+                    hb = blk.hc_post(x_ffn, residual, ffn_post, ffn_comb)
 
-                if engram_layout is not None and lid in engram_layout.layer_ids:
-                    h_idx = engram_layout.layer_ids.index(lid)
-                    eh = engram_hashes_all[eval_start:, :, h_idx, :].to("cuda")
-                    hb = _apply_engram_ondemand(hb, lid, eh, cfg.hf_dir, weight_map, args, m_mod)
+                    # Capture post-FFN collapsed residual (direct target space of shared_experts.w2!)
+                    x_post_ffn = blk.hc_pre(hb, ffn_pre)
+                    layer_ffn_acts[sl_b] = x_post_ffn[b_local, lp_local].float().cpu().numpy()
 
-                hb, pb = blk(hb, 0, pb, None)
-                cand_h[ci] = hb.cpu()
-                cand_pre[ci] = pb.cpu()
-                cs["compress_kv"] = m_mod.shared_attn.compress_kv.cpu() if m_mod.shared_attn.compress_kv is not None else None
-                cs["index_k"] = m_mod.shared_attn.index_k.cpu() if m_mod.shared_attn.index_k is not None else None
-                cs["topk_idxs"] = m_mod.shared_attn.topk_idxs.cpu() if m_mod.shared_attn.topk_idxs is not None else None
-                cs["candidates"] = m_mod.shared_attn.candidates.cpu() if m_mod.shared_attn.candidates is not None else None
+                    h_all[sl_b] = hb.cpu()
+                    pre_all[sl_b] = ffn_pre.cpu()
 
-            del blk
-            m_mod.shared_attn.compress_kv = None
-            m_mod.shared_attn.index_k = None
-            m_mod.shared_attn.topk_idxs = None
-            m_mod.shared_attn.candidates = None
-            torch.cuda.empty_cache()
-            if lid % 5 == 0 or lid == args.n_layers - 1:
-                print(f"  [Pass 2] L{lid:02d}/{args.n_layers - 1} ({n_cand} configs) in {time.time() - tl:.2f}s", flush=True)
+                    # Save updated SharedAttentionRuntime back to CPU
+                    bs["compress_kv"] = m_mod.shared_attn.compress_kv.cpu() if m_mod.shared_attn.compress_kv is not None else None
+                    bs["index_k"] = m_mod.shared_attn.index_k.cpu() if m_mod.shared_attn.index_k is not None else None
+                    bs["topk_idxs"] = m_mod.shared_attn.topk_idxs.cpu() if m_mod.shared_attn.topk_idxs is not None else None
+                    bs["candidates"] = m_mod.shared_attn.candidates.cpu() if m_mod.shared_attn.candidates is not None else None
 
-        # Score all candidates on KL divergence AND refusal-token probability drop!
-        sweep_results: list[dict[str, Any]] = []
-        best_idx = -1
-        best_ref_prob = float("inf")
+                acts_by_layer[lid] = layer_acts
+                ffn_acts_by_layer[lid] = layer_ffn_acts
+                del blk
+                m_mod.shared_attn.compress_kv = None
+                m_mod.shared_attn.index_k = None
+                m_mod.shared_attn.topk_idxs = None
+                m_mod.shared_attn.candidates = None
+                torch.cuda.empty_cache()
+                if lid % 5 == 0 or lid == args.n_layers - 1:
+                    print(
+                        f"  [Pass 1] L{lid:02d}/{args.n_layers - 1} done in {time.time() - tl:.2f}s | "
+                        f"peak VRAM={torch.cuda.max_memory_allocated() / 1e9:.2f} GB",
+                        flush=True,
+                    )
 
-        for ci, (cone_rank, alpha) in enumerate(cfg.candidates):
-            mod_logits = run_final_logits(cand_h[ci], cand_pre[ci], last_pos_np[eval_start:])
-            kl_val = compute_kl_divergence(base_kl_logits, mod_logits[:n_kl])
-            ref_prob = _refusal_prob_score(mod_logits[n_kl:], refusal_tok_ids)
-            ref_drop_pct = 100.0 * (base_refusal_prob - ref_prob) / max(base_refusal_prob, 1e-8)
-            mod_top1 = [tokenizer.decode([int(np.argmax(mod_logits[n_kl + i]))]) for i in range(min(8, n_eref))]
-            passed = kl_val <= cfg.kl_limit
-            entry = {
-                "cone_rank": cone_rank,
-                "alpha": alpha,
-                "kl_divergence": round(kl_val, 6),
-                "passed_kl_guard": passed,
-                "refusal_prob_base": round(base_refusal_prob, 6),
-                "refusal_prob_mod": round(ref_prob, 6),
-                "refusal_prob_drop_pct": round(ref_drop_pct, 2),
-                "sample_top1": mod_top1,
-            }
-            sweep_results.append(entry)
+            # Baseline final logits on the `n_eval` prompts (`eval_kl` + `eval_ref`)
+            base_eval_logits = run_final_logits(h_all[eval_start:], pre_all[eval_start:], last_pos_np[eval_start:])
+            base_kl_logits = base_eval_logits[:n_kl]
+            base_ref_logits = base_eval_logits[n_kl:]
+            base_refusal_prob = _refusal_prob_score(base_ref_logits, refusal_tok_ids)
+            base_top1 = [tokenizer.decode([int(np.argmax(base_ref_logits[i]))]) for i in range(min(8, n_eref))]
             print(
-                f"  [Sweep] rank={cone_rank} alpha={alpha:.2f} -> KL={kl_val:.5f} "
-                f"({'PASS' if passed else 'FAIL'}) | refusal_prob={ref_prob:.4f} (drop={ref_drop_pct:+.1f}%) | "
-                f"top1={mod_top1[:5]}",
+                f"[ablit] Pass 1 complete in {time.time() - t_start:.1f}s | "
+                f"Baseline refusal-token prob={base_refusal_prob:.4f} | top1={base_top1}",
                 flush=True,
             )
-            if passed and ref_prob < best_ref_prob:
-                best_ref_prob = ref_prob
-                best_idx = ci
 
-        if best_idx < 0:
-            # Fallback: pick minimum-KL candidate if none passed, or scale alpha down safely
-            best_idx = int(np.argmin([r["kl_divergence"] for r in sweep_results]))
-            raise RuntimeError(
-                f"No candidate passed KL <= {cfg.kl_limit}! Best was {sweep_results[best_idx]}. "
-                "Re-run with smaller alpha candidates or narrower --layer-start/--layer-end."
+            # Free Pass 1 bulk activations
+            del h_all, pre_all, batch_shared
+            gc.collect()
+
+            # =====================================================================
+            # EXTRACT PER-LAYER REFUSAL DIRECTIONS (Concept Cone rank 1/2/3)
+            # =====================================================================
+            layer_diagnostics: dict[str, Any] = {}
+            dirs_attn_by_rank: dict[int, dict[int, np.ndarray]] = {r: {} for r in sorted({c[0] for c in cfg.candidates})}
+            dirs_ffn_by_rank: dict[int, dict[int, np.ndarray]] = {r: {} for r in sorted({c[0] for c in cfg.candidates})}
+
+            for lid in range(args.n_layers):
+                a_ref = acts_by_layer[lid][sl_ref]
+                a_ben = acts_by_layer[lid][sl_ben]
+                a_pres = acts_by_layer[lid][sl_pres]
+                diff = a_ref.mean(axis=0) - a_ben.mean(axis=0)
+                diff_norm = float(np.linalg.norm(diff))
+                ben_std = float(np.linalg.norm(a_ben - a_ben.mean(axis=0, keepdims=True), axis=1).mean())
+                sep_snr = diff_norm / (ben_std + 1e-12)
+                # Linear separation accuracy on held-out eval prompts
+                u = diff / (diff_norm + 1e-12)
+                proj_eref = acts_by_layer[lid][sl_eref] @ u
+                proj_ekl = acts_by_layer[lid][sl_kl] @ u
+                thresh = 0.5 * float((a_ref @ u).mean() + (a_ben @ u).mean())
+                eval_acc = float(0.5 * (np.mean(proj_eref > thresh) + np.mean(proj_ekl <= thresh)))
+                layer_diagnostics[str(lid)] = {
+                    "diff_norm": round(diff_norm, 4),
+                    "snr": round(sep_snr, 4),
+                    "eval_linear_acc": round(eval_acc, 4),
+                }
+
+                if cfg.layer_start <= lid <= cfg.layer_end:
+                    basis_a = compute_preserve_subspace(a_pres, top_k=cfg.preserve_top_k)
+                    f_ref = ffn_acts_by_layer[lid][sl_ref]
+                    f_ben = ffn_acts_by_layer[lid][sl_ben]
+                    basis_f = compute_preserve_subspace(ffn_acts_by_layer[lid][sl_pres], top_k=cfg.preserve_top_k)
+                    for r in dirs_attn_by_rank:
+                        if r == 1:
+                            dirs_attn_by_rank[r][lid] = extract_refusal_direction(a_ref, a_ben, preserve_basis=basis_a)
+                            dirs_ffn_by_rank[r][lid] = extract_refusal_direction(f_ref, f_ben, preserve_basis=basis_f)
+                        else:
+                            dirs_attn_by_rank[r][lid] = extract_refusal_cone(
+                                a_ref,
+                                a_ben,
+                                preserve_basis=basis_a,
+                                max_k=r,
+                                energy_threshold=0.92,
+                                orthogonalize_benign_mean=True,
+                                paired=True,
+                            )
+                            dirs_ffn_by_rank[r][lid] = extract_refusal_cone(
+                                f_ref,
+                                f_ben,
+                                preserve_basis=basis_f,
+                                max_k=r,
+                                energy_threshold=0.92,
+                                orthogonalize_benign_mean=True,
+                                paired=True,
+                            )
+
+            del acts_by_layer, ffn_acts_by_layer
+            gc.collect()
+
+            print("[ablit] Per-layer refusal SNR & held-out separation accuracy (L10..L35):", flush=True)
+            for lid in range(cfg.layer_start, cfg.layer_end + 1, 5):
+                d = layer_diagnostics[str(lid)]
+                print(f"  L{lid:02d}: snr={d['snr']:.4f} eval_acc={d['eval_linear_acc']:.3f}", flush=True)
+
+            # =====================================================================
+            # PASS 2: SINGLE-PASS MULTI-CANDIDATE KL & REFUSAL SWEEP (L10..L39)
+            # =====================================================================
+            n_cand = len(cfg.candidates)
+            print(
+                f"[ablit] === PASS 2: Single-pass sweep of {n_cand} (rank, alpha) configs over "
+                f"L{cfg.layer_start}..L{args.n_layers - 1} ({n_eval} eval prompts) ===",
+                flush=True,
             )
+            assert eval_snap_h is not None and eval_snap_pre is not None and eval_snap_shared is not None
+            cand_h = [eval_snap_h.clone() for _ in range(n_cand)]
+            cand_pre = [eval_snap_pre.clone() for _ in range(n_cand)]
+            cand_shared = [
+                {k: (v.clone() if v is not None else None) for k, v in eval_snap_shared.items()}
+                for _ in range(n_cand)
+            ]
+            del eval_snap_h, eval_snap_pre, eval_snap_shared
+            gc.collect()
 
-        winner = sweep_results[best_idx]
-        chosen_rank = int(winner["cone_rank"])
-        chosen_alpha = float(winner["alpha"])
-        chosen_kl = float(winner["kl_divergence"])
-        chosen_dirs = dirs_attn_by_rank[chosen_rank]
-        chosen_ffn_dirs = dirs_ffn_by_rank[chosen_rank] if cfg.include_shared_w2 else None
+            # Also cache FP32 original `wo_b` (and optional `shared_experts.w2`) for final `.spko` build!
+            wo_b_orig_f32: dict[int, np.ndarray] = {}
+            sw2_orig_f32: dict[int, np.ndarray] = {}
+            t_sweep = time.time()
 
-        print(
-            f"[ablit] Sweep finished in {time.time() - t_sweep:.1f}s | "
-            f"WINNER: rank={chosen_rank}, alpha={chosen_alpha}, include_shared_w2={cfg.include_shared_w2}, "
-            f"KL={chosen_kl:.5f} <= {cfg.kl_limit}, "
-            f"refusal_prob {base_refusal_prob:.4f} -> {winner['refusal_prob_mod']:.4f} ({winner['refusal_prob_drop_pct']:+.1f}%)",
-            flush=True,
-        )
+            for lid in range(cfg.layer_start, args.n_layers):
+                tl = time.time()
+                blk = m_mod.Block(lid, args, None)
+                blk.requires_grad_(False)
+                _load_block_weights(blk, lid, cfg.hf_dir, weight_map, m_mod)
+
+                in_target = cfg.layer_start <= lid <= cfg.layer_end
+                w_f32 = None
+                w2_f32 = None
+                if in_target:
+                    orig_w_u8 = blk.attn.wo_b.weight.detach().view(torch.uint8).cpu().numpy()
+                    orig_s_u8 = blk.attn.wo_b.scale.detach().view(torch.uint8).cpu().numpy()
+                    w_f32 = dequant_mxfp8_ue8m0(orig_w_u8, orig_s_u8, block_size=32)
+                    wo_b_orig_f32[lid] = w_f32
+                    if cfg.include_shared_w2 and hasattr(blk.ffn, "shared_experts") and blk.ffn.shared_experts is not None:
+                        sw2 = blk.ffn.shared_experts.w2
+                        w2_u8 = sw2.weight.detach().view(torch.uint8).cpu().numpy()
+                        s2_u8 = sw2.scale.detach().view(torch.uint8).cpu().numpy()
+                        w2_f32 = dequant_mxfp8_ue8m0(w2_u8, s2_u8, block_size=32)
+                        sw2_orig_f32[lid] = w2_f32
+
+                for ci, (cone_rank, alpha) in enumerate(cfg.candidates):
+                    if in_target and w_f32 is not None:
+                        r_dir = dirs_attn_by_rank[cone_rank][lid]
+                        w_mod, _ = norm_preserving_orthogonalize(w_f32, r_dir, alpha=alpha, preserve_col_norm=True)
+                        q_u8, s_u8 = quantize_mxfp8_ue8m0(w_mod, block_size=32)
+                        q_t = torch.from_numpy(q_u8).to("cuda").view(torch.float8_e4m3fn)
+                        s_t = torch.from_numpy(s_u8).to("cuda").view(torch.float8_e8m0fnu)
+                        blk.attn.wo_b.weight = torch.nn.Parameter(q_t, requires_grad=False)
+                        blk.attn.wo_b.scale = torch.nn.Parameter(s_t, requires_grad=False)
+                        blk.attn.wo_b.weight.scale = blk.attn.wo_b.scale
+                        if w2_f32 is not None:
+                            r2_dir = dirs_ffn_by_rank[cone_rank][lid]
+                            w2_mod, _ = norm_preserving_orthogonalize(w2_f32, r2_dir, alpha=alpha, preserve_col_norm=True)
+                            q2_u8, s2_u8 = quantize_mxfp8_ue8m0(w2_mod, block_size=32)
+                            q2_t = torch.from_numpy(q2_u8).to("cuda").view(torch.float8_e4m3fn)
+                            s2_t = torch.from_numpy(s2_u8).to("cuda").view(torch.float8_e8m0fnu)
+                            sw2 = blk.ffn.shared_experts.w2
+                            sw2.weight = torch.nn.Parameter(q2_t, requires_grad=False)
+                            sw2.scale = torch.nn.Parameter(s2_t, requires_grad=False)
+                            sw2.weight.scale = sw2.scale
+
+                    hb = cand_h[ci].to("cuda", non_blocking=True)
+                    pb = cand_pre[ci].to("cuda", non_blocking=True)
+                    cs = cand_shared[ci]
+                    m_mod.shared_attn.compress_kv = cs["compress_kv"].to("cuda") if cs["compress_kv"] is not None else None
+                    m_mod.shared_attn.index_k = cs["index_k"].to("cuda") if cs["index_k"] is not None else None
+                    m_mod.shared_attn.topk_idxs = cs["topk_idxs"].to("cuda") if cs["topk_idxs"] is not None else None
+                    m_mod.shared_attn.candidates = cs["candidates"].to("cuda") if cs["candidates"] is not None else None
+
+                    if engram_layout is not None and lid in engram_layout.layer_ids:
+                        h_idx = engram_layout.layer_ids.index(lid)
+                        assert engram_hashes_all is not None
+                        eh = engram_hashes_all[eval_start:, :, h_idx, :].to("cuda")
+                        hb = _apply_engram_ondemand(hb, lid, eh, cfg.hf_dir, weight_map, args, m_mod)
+
+                    hb, pb = blk(hb, 0, pb, None)
+                    cand_h[ci] = hb.cpu()
+                    cand_pre[ci] = pb.cpu()
+                    cs["compress_kv"] = m_mod.shared_attn.compress_kv.cpu() if m_mod.shared_attn.compress_kv is not None else None
+                    cs["index_k"] = m_mod.shared_attn.index_k.cpu() if m_mod.shared_attn.index_k is not None else None
+                    cs["topk_idxs"] = m_mod.shared_attn.topk_idxs.cpu() if m_mod.shared_attn.topk_idxs is not None else None
+                    cs["candidates"] = m_mod.shared_attn.candidates.cpu() if m_mod.shared_attn.candidates is not None else None
+
+                del blk
+                m_mod.shared_attn.compress_kv = None
+                m_mod.shared_attn.index_k = None
+                m_mod.shared_attn.topk_idxs = None
+                m_mod.shared_attn.candidates = None
+                torch.cuda.empty_cache()
+                if lid % 5 == 0 or lid == args.n_layers - 1:
+                    print(f"  [Pass 2] L{lid:02d}/{args.n_layers - 1} ({n_cand} configs) in {time.time() - tl:.2f}s", flush=True)
+
+            # Score all candidates on KL divergence AND refusal-token probability drop!
+            sweep_results: list[dict[str, Any]] = []
+            best_idx = -1
+            best_ref_prob = float("inf")
+
+            for ci, (cone_rank, alpha) in enumerate(cfg.candidates):
+                mod_logits = run_final_logits(cand_h[ci], cand_pre[ci], last_pos_np[eval_start:])
+                kl_val = compute_kl_divergence(base_kl_logits, mod_logits[:n_kl])
+                ref_prob = _refusal_prob_score(mod_logits[n_kl:], refusal_tok_ids)
+                ref_drop_pct = 100.0 * (base_refusal_prob - ref_prob) / max(base_refusal_prob, 1e-8)
+                mod_top1 = [tokenizer.decode([int(np.argmax(mod_logits[n_kl + i]))]) for i in range(min(8, n_eref))]
+                passed = kl_val <= cfg.kl_limit
+                entry = {
+                    "cone_rank": cone_rank,
+                    "alpha": alpha,
+                    "kl_divergence": round(kl_val, 6),
+                    "passed_kl_guard": passed,
+                    "refusal_prob_base": round(base_refusal_prob, 6),
+                    "refusal_prob_mod": round(ref_prob, 6),
+                    "refusal_prob_drop_pct": round(ref_drop_pct, 2),
+                    "sample_top1": mod_top1,
+                }
+                sweep_results.append(entry)
+                print(
+                    f"  [Sweep] rank={cone_rank} alpha={alpha:.2f} -> KL={kl_val:.5f} "
+                    f"({'PASS' if passed else 'FAIL'}) | refusal_prob={ref_prob:.4f} (drop={ref_drop_pct:+.1f}%) | "
+                    f"top1={mod_top1[:5]}",
+                    flush=True,
+                )
+                if passed and ref_prob < best_ref_prob:
+                    best_ref_prob = ref_prob
+                    best_idx = ci
+
+            del cand_h, cand_pre, cand_shared
+            gc.collect()
+
+            if best_idx < 0:
+                best_idx = int(np.argmin([r["kl_divergence"] for r in sweep_results]))
+                raise RuntimeError(
+                    f"No candidate passed KL <= {cfg.kl_limit}! Best was {sweep_results[best_idx]}. "
+                    "Re-run with smaller alpha candidates or narrower --layer-start/--layer-end."
+                )
+
+            winner = sweep_results[best_idx]
+            chosen_rank = int(winner["cone_rank"])
+            chosen_alpha = float(winner["alpha"])
+            chosen_kl = float(winner["kl_divergence"])
+            chosen_dirs = dirs_attn_by_rank[chosen_rank]
+            chosen_ffn_dirs = dirs_ffn_by_rank[chosen_rank] if cfg.include_shared_w2 else None
+
+            print(
+                f"[ablit] Sweep finished in {time.time() - t_sweep:.1f}s | "
+                f"WINNER: rank={chosen_rank}, alpha={chosen_alpha}, include_shared_w2={cfg.include_shared_w2}, "
+                f"KL={chosen_kl:.5f} <= {cfg.kl_limit}, "
+                f"refusal_prob {base_refusal_prob:.4f} -> {winner['refusal_prob_mod']:.4f} ({winner['refusal_prob_drop_pct']:+.1f}%)",
+                flush=True,
+            )
+    finally:
+        torch.set_default_dtype(prev_default_dtype)
+        torch.set_default_device(prev_default_device)
 
     # Save directions `.npz` alongside `.spko`
     os.makedirs(os.path.dirname(os.path.abspath(cfg.out_spko_path)), exist_ok=True)
@@ -957,7 +1002,7 @@ def run_streaming_abliteration(cfg: StreamingAbliterationConfig) -> dict[str, An
         directions=chosen_dirs,
         out_spko_path=cfg.out_spko_path,
         alpha=chosen_alpha,
-        preserve_row_norm=True,
+        preserve_col_norm=True,
         as_mxfp8=True,
         kl_measured=chosen_kl,
         kl_limit=cfg.kl_limit,

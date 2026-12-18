@@ -5,16 +5,20 @@
 - Project: **spark-lang** — DGX Spark (NVIDIA GB10 `sm_121a`, 128 GB Unified LPDDR5X, Dual ConnectX-7 RoCE v2) native C++20/CUDA 13 inference engine, EXL3/QTIP EAQ quantizer, and norm-preserving abliteration overlay toolkit for **DeepSeek-V4.1-Flash-1214**.
 - Supported cluster topologies:
   - **2× DGX Spark (`world_size=2`)**: EXL3/QTIP Trellis EAQ (~2.85 bpw routed MoE, ~195 GiB total / ~98 GiB per node, lossless MXFP8/MXFP4 dense & MTP, NVMe `O_DIRECT` Engram).
-  - **3× DGX Spark (`world_size=3`)**: Official lossless MXFP4 + MXFP8 (`286.13 GiB` total / `~98 GiB` per node, pure EP=3 + sharded embed/shared).
+  - **3× DGX Spark (`world_size=3`)**: Official lossless MXFP4 + MXFP8 (`286.13 GiB` total / `~98 GiB` per node, TP=3 or EP=3 + sharded embed/shared).
 - Main paths:
   - `engine/` — C++20 + CUDA 13 (`sm_121a`) inference runtime, kernels, Vision encoder, RDMA comm, Engram NVMe engine, OpenAI HTTP/SSE server (Tools + JSON Schema + VL).
   - `tools/quantizer/` — Streaming layer-wise EXL3/QTIP Trellis EAQ quantizer (2× Spark), Native MXFP4/MXFP8 packer (3× Spark), and standalone `pack-vision` builder producing `.spkw` files.
   - `tools/abliterate/` — Norm-preserving `wo_b` refusal-direction orthogonalization pipeline with KL-divergence guard producing `.spko` overlays.
-  - `scripts/` — Cluster build, sync, and launch scripts (`node0`, `node1`).
+  - `web/` — Standalone OpenAI Playground (`web/playground.html`) and interactive 15-chapter architecture & source guide (`web/guide/`).
+  - `scripts/` — Architecture hard gate (`arch_gate.py`), build/test automation, and 2×/3× cluster launch scripts.
 
 ## Project Commands
 
 ```bash
+# Run 8-gate architecture, ABI & sanitization checks
+python3 scripts/arch_gate.py
+
 # Build C++20/CUDA13 engine on DGX Spark (sm_121a)
 cmake -S engine -B engine/build -G Ninja -DCMAKE_CUDA_ARCHITECTURES=121a-real -DCMAKE_BUILD_TYPE=Release
 cmake --build engine/build -j

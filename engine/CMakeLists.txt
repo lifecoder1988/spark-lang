@@ -207,7 +207,7 @@ add_test(NAME test_kernels COMMAND test_kernels)
 
 add_executable(test_spkw_engram tests/test_spkw_engram.cpp)
 target_link_libraries(test_spkw_engram PRIVATE spark_storage)
-add_test(NAME test_spkw_engram COMMAND test_spkw_engram)
+add_test(NAME test_spkw_engram COMMAND test_spkw_engram $<TARGET_FILE:spark-repack>)
 
 add_executable(test_e2e_parity tests/test_e2e_parity.cpp)
 target_link_libraries(test_e2e_parity PRIVATE spark_model)

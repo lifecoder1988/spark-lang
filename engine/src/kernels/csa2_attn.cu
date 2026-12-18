@@ -1,10 +1,14 @@
+#include "moe_internal.cuh"
 #include "spark/kernels.cuh"
 #include "spark/memory.hpp"
+#include "spark/pdl.cuh"
 
 #include <cuda_fp8.h>
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <mutex>
+#include <stdexcept>
 
 namespace spark {
 namespace kernels {
@@ -50,50 +54,64 @@ __device__ __forceinline__ float fast_pow2_ceil(float x) {
     int exp = static_cast<int>((bits >> 23) & 0xFFu);
     if (bits & ((1u << 23) - 1u)) exp += 1;
     exp = min(max(exp, 0), 254);
+    if (exp == 0) return __uint_as_float(0x00400000u);
     uint32_t out_bits = static_cast<uint32_t>(exp) << 23;
     return __uint_as_float(out_bits);
 }
 
 // Vectorized 1-warp-per-block (32 elems) in-place FP8 E4M3 + UE8M0 block=32 quant-dequant:
 // Coalesced BF16 reads/writes across the warp, zero per-thread 32-element stride or double-load!
-// Uses 64-bit indexing to support long contexts (seqlen >= 65536 with 64 heads).
-__global__ void act_quant_fp8_inplace_kernel(__nv_bfloat16* __restrict__ x, int64_t total_blks) {
-    int64_t warp_global = (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
-    if (warp_global >= total_blks) return;
-    int lane = threadIdx.x & 31;
-    __nv_bfloat16* p = x + static_cast<size_t>(warp_global) * 32 + lane;
-    float v = __bfloat162float(*p);
-    float amax = fmaxf(fabsf(v), 1e-4f);
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, off));
+// Uses 64-bit per-row indexing (row * dim + blk * 32) to support long contexts.
+__global__ void act_quant_fp8_inplace_kernel(
+    __nv_bfloat16* __restrict__ x, int rows, int dim, int blks_per_row) {
+    const int64_t total_blks = static_cast<int64_t>(rows) * blks_per_row;
+    const int64_t warp_stride = (static_cast<int64_t>(gridDim.x) * blockDim.x) >> 5;
+    const int lane = threadIdx.x & 31;
+    for (int64_t warp_global = (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+         warp_global < total_blks;
+         warp_global += warp_stride) {
+        int64_t row = warp_global / blks_per_row;
+        int64_t blk = warp_global % blks_per_row;
+        __nv_bfloat16* p = x + static_cast<size_t>(row) * static_cast<size_t>(dim)
+                             + static_cast<size_t>(blk) * 32 + lane;
+        float v = __bfloat162float(*p);
+        float amax = fmaxf(fabsf(v), 1e-4f);
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, off));
+        }
+        float sc = fast_pow2_ceil(amax / 448.0f);
+        float q = fminf(fmaxf(v * (1.0f / sc), -448.0f), 448.0f);
+        *p = __float2bfloat16(fp8_e4m3_to_f32(f32_to_fp8_e4m3(q)) * sc);
     }
-    float sc = fast_pow2_ceil(amax * (1.0f / 448.0f));
-    float q = fminf(fmaxf(v * (1.0f / sc), -448.0f), 448.0f);
-    *p = __float2bfloat16(fp8_e4m3_to_f32(f32_to_fp8_e4m3(q)) * sc);
 }
 
 // In-place FP4 E2M1 + E4M3 (block=16) or UE8M0 (block=32) quant-dequant
 __global__ void act_quant_fp4_inplace_kernel(
     __nv_bfloat16* x, int rows, int dim, int block_size, bool use_e4m3_scale) {
-    int blk = blockIdx.x * blockDim.x + threadIdx.x;
-    int n_blks_per_row = dim / block_size;
-    if (blk >= rows * n_blks_per_row) return;
-    int r = blk / n_blks_per_row;
-    int b = blk % n_blks_per_row;
-    __nv_bfloat16* p = x + static_cast<size_t>(r) * dim + b * block_size;
+    const int64_t n_blks_per_row = dim / block_size;
+    const int64_t total_blks = static_cast<int64_t>(rows) * n_blks_per_row;
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t blk = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         blk < total_blks;
+         blk += stride) {
+        int64_t r = blk / n_blks_per_row;
+        int64_t b = blk % n_blks_per_row;
+        __nv_bfloat16* p = x + static_cast<size_t>(r) * static_cast<size_t>(dim)
+                             + static_cast<size_t>(b) * static_cast<size_t>(block_size);
 
-    float amax = use_e4m3_scale ? (6.0f * (1.0f / 512.0f)) : (6.0f * 1e-37f);
-    for (int i = 0; i < block_size; ++i) {
-        amax = fmaxf(amax, fabsf(__bfloat162float(p[i])));
-    }
-    float sc = use_e4m3_scale ? fp8_e4m3_to_f32(f32_to_fp8_e4m3(amax / 6.0f))
-                              : fast_pow2_ceil(amax * (1.0f / 6.0f));
-    float inv = 1.0f / sc;
-    for (int i = 0; i < block_size; ++i) {
-        float q = fminf(fmaxf(__bfloat162float(p[i]) * inv, -6.0f), 6.0f);
-        uint8_t nib = f32_to_e2m1_nibble(q);
-        p[i] = __float2bfloat16(kE2M1Decode[nib] * sc);
+        float amax = use_e4m3_scale ? (6.0f * (1.0f / 512.0f)) : (6.0f * 1e-37f);
+        for (int i = 0; i < block_size; ++i) {
+            amax = fmaxf(amax, fabsf(__bfloat162float(p[i])));
+        }
+        float sc = use_e4m3_scale ? fp8_e4m3_to_f32(f32_to_fp8_e4m3(amax / 6.0f))
+                                  : fast_pow2_ceil(amax / 6.0f);
+        float inv = 1.0f / sc;
+        for (int i = 0; i < block_size; ++i) {
+            float q = fminf(fmaxf(__bfloat162float(p[i]) * inv, -6.0f), 6.0f);
+            uint8_t nib = f32_to_e2m1_nibble(q);
+            p[i] = __float2bfloat16(kE2M1Decode[nib] * sc);
+        }
     }
 }
 
@@ -104,28 +122,33 @@ __global__ void pack_fp4_kv_kernel(
     uint8_t* __restrict__ kv_scale_out,
     int n_tokens,
     int head_dim) {
-    int n_blks = head_dim / 16;
-    int blk = blockIdx.x * blockDim.x + threadIdx.x;
-    if (blk >= n_tokens * n_blks) return;
+    const int64_t n_blks = head_dim / 16;
+    const int64_t total_blks = static_cast<int64_t>(n_tokens) * n_blks;
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t blk = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         blk < total_blks;
+         blk += stride) {
+        int64_t t = blk / n_blks;
+        int64_t b = blk % n_blks;
+        const __nv_bfloat16* src = kv_in + static_cast<size_t>(t) * static_cast<size_t>(head_dim)
+                                         + static_cast<size_t>(b) * 16;
 
-    int t = blk / n_blks;
-    int b = blk % n_blks;
-    const __nv_bfloat16* src = kv_in + static_cast<size_t>(t) * head_dim + b * 16;
+        float amax = 6.0f * (1.0f / 512.0f);
+        for (int i = 0; i < 16; ++i) {
+            amax = fmaxf(amax, fabsf(__bfloat162float(src[i])));
+        }
+        uint8_t sc_raw = f32_to_fp8_e4m3(amax / 6.0f);
+        float sc = fp8_e4m3_to_f32(sc_raw);
+        float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
 
-    float amax = 6.0f * (1.0f / 512.0f);
-    for (int i = 0; i < 16; ++i) {
-        amax = fmaxf(amax, fabsf(__bfloat162float(src[i])));
-    }
-    uint8_t sc_raw = f32_to_fp8_e4m3(amax / 6.0f);
-    float sc = fp8_e4m3_to_f32(sc_raw);
-    float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
-
-    kv_scale_out[static_cast<size_t>(t) * n_blks + b] = sc_raw;
-    uint8_t* dst = kv_fp4_out + static_cast<size_t>(t) * (head_dim / 2) + b * 8;
-    for (int i = 0; i < 8; ++i) {
-        uint8_t lo = f32_to_e2m1_nibble(fminf(fmaxf(__bfloat162float(src[2 * i]) * inv, -6.0f), 6.0f));
-        uint8_t hi = f32_to_e2m1_nibble(fminf(fmaxf(__bfloat162float(src[2 * i + 1]) * inv, -6.0f), 6.0f));
-        dst[i] = static_cast<uint8_t>(lo | (hi << 4));
+        kv_scale_out[static_cast<size_t>(t) * static_cast<size_t>(n_blks) + static_cast<size_t>(b)] = sc_raw;
+        uint8_t* dst = kv_fp4_out + static_cast<size_t>(t) * static_cast<size_t>(head_dim / 2)
+                                  + static_cast<size_t>(b) * 8;
+        for (int i = 0; i < 8; ++i) {
+            uint8_t lo = f32_to_e2m1_nibble(fminf(fmaxf(__bfloat162float(src[2 * i]) * inv, -6.0f), 6.0f));
+            uint8_t hi = f32_to_e2m1_nibble(fminf(fmaxf(__bfloat162float(src[2 * i + 1]) * inv, -6.0f), 6.0f));
+            dst[i] = static_cast<uint8_t>(lo | (hi << 4));
+        }
     }
 }
 
@@ -184,7 +207,7 @@ __device__ __forceinline__ void csa2_sparse_attn_splitk_body(
         }
     }
 
-    float m_max = -1e30f;
+    float m_max = -INFINITY;
     float l_sum = 0.0f;
 
     for (int t0 = t_beg; t0 < t_end; t0 += KV_TILE) {
@@ -253,8 +276,8 @@ __device__ __forceinline__ void csa2_sparse_attn_splitk_body(
 
                 float sc = dot * softmax_scale;
                 float new_max = fmaxf(m_max, sc);
-                float alpha = __expf(m_max - new_max);
-                float p = __expf(sc - new_max);
+                float alpha = (l_sum > 0.0f) ? ((m_max == new_max) ? 1.0f : __expf(m_max - new_max)) : 0.0f;
+                float p = (sc > -INFINITY) ? __expf(sc - new_max) : 0.0f;
                 l_sum = l_sum * alpha + p;
                 #pragma unroll
                 for (int e = 0; e < E_ITERS; ++e) {
@@ -269,10 +292,11 @@ __device__ __forceinline__ void csa2_sparse_attn_splitk_body(
     if (h >= n_heads) return;
 
     if (split_k == 1) {
-        float sink_val = attn_sink ? attn_sink[h] : -1e30f;
-        float m_fin = fmaxf(m_max, sink_val);
-        float alpha_s = (m_max > -1e29f) ? expf(m_max - m_fin) : 0.0f;
-        float l_fin = l_sum * alpha_s + (attn_sink ? expf(sink_val - m_fin) : 0.0f);
+        float sink_val = attn_sink ? attn_sink[h] : -INFINITY;
+        float m_fin = (l_sum > 0.0f) ? fmaxf(m_max, sink_val) : sink_val;
+        float alpha_s = (l_sum > 0.0f && m_fin > -INFINITY) ? expf(m_max - m_fin) : 0.0f;
+        float sink_e = (attn_sink && sink_val > -INFINITY && m_fin > -INFINITY) ? expf(sink_val - m_fin) : 0.0f;
+        float l_fin = l_sum * alpha_s + sink_e;
         float scale_o = (l_fin > 0.0f) ? (alpha_s / l_fin) : 0.0f;
         __nv_bfloat16* o_ptr = out + (static_cast<size_t>(s) * n_heads + h) * HEAD_DIM;
         #pragma unroll
@@ -356,26 +380,29 @@ __global__ void csa2_splitk_reduce_kernel(
     __shared__ float s_w[32];
     __shared__ float s_inv_l;
 
+    const int eff_sk = min(split_k, 32);
     size_t base_slot = (static_cast<size_t>(s) * n_heads + h) * split_k;
     if (tid == 0) {
-        float m_global = -1e30f;
-        for (int k = 0; k < split_k; ++k) {
+        float m_global = -INFINITY;
+        bool any_valid = false;
+        for (int k = 0; k < eff_sk; ++k) {
             float lk = partial_ml[(base_slot + k) * 2 + 1];
             if (lk > 0.0f) {
                 m_global = fmaxf(m_global, partial_ml[(base_slot + k) * 2]);
+                any_valid = true;
             }
         }
-        float sink_val = attn_sink ? attn_sink[h] : -1e30f;
-        float m_fin = attn_sink ? fmaxf(m_global, sink_val) : m_global;
+        float sink_val = attn_sink ? attn_sink[h] : -INFINITY;
+        float m_fin = any_valid ? fmaxf(m_global, sink_val) : sink_val;
         float l_total = 0.0f;
-        for (int k = 0; k < split_k; ++k) {
+        for (int k = 0; k < eff_sk; ++k) {
             float mk = partial_ml[(base_slot + k) * 2];
             float lk = partial_ml[(base_slot + k) * 2 + 1];
-            float wk = (lk > 0.0f) ? expf(mk - m_fin) : 0.0f;
+            float wk = (lk > 0.0f && m_fin > -INFINITY) ? expf(mk - m_fin) : 0.0f;
             s_w[k] = wk;
             l_total += lk * wk;
         }
-        if (attn_sink) {
+        if (attn_sink && sink_val > -INFINITY && m_fin > -INFINITY) {
             l_total += expf(sink_val - m_fin);
         }
         s_inv_l = (l_total > 0.0f) ? (1.0f / l_total) : 0.0f;
@@ -386,7 +413,7 @@ __global__ void csa2_splitk_reduce_kernel(
     __nv_bfloat16* o_ptr = out + (static_cast<size_t>(s) * n_heads + h) * HEAD_DIM;
     for (int d = tid; d < HEAD_DIM; d += blockDim.x) {
         float acc = 0.0f;
-        for (int k = 0; k < split_k; ++k) {
+        for (int k = 0; k < eff_sk; ++k) {
             float wk = s_w[k];
             if (wk > 0.0f) {
                 acc = fmaf(wk, partial_o[(base_slot + k) * HEAD_DIM + d], acc);
@@ -426,7 +453,7 @@ __device__ __forceinline__ void csa2_sparse_attn_generic_body(
     }
     __syncthreads();
 
-    float m_max = -1e30f;
+    float m_max = -INFINITY;
     float l_sum = 0.0f;
 
     for (int t = 0; t < total_topk; ++t) {
@@ -462,8 +489,8 @@ __device__ __forceinline__ void csa2_sparse_attn_generic_body(
         __syncthreads();
         float sc = s_score;
         float new_max = fmaxf(m_max, sc);
-        float alpha = expf(m_max - new_max);
-        float p = expf(sc - new_max);
+        float alpha = (l_sum > 0.0f) ? ((m_max == new_max) ? 1.0f : expf(m_max - new_max)) : 0.0f;
+        float p = (sc > -INFINITY) ? expf(sc - new_max) : 0.0f;
         l_sum = l_sum * alpha + p;
         if (kv_idx < sw_len) {
             const __nv_bfloat16* kvp = sw_kv + static_cast<size_t>(kv_idx) * head_dim;
@@ -481,10 +508,11 @@ __device__ __forceinline__ void csa2_sparse_attn_generic_body(
         m_max = new_max;
         __syncthreads();
     }
-    float sink_val = attn_sink ? attn_sink[h] : -1e30f;
-    float m_fin = fmaxf(m_max, sink_val);
-    float alpha_s = (m_max > -1e29f) ? expf(m_max - m_fin) : 0.0f;
-    float l_fin = l_sum * alpha_s + (attn_sink ? expf(sink_val - m_fin) : 0.0f);
+    float sink_val = attn_sink ? attn_sink[h] : -INFINITY;
+    float m_fin = (l_sum > 0.0f) ? fmaxf(m_max, sink_val) : sink_val;
+    float alpha_s = (l_sum > 0.0f && m_fin > -INFINITY) ? expf(m_max - m_fin) : 0.0f;
+    float sink_e = (attn_sink && sink_val > -INFINITY && m_fin > -INFINITY) ? expf(sink_val - m_fin) : 0.0f;
+    float l_fin = l_sum * alpha_s + sink_e;
     float scale_o = (l_fin > 0.0f) ? (alpha_s / l_fin) : 0.0f;
     __nv_bfloat16* o_ptr = out + (static_cast<size_t>(s) * n_heads + h) * head_dim;
     for (int d = tid; d < head_dim; d += blockDim.x) o_ptr[d] = __float2bfloat16(s_o[d] * scale_o);
@@ -535,7 +563,7 @@ struct SplitKScratch {
     static constexpr int kMaxSlots = 16;
     static constexpr size_t kBaseSlots = 4096;  // covers seq<=8, heads<=64, split_k<=16
     struct Slot {
-        std::atomic<bool> used{false};
+        bool used = false;
         cudaStream_t stream = nullptr;
         float* base_o = nullptr;
         float* base_ml = nullptr;
@@ -548,9 +576,10 @@ struct SplitKScratch {
 
     bool acquire(size_t need_slots, int head_dim, cudaStream_t stream,
                  float*& out_o, float*& out_ml) {
+        std::lock_guard<std::mutex> lk(mu);
         Slot* slot = nullptr;
         for (int i = 0; i < kMaxSlots; ++i) {
-            if (slots[i].used.load(std::memory_order_acquire) && slots[i].stream == stream) {
+            if (slots[i].used && slots[i].stream == stream) {
                 slot = &slots[i];
                 break;
             }
@@ -559,31 +588,22 @@ struct SplitKScratch {
             cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
             cudaStreamIsCapturing(stream, &cs);
             if (cs != cudaStreamCaptureStatusNone) return false;
-            std::lock_guard<std::mutex> lk(mu);
             for (int i = 0; i < kMaxSlots; ++i) {
-                if (slots[i].used.load(std::memory_order_relaxed) && slots[i].stream == stream) {
+                if (!slots[i].used) {
+                    float* bo = nullptr;
+                    float* bml = nullptr;
+                    SPARK_CUDA_CHECK(cudaMalloc(&bo, kBaseSlots * static_cast<size_t>(head_dim) * sizeof(float)));
+                    cudaError_t err2 = cudaMalloc(&bml, kBaseSlots * 2 * sizeof(float));
+                    if (err2 != cudaSuccess) {
+                        cudaFree(bo);
+                        SPARK_CUDA_CHECK(err2);
+                    }
+                    slots[i].stream = stream;
+                    slots[i].base_o = bo;
+                    slots[i].base_ml = bml;
+                    slots[i].used = true;
                     slot = &slots[i];
                     break;
-                }
-            }
-            if (!slot) {
-                for (int i = 0; i < kMaxSlots; ++i) {
-                    if (!slots[i].used.load(std::memory_order_relaxed)) {
-                        float* bo = nullptr;
-                        float* bml = nullptr;
-                        SPARK_CUDA_CHECK(cudaMalloc(&bo, kBaseSlots * static_cast<size_t>(head_dim) * sizeof(float)));
-                        cudaError_t err2 = cudaMalloc(&bml, kBaseSlots * 2 * sizeof(float));
-                        if (err2 != cudaSuccess) {
-                            cudaFree(bo);
-                            SPARK_CUDA_CHECK(err2);
-                        }
-                        slots[i].stream = stream;
-                        slots[i].base_o = bo;
-                        slots[i].base_ml = bml;
-                        slots[i].used.store(true, std::memory_order_release);
-                        slot = &slots[i];
-                        break;
-                    }
                 }
             }
             if (!slot) return false;
@@ -593,7 +613,6 @@ struct SplitKScratch {
             out_ml = slot->base_ml;
             return true;
         }
-        std::lock_guard<std::mutex> lk(mu);
         if (need_slots <= slot->large_cap && slot->large_o && slot->large_ml) {
             out_o = slot->large_o;
             out_ml = slot->large_ml;
@@ -602,28 +621,42 @@ struct SplitKScratch {
         cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
         cudaStreamIsCapturing(stream, &cs);
         if (cs != cudaStreamCaptureStatusNone) return false;
-        if (need_slots > slot->large_cap || !slot->large_o || !slot->large_ml) {
-            if (slot->large_o || slot->large_ml) {
-                SPARK_CUDA_CHECK(cudaStreamSynchronize(stream));
-                if (slot->large_o) { cudaFree(slot->large_o); slot->large_o = nullptr; }
-                if (slot->large_ml) { cudaFree(slot->large_ml); slot->large_ml = nullptr; }
-                slot->large_cap = 0;
-            }
-            float* lo = nullptr;
-            float* lml = nullptr;
-            SPARK_CUDA_CHECK(cudaMalloc(&lo, need_slots * static_cast<size_t>(head_dim) * sizeof(float)));
-            cudaError_t err2 = cudaMalloc(&lml, need_slots * 2 * sizeof(float));
-            if (err2 != cudaSuccess) {
-                cudaFree(lo);
-                SPARK_CUDA_CHECK(err2);
-            }
-            slot->large_o = lo;
-            slot->large_ml = lml;
-            slot->large_cap = need_slots;
+        if (slot->large_o || slot->large_ml) {
+            SPARK_CUDA_CHECK(cudaStreamSynchronize(stream));
+            if (slot->large_o) { cudaFree(slot->large_o); slot->large_o = nullptr; }
+            if (slot->large_ml) { cudaFree(slot->large_ml); slot->large_ml = nullptr; }
+            slot->large_cap = 0;
         }
+        float* lo = nullptr;
+        float* lml = nullptr;
+        SPARK_CUDA_CHECK(cudaMalloc(&lo, need_slots * static_cast<size_t>(head_dim) * sizeof(float)));
+        cudaError_t err2 = cudaMalloc(&lml, need_slots * 2 * sizeof(float));
+        if (err2 != cudaSuccess) {
+            cudaFree(lo);
+            SPARK_CUDA_CHECK(err2);
+        }
+        slot->large_o = lo;
+        slot->large_ml = lml;
+        slot->large_cap = need_slots;
         out_o = slot->large_o;
         out_ml = slot->large_ml;
         return true;
+    }
+
+    void release(cudaStream_t stream) {
+        std::lock_guard<std::mutex> lk(mu);
+        for (int i = 0; i < kMaxSlots; ++i) {
+            if (slots[i].used && slots[i].stream == stream) {
+                (void)cudaStreamSynchronize(stream);
+                if (slots[i].base_o) { (void)cudaFree(slots[i].base_o); slots[i].base_o = nullptr; }
+                if (slots[i].base_ml) { (void)cudaFree(slots[i].base_ml); slots[i].base_ml = nullptr; }
+                if (slots[i].large_o) { (void)cudaFree(slots[i].large_o); slots[i].large_o = nullptr; }
+                if (slots[i].large_ml) { (void)cudaFree(slots[i].large_ml); slots[i].large_ml = nullptr; }
+                slots[i].large_cap = 0;
+                slots[i].stream = nullptr;
+                slots[i].used = false;
+            }
+        }
     }
 };
 static SplitKScratch g_splitk_scratch;
@@ -706,9 +739,10 @@ __global__ void csa2_gpu_cand_blocks_kernel(
 
     // Helper lambda computing block max score on the fly (zero extra global memory!)
     auto block_score = [&](int b) -> float {
-        if (b == last_b) return 1e30f;  // pin newest partial block (matches model.py line 606!)
-        float mx = -1e30f;
+        if (b == last_b) return INFINITY;  // pin newest partial block (matches model.py line 606!)
         int beg = b * block_size;
+        if (beg >= reach) return -INFINITY;
+        float mx = -INFINITY;
         int end = min(beg + block_size, reach);
         for (int t = beg; t < end; ++t) mx = fmaxf(mx, sc_row[t]);
         return mx;
@@ -716,26 +750,29 @@ __global__ void csa2_gpu_cand_blocks_kernel(
 
     __shared__ int s_warp[8];
     uint32_t lo = 0u, hi = 0xFFFFFFFFu;
-    for (int bit = 31; bit >= 0; --bit) {
-        uint32_t mid = lo + ((hi - lo) >> 1) + 1u;
-        int cnt = 0;
-        for (int b = tid; b < nblk; b += 256) {
-            if (float_to_ordered_u32(block_score(b)) >= mid) ++cnt;
+    if (keep_b > 0 && reach > 0) {
+        for (int bit = 31; bit >= 0; --bit) {
+            uint32_t mid = lo + ((hi - lo) >> 1) + 1u;
+            int cnt = 0;
+            for (int b = tid; b < nblk; b += 256) {
+                if (b * block_size < reach && float_to_ordered_u32(block_score(b)) >= mid) ++cnt;
+            }
+            int tot = block_sum_256(cnt, tid, s_warp);
+            if (tot >= keep_b) lo = mid;
+            else hi = mid - 1u;
         }
-        int tot = block_sum_256(cnt, tid, s_warp);
-        if (tot >= keep_b) lo = mid;
-        else hi = mid - 1u;
     }
     uint32_t thresh = lo;
 
     // Count strictly greater blocks so exact ties are broken deterministically by smallest block idx
     int gt_cnt = 0;
-    for (int b = tid; b < nblk; b += 256) {
-        float bs = block_score(b);
-        if (bs > -1e29f && float_to_ordered_u32(bs) > thresh) ++gt_cnt;
+    if (keep_b > 0 && reach > 0) {
+        for (int b = tid; b < nblk; b += 256) {
+            if (b * block_size < reach && float_to_ordered_u32(block_score(b)) > thresh) ++gt_cnt;
+        }
     }
     int n_gt = block_sum_256(gt_cnt, tid, s_warp);
-    int rem_ties = max(0, keep_b - n_gt);
+    int rem_ties = (keep_b > 0 && reach > 0) ? max(0, keep_b - n_gt) : 0;
 
     // Emit candidate mask in ascending block order
     __shared__ int s_tie_used;
@@ -747,13 +784,11 @@ __global__ void csa2_gpu_cand_blocks_kernel(
         int b = b0 + tid;
         uint8_t sel = 0;
         uint8_t is_tie = 0;
-        if (b < nblk) {
+        if (b < nblk && keep_b > 0 && b * block_size < reach) {
             float bs = block_score(b);
-            if (bs > -1e29f) {
-                uint32_t u = float_to_ordered_u32(bs);
-                if (u > thresh) sel = 1;
-                else if (u == thresh) is_tie = 1;
-            }
+            uint32_t u = float_to_ordered_u32(bs);
+            if (u > thresh) sel = 1;
+            else if (u == thresh) is_tie = 1;
         }
         s_flag[tid] = is_tie;
         __syncthreads();
@@ -833,32 +868,36 @@ __device__ __forceinline__ void csa2_topk_merge_body(
     }
 
     // Mode 0: exact GPU top-comp_topk selection in ascending position order!
-    auto eff_score = [&](int t) -> float {
-        if (t >= reach) return -1e30f;
-        if (cm_row && !cm_row[t]) return -1e30f;
-        return sc_row[t];
-    };
-
     __shared__ int s_warp[8];
     uint32_t lo = 0u, hi = 0xFFFFFFFFu;
-    for (int bit = 31; bit >= 0; --bit) {
-        uint32_t mid = lo + ((hi - lo) >> 1) + 1u;
-        int cnt = 0;
-        for (int t = tid; t < comp_len; t += 256) {
-            if (float_to_ordered_u32(eff_score(t)) >= mid) ++cnt;
+    if (reach > 0) {
+        for (int bit = 31; bit >= 0; --bit) {
+            uint32_t mid = lo + ((hi - lo) >> 1) + 1u;
+            int cnt = 0;
+            for (int t = tid; t < comp_len; t += 256) {
+                if (t < reach && (!cm_row || cm_row[t])) {
+                    float sv = sc_row[t];
+                    if (float_to_ordered_u32(isnan(sv) ? -INFINITY : sv) >= mid) ++cnt;
+                }
+            }
+            int tot = block_sum_256(cnt, tid, s_warp);
+            if (tot >= comp_topk) lo = mid;
+            else hi = mid - 1u;
         }
-        int tot = block_sum_256(cnt, tid, s_warp);
-        if (tot >= comp_topk) lo = mid;
-        else hi = mid - 1u;
     }
     uint32_t thresh = lo;
 
     int gt_cnt = 0;
-    for (int t = tid; t < comp_len; t += 256) {
-        if (t < reach && (!cm_row || cm_row[t]) && float_to_ordered_u32(sc_row[t]) > thresh) ++gt_cnt;
+    if (reach > 0) {
+        for (int t = tid; t < comp_len; t += 256) {
+            if (t < reach && (!cm_row || cm_row[t])) {
+                float sv = sc_row[t];
+                if (float_to_ordered_u32(isnan(sv) ? -INFINITY : sv) > thresh) ++gt_cnt;
+            }
+        }
     }
     int n_gt = block_sum_256(gt_cnt, tid, s_warp);
-    int rem_ties = max(0, comp_topk - n_gt);
+    int rem_ties = (reach > 0) ? max(0, comp_topk - n_gt) : 0;
 
     __shared__ int s_out_pos;
     __shared__ int s_tie_used;
@@ -876,7 +915,8 @@ __device__ __forceinline__ void csa2_topk_merge_body(
         uint8_t is_gt = 0, is_tie = 0;
         bool valid = (t < reach) && (!cm_row || cm_row[t]);
         if (valid) {
-            uint32_t u = float_to_ordered_u32(sc_row[t]);
+            float sv = sc_row[t];
+            uint32_t u = float_to_ordered_u32(isnan(sv) ? -INFINITY : sv);
             if (u > thresh) is_gt = 1;
             else if (u == thresh) is_tie = 1;
         }
@@ -1023,23 +1063,36 @@ __global__ void engram_gate_inject_kernel(
 
 }  // namespace
 
+namespace detail {
+void release_csa2_splitk_scratch(cudaStream_t stream) {
+    g_splitk_scratch.release(stream);
+}
+}  // namespace detail
+
 void launch_act_quant_fp8_inplace(__nv_bfloat16* x, int rows, int dim, cudaStream_t stream) {
-    if (rows <= 0 || dim < 32) return;
-    int64_t total_blks = static_cast<int64_t>(rows) * (dim / 32);
-    if (total_blks <= 0) return;
+    if (rows <= 0) return;
+    if (dim <= 0 || (dim % 32) != 0) {
+        throw std::invalid_argument("launch_act_quant_fp8_inplace: dim must be positive and a multiple of 32");
+    }
+    int blks_per_row = dim / 32;
+    int64_t total_blks = static_cast<int64_t>(rows) * blks_per_row;
     constexpr int kWarpsPerBlk = 8;  // 256 threads = 8 blocks of 32 elems (512B coalesced!)
-    int64_t blocks = (total_blks + kWarpsPerBlk - 1) / kWarpsPerBlk;
-    act_quant_fp8_inplace_kernel<<<static_cast<unsigned int>(blocks), kWarpsPerBlk * 32, 0, stream>>>(x, total_blks);
+    int64_t blocks = std::min<int64_t>((total_blks + kWarpsPerBlk - 1) / kWarpsPerBlk, 1048576);
+    act_quant_fp8_inplace_kernel<<<static_cast<unsigned int>(blocks), kWarpsPerBlk * 32, 0, stream>>>(
+        x, rows, dim, blks_per_row);
+    SPARK_KERNEL_CHECK();
 }
 
 void launch_act_quant_fp4_inplace(
     __nv_bfloat16* x, int rows, int dim, int block_size, bool use_e4m3_scale, cudaStream_t stream) {
     if (rows <= 0 || block_size <= 0 || dim < block_size) return;
-    int total = rows * (dim / block_size);
+    int64_t total = static_cast<int64_t>(rows) * (dim / block_size);
     if (total <= 0) return;
     int threads = 256;
-    act_quant_fp4_inplace_kernel<<<(total + threads - 1) / threads, threads, 0, stream>>>(
+    int64_t blocks = std::min<int64_t>((total + threads - 1) / threads, 1048576);
+    act_quant_fp4_inplace_kernel<<<static_cast<unsigned int>(blocks), threads, 0, stream>>>(
         x, rows, dim, block_size, use_e4m3_scale);
+    SPARK_KERNEL_CHECK();
 }
 
 void launch_pack_fp4_kv(
@@ -1050,11 +1103,13 @@ void launch_pack_fp4_kv(
     int head_dim,
     cudaStream_t stream) {
     if (n_tokens <= 0 || head_dim < 16) return;
-    int total = n_tokens * (head_dim / 16);
+    int64_t total = static_cast<int64_t>(n_tokens) * (head_dim / 16);
     if (total <= 0) return;
     int threads = 256;
-    pack_fp4_kv_kernel<<<(total + threads - 1) / threads, threads, 0, stream>>>(
+    int64_t blocks = std::min<int64_t>((total + threads - 1) / threads, 1048576);
+    pack_fp4_kv_kernel<<<static_cast<unsigned int>(blocks), threads, 0, stream>>>(
         kv_in, kv_fp4_out, kv_scale_out, n_tokens, head_dim);
+    SPARK_KERNEL_CHECK();
 }
 
 __device__ __forceinline__ void csa2_mma_m16n8k16_bf16(
@@ -1158,7 +1213,7 @@ __global__ void csa2_sparse_attn_prefill_tc_kernel(
         *reinterpret_cast<uint4*>(s_q + lh * D_STR + d8) = v;
     }
     if (tid < BH) {
-        s_m[tid] = -1e30f;
+        s_m[tid] = -INFINITY;
         s_l[tid] = 0.0f;
         s_alpha[tid] = 1.0f;
     }
@@ -1242,20 +1297,21 @@ __global__ void csa2_sparse_attn_prefill_tc_kernel(
             const int lh = wid * 2 + p;
             const int r = lane;
             float dot = s_s[lh * BKV + r] + s_s[(BH + lh) * BKV + r];
-            float val = s_valid[r] ? (dot * softmax_scale) : -1e30f;
+            float val = s_valid[r] ? (dot * softmax_scale) : -INFINITY;
             float rmax = val;
             #pragma unroll
             for (int off = 16; off > 0; off >>= 1) rmax = fmaxf(rmax, __shfl_xor_sync(0xffffffff, rmax, off));
             float old_m = s_m[lh];
+            float old_l = s_l[lh];
             float new_m = fmaxf(old_m, rmax);
-            float alpha = (old_m > -1e29f) ? __expf(old_m - new_m) : 0.0f;
-            float pv = (s_valid[r] && new_m > -1e29f) ? __expf(val - new_m) : 0.0f;
+            float alpha = (old_l > 0.0f) ? ((old_m == new_m) ? 1.0f : __expf(old_m - new_m)) : 0.0f;
+            float pv = (s_valid[r] && val > -INFINITY && new_m > -INFINITY) ? __expf(val - new_m) : 0.0f;
             s_p[lh * BKV + r] = __float2bfloat16(pv);
             float psum = pv;
             #pragma unroll
             for (int off = 16; off > 0; off >>= 1) psum += __shfl_xor_sync(0xffffffff, psum, off);
             if (r == 0) {
-                s_l[lh] = s_l[lh] * alpha + psum;
+                s_l[lh] = old_l * alpha + psum;
                 s_m[lh] = new_m;
                 s_alpha[lh] = alpha;
             }
@@ -1290,10 +1346,12 @@ __global__ void csa2_sparse_attn_prefill_tc_kernel(
     const int gh1 = gh0 + 8;
     if (gh0 < n_heads) {
         const float m0 = s_m[m_off_o + grp];
-        const float sink0 = attn_sink ? attn_sink[gh0] : -1e30f;
-        const float m_fin0 = fmaxf(m0, sink0);
-        const float alpha0 = (m0 > -1e29f) ? expf(m0 - m_fin0) : 0.0f;
-        const float l0 = s_l[m_off_o + grp] * alpha0 + (attn_sink ? expf(sink0 - m_fin0) : 0.0f);
+        const float l0_raw = s_l[m_off_o + grp];
+        const float sink0 = attn_sink ? attn_sink[gh0] : -INFINITY;
+        const float m_fin0 = (l0_raw > 0.0f) ? fmaxf(m0, sink0) : sink0;
+        const float alpha0 = (l0_raw > 0.0f && m_fin0 > -INFINITY) ? expf(m0 - m_fin0) : 0.0f;
+        const float sink_e0 = (attn_sink && sink0 > -INFINITY && m_fin0 > -INFINITY) ? expf(sink0 - m_fin0) : 0.0f;
+        const float l0 = l0_raw * alpha0 + sink_e0;
         const float sc0 = (l0 > 0.0f) ? (alpha0 / l0) : 0.0f;
         __nv_bfloat16* op0 = out + (static_cast<size_t>(s) * n_heads + gh0) * D;
         #pragma unroll
@@ -1305,10 +1363,12 @@ __global__ void csa2_sparse_attn_prefill_tc_kernel(
     }
     if (gh1 < n_heads) {
         const float m1 = s_m[m_off_o + grp + 8];
-        const float sink1 = attn_sink ? attn_sink[gh1] : -1e30f;
-        const float m_fin1 = fmaxf(m1, sink1);
-        const float alpha1 = (m1 > -1e29f) ? expf(m1 - m_fin1) : 0.0f;
-        const float l1 = s_l[m_off_o + grp + 8] * alpha1 + (attn_sink ? expf(sink1 - m_fin1) : 0.0f);
+        const float l1_raw = s_l[m_off_o + grp + 8];
+        const float sink1 = attn_sink ? attn_sink[gh1] : -INFINITY;
+        const float m_fin1 = (l1_raw > 0.0f) ? fmaxf(m1, sink1) : sink1;
+        const float alpha1 = (l1_raw > 0.0f && m_fin1 > -INFINITY) ? expf(m1 - m_fin1) : 0.0f;
+        const float sink_e1 = (attn_sink && sink1 > -INFINITY && m_fin1 > -INFINITY) ? expf(sink1 - m_fin1) : 0.0f;
+        const float l1 = l1_raw * alpha1 + sink_e1;
         const float sc1 = (l1 > 0.0f) ? (alpha1 / l1) : 0.0f;
         __nv_bfloat16* op1 = out + (static_cast<size_t>(s) * n_heads + gh1) * D;
         #pragma unroll
@@ -1439,7 +1499,7 @@ __global__ void csa2_indexer_scores_tc_kernel(
     int comp_len,
     int n_local_heads,
     float head_weight_scale) {
-    constexpr int BM = 32, BN = 64, D = 128;
+    constexpr int BM = 32, BN = 64, D = 128, D_STR = 136;
     const int tid = threadIdx.x;
     const int wid = tid >> 5;
     const int lane = tid & 31;
@@ -1450,8 +1510,8 @@ __global__ void csa2_indexer_scores_tc_kernel(
     const int tb = blockIdx.x * BN;
     const int sb = blockIdx.y * BM;
 
-    __shared__ __align__(16) __nv_bfloat16 s_k[BN][D];
-    __shared__ __align__(16) __nv_bfloat16 s_q[BM][D];
+    __shared__ __align__(16) __nv_bfloat16 s_k[BN][D_STR];
+    __shared__ __align__(16) __nv_bfloat16 s_q[BM][D_STR];
 
     // Load K[tb..tb+63, 0..127] once (64 * 128 = 8192 BF16 = 1024 uint4 -> 4 per thread)
     for (int i = tid; i < 1024; i += 256) {
@@ -1538,8 +1598,14 @@ void launch_csa2_sparse_attn(
     int total_topk,
     float softmax_scale,
     cudaStream_t stream) {
+    if (seqlen <= 0 || n_heads <= 0) return;
+    if (head_dim <= 0 || head_dim > 512) {
+        throw std::invalid_argument("launch_csa2_sparse_attn: unsupported head_dim=" + std::to_string(head_dim) + " (must be in [1, 512])");
+    }
     if (head_dim == 512) {
-        if (seqlen >= 16 && total_topk >= 16) {
+        const bool q_aligned16 = ((reinterpret_cast<uintptr_t>(q) & 15u) == 0u) &&
+                                 (!sw_kv || ((reinterpret_cast<uintptr_t>(sw_kv) & 15u) == 0u));
+        if (q_aligned16 && seqlen >= 16 && total_topk >= 16) {
             static bool smem_ok = []() {
                 cudaError_t err = cudaFuncSetAttribute(
                     csa2_sparse_attn_prefill_tc_kernel,
@@ -1552,45 +1618,65 @@ void launch_csa2_sparse_attn(
                 return true;
             }();
             if (smem_ok) {
-                dim3 grid((n_heads + 31) / 32, seqlen);
-                csa2_sparse_attn_prefill_tc_kernel<<<grid, 512, kCsa2PrefillDynSmemBytes, stream>>>(
-                    q, sw_kv, comp_kv_fp4, comp_kv_scale, attn_sink, topk_idxs, out,
-                    seqlen, n_heads, sw_len, comp_len, total_topk, softmax_scale);
+                for (int s0 = 0; s0 < seqlen; s0 += 65535) {
+                    int cs = std::min(seqlen - s0, 65535);
+                    dim3 grid((n_heads + 31) / 32, cs);
+                    csa2_sparse_attn_prefill_tc_kernel<<<grid, 512, kCsa2PrefillDynSmemBytes, stream>>>(
+                        q + static_cast<size_t>(s0) * n_heads * 512,
+                        sw_kv, comp_kv_fp4, comp_kv_scale, attn_sink,
+                        topk_idxs ? (topk_idxs + static_cast<size_t>(s0) * total_topk) : nullptr,
+                        out + static_cast<size_t>(s0) * n_heads * 512,
+                        cs, n_heads, sw_len, comp_len, total_topk, softmax_scale);
+                    SPARK_KERNEL_CHECK();
+                }
                 return;
             }
         }
         int split_k = (total_topk >= 128)
                           ? ((seqlen <= 2) ? 16 : (seqlen <= 4) ? 8 : (seqlen <= 15) ? 4 : 1)
                           : 1;
-        float* partial_o = nullptr;
-        float* partial_ml = nullptr;
-        if (split_k > 1) {
-            if (!g_splitk_scratch.acquire(static_cast<size_t>(seqlen) * n_heads * split_k, 512,
-                                          stream, partial_o, partial_ml)) {
-                split_k = 1;
+        split_k = std::min(std::max(split_k, 1), 32);
+        for (int s0 = 0; s0 < seqlen; s0 += 65535) {
+            int cs = std::min(seqlen - s0, 65535);
+            int cur_sk = split_k;
+            float* partial_o = nullptr;
+            float* partial_ml = nullptr;
+            if (cur_sk > 1) {
+                if (!g_splitk_scratch.acquire(static_cast<size_t>(cs) * n_heads * cur_sk, 512,
+                                              stream, partial_o, partial_ml)) {
+                    cur_sk = 1;
+                }
             }
-        }
-        dim3 grid((n_heads + 7) / 8, seqlen, split_k);
-        csa2_sparse_attn_splitk_kernel<512><<<grid, 256, 0, stream>>>(
-            q, sw_kv, comp_kv_fp4, comp_kv_scale, attn_sink, topk_idxs, out,
-            partial_o, partial_ml,
-            seqlen, n_heads, sw_len, comp_len, total_topk, split_k, softmax_scale);
-        if (split_k > 1) {
-            dim3 rgrid(n_heads, seqlen);
-            csa2_splitk_reduce_kernel<512><<<rgrid, 256, 0, stream>>>(
+            const __nv_bfloat16* qc = q + static_cast<size_t>(s0) * n_heads * 512;
+            const int32_t* idxs_c = topk_idxs ? (topk_idxs + static_cast<size_t>(s0) * total_topk) : nullptr;
+            __nv_bfloat16* oc = out + static_cast<size_t>(s0) * n_heads * 512;
+            dim3 grid((n_heads + 7) / 8, cs, cur_sk);
+            csa2_sparse_attn_splitk_kernel<512><<<grid, 256, 0, stream>>>(
+                qc, sw_kv, comp_kv_fp4, comp_kv_scale, attn_sink, idxs_c, oc,
                 partial_o, partial_ml,
-                attn_sink, out, n_heads, split_k);
+                cs, n_heads, sw_len, comp_len, total_topk, cur_sk, softmax_scale);
+            SPARK_KERNEL_CHECK();
+            if (cur_sk > 1) {
+                dim3 rgrid(n_heads, cs);
+                csa2_splitk_reduce_kernel<512><<<rgrid, 256, 0, stream>>>(
+                    partial_o, partial_ml,
+                    attn_sink, oc, n_heads, cur_sk);
+                SPARK_KERNEL_CHECK();
+            }
         }
         return;
     }
-    if (seqlen <= 0 || n_heads <= 0) return;
-    if (head_dim <= 0 || head_dim > 512) {
-        throw std::invalid_argument("launch_csa2_sparse_attn: unsupported head_dim=" + std::to_string(head_dim) + " (must be in [1, 512])");
+    for (int s0 = 0; s0 < seqlen; s0 += 65535) {
+        int cs = std::min(seqlen - s0, 65535);
+        dim3 grid(n_heads, cs);
+        csa2_sparse_attn_generic_kernel<<<grid, 256, 0, stream>>>(
+            q + static_cast<size_t>(s0) * n_heads * head_dim,
+            sw_kv, comp_kv_fp4, comp_kv_scale, attn_sink,
+            topk_idxs ? (topk_idxs + static_cast<size_t>(s0) * total_topk) : nullptr,
+            out + static_cast<size_t>(s0) * n_heads * head_dim,
+            cs, n_heads, head_dim, sw_len, comp_len, total_topk, softmax_scale);
+        SPARK_KERNEL_CHECK();
     }
-    dim3 grid(n_heads, seqlen);
-    csa2_sparse_attn_generic_kernel<<<grid, 256, 0, stream>>>(
-        q, sw_kv, comp_kv_fp4, comp_kv_scale, attn_sink, topk_idxs, out,
-        seqlen, n_heads, head_dim, sw_len, comp_len, total_topk, softmax_scale);
 }
 
 void launch_csa2_indexer_scores(
@@ -1605,23 +1691,43 @@ void launch_csa2_indexer_scores(
     float head_weight_scale,
     cudaStream_t stream) {
     if (seqlen <= 0 || comp_len <= 0) return;
-    if (index_head_dim == 128) {
+    const bool aligned16 = ((reinterpret_cast<uintptr_t>(q_idx) & 15u) == 0u) &&
+                           ((reinterpret_cast<uintptr_t>(k_idx) & 15u) == 0u);
+    if (index_head_dim == 128 && aligned16) {
         if (seqlen < 8) {
             dim3 grid((comp_len + 31) / 32, 1);
             csa2_indexer_scores_decode_tc_kernel<<<grid, 128, 0, stream>>>(
                 q_idx, k_idx, weights, scores_out, seqlen, comp_len, n_local_heads, head_weight_scale);
+            SPARK_KERNEL_CHECK();
             return;
         }
         if (comp_len >= 16) {
-            dim3 grid((comp_len + 63) / 64, (seqlen + 31) / 32);
-            csa2_indexer_scores_tc_kernel<<<grid, 256, 0, stream>>>(
-                q_idx, k_idx, weights, scores_out, seqlen, comp_len, n_local_heads, head_weight_scale);
+            constexpr int kMaxChunkS = 65535 * 32;
+            for (int s0 = 0; s0 < seqlen; s0 += kMaxChunkS) {
+                int cs = std::min(seqlen - s0, kMaxChunkS);
+                dim3 grid((comp_len + 63) / 64, (cs + 31) / 32);
+                csa2_indexer_scores_tc_kernel<<<grid, 256, 0, stream>>>(
+                    q_idx + static_cast<size_t>(s0) * n_local_heads * 128,
+                    k_idx,
+                    weights + static_cast<size_t>(s0) * n_local_heads,
+                    scores_out + static_cast<size_t>(s0) * comp_len,
+                    cs, comp_len, n_local_heads, head_weight_scale);
+                SPARK_KERNEL_CHECK();
+            }
             return;
         }
     }
-    dim3 grid((comp_len + 63) / 64, seqlen);
-    csa2_indexer_scores_kernel<<<grid, 64, 0, stream>>>(
-        q_idx, k_idx, weights, scores_out, seqlen, comp_len, n_local_heads, index_head_dim, head_weight_scale);
+    for (int s0 = 0; s0 < seqlen; s0 += 65535) {
+        int cs = std::min(seqlen - s0, 65535);
+        dim3 grid((comp_len + 63) / 64, cs);
+        csa2_indexer_scores_kernel<<<grid, 64, 0, stream>>>(
+            q_idx + static_cast<size_t>(s0) * n_local_heads * index_head_dim,
+            k_idx,
+            weights + static_cast<size_t>(s0) * n_local_heads,
+            scores_out + static_cast<size_t>(s0) * comp_len,
+            cs, comp_len, n_local_heads, index_head_dim, head_weight_scale);
+        SPARK_KERNEL_CHECK();
+    }
 }
 
 void launch_csa2_gpu_cand_blocks(
@@ -1634,9 +1740,13 @@ void launch_csa2_gpu_cand_blocks(
     int block_size,
     int topk_blocks,
     cudaStream_t stream) {
+    if (block_size <= 0) {
+        throw std::invalid_argument("launch_csa2_gpu_cand_blocks: block_size must be > 0");
+    }
     if (seqlen <= 0 || comp_len <= 0) return;
     csa2_gpu_cand_blocks_kernel<<<seqlen, 256, 0, stream>>>(
         scores, cand_mask_out, comp_len, start_pos, ratio, block_size, topk_blocks);
+    SPARK_KERNEL_CHECK();
 }
 
 void launch_csa2_gpu_topk_merge(
@@ -1657,6 +1767,7 @@ void launch_csa2_gpu_topk_merge(
     if (seqlen <= 0) return;
     csa2_gpu_topk_merge_kernel<<<seqlen, 256, 0, stream>>>(
         scores, cand_mask, out_idxs, start_pos, win, sw_len, sw_topk, comp_len, comp_topk, ratio, mode, sw_hist_len);
+    SPARK_KERNEL_CHECK();
 }
 
 __global__ void compressor_pool_r2_kernel(
@@ -1673,13 +1784,13 @@ __global__ void compressor_pool_r2_kernel(
     int out_g = 0;
     for (int s = 0; s < seqlen; ++s) {
         int gpos = start_pos + s;
-        int cur_slot = gpos & 7;
+        int cur_slot = gpos & 31;
         float kv_v = raw_kv[static_cast<size_t>(s) * head_dim + d];
         float sc_v = raw_sc[static_cast<size_t>(s) * head_dim + d];
         ring_kv[cur_slot * head_dim + d] = kv_v;
         ring_sc[cur_slot * head_dim + d] = sc_v;
         if ((gpos & 1) == 1) {
-            int prev_slot = (gpos - 1) & 7;
+            int prev_slot = (gpos - 1) & 31;
             float kv0 = ring_kv[prev_slot * head_dim + d];
             float sc0 = ring_sc[prev_slot * head_dim + d];
             float mx = fmaxf(sc0, sc_v);
@@ -1703,27 +1814,29 @@ __global__ void compressor_pool_r2_prefill_kernel(
     int start_pos,
     int head_dim,
     int new_groups) {
+    (void)seqlen;
     int d = blockIdx.x * blockDim.x + threadIdx.x;
-    int g = blockIdx.y;
-    if (d >= head_dim || g >= new_groups) return;
-    int s1 = ((start_pos & 1) == 1) ? (2 * g) : (2 * g + 1);
-    float kv1 = raw_kv[static_cast<size_t>(s1) * head_dim + d];
-    float sc1 = raw_sc[static_cast<size_t>(s1) * head_dim + d];
-    float kv0, sc0;
-    if (s1 > 0) {
-        kv0 = raw_kv[static_cast<size_t>(s1 - 1) * head_dim + d];
-        sc0 = raw_sc[static_cast<size_t>(s1 - 1) * head_dim + d];
-    } else {
-        int prev_slot = (start_pos - 1) & 7;
-        kv0 = ring_kv[prev_slot * head_dim + d];
-        sc0 = ring_sc[prev_slot * head_dim + d];
+    if (d >= head_dim) return;
+    for (int g = blockIdx.y; g < new_groups; g += gridDim.y) {
+        int s1 = ((start_pos & 1) == 1) ? (2 * g) : (2 * g + 1);
+        float kv1 = raw_kv[static_cast<size_t>(s1) * head_dim + d];
+        float sc1 = raw_sc[static_cast<size_t>(s1) * head_dim + d];
+        float kv0, sc0;
+        if (s1 > 0) {
+            kv0 = raw_kv[static_cast<size_t>(s1 - 1) * head_dim + d];
+            sc0 = raw_sc[static_cast<size_t>(s1 - 1) * head_dim + d];
+        } else {
+            int prev_slot = (start_pos - 1) & 31;
+            kv0 = ring_kv[prev_slot * head_dim + d];
+            sc0 = ring_sc[prev_slot * head_dim + d];
+        }
+        float mx = fmaxf(sc0, sc1);
+        float e0 = expf(sc0 - mx);
+        float e1 = expf(sc1 - mx);
+        float denom = fmaxf(e0 + e1, 1e-30f);
+        pooled_out[static_cast<size_t>(g) * head_dim + d] =
+            __float2bfloat16((e0 * kv0 + e1 * kv1) / denom);
     }
-    float mx = fmaxf(sc0, sc1);
-    float e0 = expf(sc0 - mx);
-    float e1 = expf(sc1 - mx);
-    float denom = fmaxf(e0 + e1, 1e-30f);
-    pooled_out[static_cast<size_t>(g) * head_dim + d] =
-        __float2bfloat16((e0 * kv0 + e1 * kv1) / denom);
 }
 
 __global__ void compressor_pool_r2_ring_tail_kernel(
@@ -1736,9 +1849,9 @@ __global__ void compressor_pool_r2_ring_tail_kernel(
     int head_dim) {
     int d = blockIdx.x * blockDim.x + threadIdx.x;
     if (d >= head_dim) return;
-    int s_start = (seqlen > 8) ? (seqlen - 8) : 0;
+    int s_start = (seqlen > 32) ? (seqlen - 32) : 0;
     for (int s = s_start; s < seqlen; ++s) {
-        int slot = (start_pos + s) & 7;
+        int slot = (start_pos + s) & 31;
         ring_kv[slot * head_dim + d] = raw_kv[static_cast<size_t>(s) * head_dim + d];
         ring_sc[slot * head_dim + d] = raw_sc[static_cast<size_t>(s) * head_dim + d];
     }
@@ -1758,16 +1871,19 @@ void launch_compressor_pool_r2(
     int threads = 256;
     int blocks_x = (head_dim + threads - 1) / threads;
     int new_groups = ((start_pos + seqlen) / 2) - (start_pos / 2);
-    if (seqlen > 8 && new_groups > 0 && new_groups <= 65535) {
-        dim3 grid(blocks_x, new_groups);
+    if (seqlen > 31 && new_groups > 0) {
+        dim3 grid(blocks_x, std::min(new_groups, 65535));
         compressor_pool_r2_prefill_kernel<<<grid, threads, 0, stream>>>(
             raw_kv, raw_sc, ring_kv, ring_sc, pooled_out, seqlen, start_pos, head_dim, new_groups);
+        SPARK_KERNEL_CHECK();
         compressor_pool_r2_ring_tail_kernel<<<blocks_x, threads, 0, stream>>>(
             raw_kv, raw_sc, ring_kv, ring_sc, seqlen, start_pos, head_dim);
+        SPARK_KERNEL_CHECK();
         return;
     }
     compressor_pool_r2_kernel<<<blocks_x, threads, 0, stream>>>(
         raw_kv, raw_sc, ring_kv, ring_sc, pooled_out, seqlen, start_pos, head_dim);
+    SPARK_KERNEL_CHECK();
 }
 
 void launch_engram_gate_inject(
@@ -1782,8 +1898,17 @@ void launch_engram_gate_inject(
     cudaStream_t stream,
     const uint8_t* image_mask) {
     if (seqlen <= 0 || hc_mult <= 0 || dim <= 0) return;
-    dim3 grid(hc_mult, seqlen);
-    engram_gate_inject_kernel<<<grid, 256, 0, stream>>>(x, kv, q_w, k_w, image_mask, seqlen, hc_mult, dim, eps);
+    for (int s0 = 0; s0 < seqlen; s0 += 65535) {
+        int cs = std::min(seqlen - s0, 65535);
+        dim3 grid(hc_mult, cs);
+        engram_gate_inject_kernel<<<grid, 256, 0, stream>>>(
+            x + static_cast<size_t>(s0) * hc_mult * dim,
+            kv + static_cast<size_t>(s0) * (hc_mult + 1) * dim,
+            q_w, k_w,
+            image_mask ? (image_mask + s0) : nullptr,
+            cs, hc_mult, dim, eps);
+        SPARK_KERNEL_CHECK();
+    }
 }
 
 // ============================================================================
@@ -1822,7 +1947,8 @@ __global__ void csa2_batched_sw_kv_kernel(
     if (d.seqlen == 1) {
         const int slot = d.start_pos % win_cap;
         __nv_bfloat16* dst = d.window_kv + static_cast<size_t>(slot) * head_dim;
-        if ((head_dim & 7) == 0) {
+        if ((head_dim & 7) == 0 &&
+            (((reinterpret_cast<uintptr_t>(src_kv) | reinterpret_cast<uintptr_t>(dst)) & 15u) == 0u)) {
             const int n_u4 = head_dim >> 3;
             const uint4* su4 = reinterpret_cast<const uint4*>(src_kv);
             uint4* du4 = reinterpret_cast<uint4*>(dst);
@@ -1863,31 +1989,34 @@ __global__ void csa2_batched_compressor_pool_r2_kernel(
     const float* __restrict__ raw_sc,
     const BatchCompPoolR2Desc* __restrict__ descs,
     __nv_bfloat16* __restrict__ pooled_out,
+    int num_slices,
     int head_dim) {
     const int d = blockIdx.x * blockDim.x + threadIdx.x;
     if (d >= head_dim) return;
-    const BatchCompPoolR2Desc desc = descs[blockIdx.y];
-    if (!desc.ring_kv || !desc.ring_sc || desc.seqlen <= 0) return;
+    for (int si = blockIdx.y; si < num_slices; si += gridDim.y) {
+        const BatchCompPoolR2Desc desc = descs[si];
+        if (!desc.ring_kv || !desc.ring_sc || desc.seqlen <= 0) continue;
 
-    int out_g = desc.group_off;
-    for (int s = 0; s < desc.seqlen; ++s) {
-        const int gpos = desc.start_pos + s;
-        const int cur_slot = gpos & 7;
-        const float kv_v = raw_kv[static_cast<size_t>(desc.tok_off + s) * head_dim + d];
-        const float sc_v = raw_sc[static_cast<size_t>(desc.tok_off + s) * head_dim + d];
-        desc.ring_kv[cur_slot * head_dim + d] = kv_v;
-        desc.ring_sc[cur_slot * head_dim + d] = sc_v;
-        if ((gpos & 1) == 1) {
-            const int prev_slot = (gpos - 1) & 7;
-            const float kv0 = desc.ring_kv[prev_slot * head_dim + d];
-            const float sc0 = desc.ring_sc[prev_slot * head_dim + d];
-            const float mx = fmaxf(sc0, sc_v);
-            const float e0 = expf(sc0 - mx);
-            const float e1 = expf(sc_v - mx);
-            const float denom = fmaxf(e0 + e1, 1e-30f);
-            pooled_out[static_cast<size_t>(out_g) * head_dim + d] =
-                __float2bfloat16((e0 * kv0 + e1 * kv_v) / denom);
-            ++out_g;
+        int out_g = desc.group_off;
+        for (int s = 0; s < desc.seqlen; ++s) {
+            const int gpos = desc.start_pos + s;
+            const int cur_slot = gpos & 31;
+            const float kv_v = raw_kv[static_cast<size_t>(desc.tok_off + s) * head_dim + d];
+            const float sc_v = raw_sc[static_cast<size_t>(desc.tok_off + s) * head_dim + d];
+            desc.ring_kv[cur_slot * head_dim + d] = kv_v;
+            desc.ring_sc[cur_slot * head_dim + d] = sc_v;
+            if ((gpos & 1) == 1) {
+                const int prev_slot = (gpos - 1) & 31;
+                const float kv0 = desc.ring_kv[prev_slot * head_dim + d];
+                const float sc0 = desc.ring_sc[prev_slot * head_dim + d];
+                const float mx = fmaxf(sc0, sc_v);
+                const float e0 = expf(sc0 - mx);
+                const float e1 = expf(sc_v - mx);
+                const float denom = fmaxf(e0 + e1, 1e-30f);
+                pooled_out[static_cast<size_t>(out_g) * head_dim + d] =
+                    __float2bfloat16((e0 * kv0 + e1 * kv_v) / denom);
+                ++out_g;
+            }
         }
     }
 }
@@ -1943,6 +2072,7 @@ void launch_csa2_batched_sw_kv(
     if (num_slices <= 0 || head_dim <= 0) return;
     csa2_batched_sw_kv_kernel<<<num_slices, 256, 0, stream>>>(
         kv_norm, descs, head_dim, win, win_cap);
+    SPARK_KERNEL_CHECK();
 }
 
 void launch_csa2_batched_compressor_pool_r2(
@@ -1954,9 +2084,10 @@ void launch_csa2_batched_compressor_pool_r2(
     int head_dim,
     cudaStream_t stream) {
     if (num_slices <= 0 || head_dim <= 0) return;
-    dim3 grid((head_dim + 255) / 256, num_slices);
+    dim3 grid((head_dim + 255) / 256, std::min(num_slices, 65535));
     csa2_batched_compressor_pool_r2_kernel<<<grid, 256, 0, stream>>>(
-        raw_kv, raw_sc, descs, pooled_out, head_dim);
+        raw_kv, raw_sc, descs, pooled_out, num_slices, head_dim);
+    SPARK_KERNEL_CHECK();
 }
 
 void launch_csa2_batched_pack_scatter_kv(
@@ -1970,6 +2101,7 @@ void launch_csa2_batched_pack_scatter_kv(
     if (total_new_groups <= 0 || head_dim < 16) return;
     csa2_batched_pack_scatter_kv_kernel<<<total_new_groups, 256, 0, stream>>>(
         kv_in, idx_k_in, descs, head_dim, index_head_dim);
+    SPARK_KERNEL_CHECK();
 }
 
 void launch_csa2_batched_topk_merge(
@@ -1980,6 +2112,7 @@ void launch_csa2_batched_topk_merge(
     cudaStream_t stream) {
     if (total_tokens <= 0) return;
     csa2_batched_topk_merge_kernel<<<total_tokens, 256, 0, stream>>>(descs, win, ratio);
+    SPARK_KERNEL_CHECK();
 }
 
 void launch_csa2_batched_sparse_attn(
@@ -1998,31 +2131,47 @@ void launch_csa2_batched_sparse_attn(
         int split_k = (max_total_topk >= 128)
                           ? ((total_tokens <= 2) ? 16 : (total_tokens <= 4) ? 8 : (total_tokens <= 16) ? 4 : 2)
                           : 1;
-        float* partial_o = nullptr;
-        float* partial_ml = nullptr;
-        if (split_k > 1) {
-            if (!g_splitk_scratch.acquire(static_cast<size_t>(total_tokens) * n_heads * split_k, 512,
-                                          stream, partial_o, partial_ml)) {
-                split_k = 1;
+        split_k = std::min(std::max(split_k, 1), 32);
+        for (int s0 = 0; s0 < total_tokens; s0 += 65535) {
+            int cs = std::min(total_tokens - s0, 65535);
+            int cur_sk = split_k;
+            float* partial_o = nullptr;
+            float* partial_ml = nullptr;
+            if (cur_sk > 1) {
+                if (!g_splitk_scratch.acquire(static_cast<size_t>(cs) * n_heads * cur_sk, 512,
+                                              stream, partial_o, partial_ml)) {
+                    cur_sk = 1;
+                }
             }
-        }
-        dim3 grid((n_heads + 7) / 8, total_tokens, split_k);
-        csa2_batched_sparse_attn_splitk_kernel<512><<<grid, 256, 0, stream>>>(
-            q, descs, attn_sink, out, partial_o, partial_ml,
-            n_heads, split_k, softmax_scale);
-        if (split_k > 1) {
-            dim3 rgrid(n_heads, total_tokens);
-            csa2_splitk_reduce_kernel<512><<<rgrid, 256, 0, stream>>>(
-                partial_o, partial_ml, attn_sink, out, n_heads, split_k);
+            const __nv_bfloat16* qc = q + static_cast<size_t>(s0) * n_heads * 512;
+            __nv_bfloat16* oc = out + static_cast<size_t>(s0) * n_heads * 512;
+            dim3 grid((n_heads + 7) / 8, cs, cur_sk);
+            csa2_batched_sparse_attn_splitk_kernel<512><<<grid, 256, 0, stream>>>(
+                qc, descs + s0, attn_sink, oc, partial_o, partial_ml,
+                n_heads, cur_sk, softmax_scale);
+            SPARK_KERNEL_CHECK();
+            if (cur_sk > 1) {
+                dim3 rgrid(n_heads, cs);
+                csa2_splitk_reduce_kernel<512><<<rgrid, 256, 0, stream>>>(
+                    partial_o, partial_ml, attn_sink, oc, n_heads, cur_sk);
+                SPARK_KERNEL_CHECK();
+            }
         }
         return;
     }
     if (head_dim <= 0 || head_dim > 512) {
         throw std::invalid_argument("launch_csa2_batched_sparse_attn: unsupported head_dim=" + std::to_string(head_dim));
     }
-    dim3 grid(n_heads, total_tokens);
-    csa2_batched_sparse_attn_generic_kernel<<<grid, 256, 0, stream>>>(
-        q, descs, attn_sink, out, n_heads, head_dim, softmax_scale);
+    for (int s0 = 0; s0 < total_tokens; s0 += 65535) {
+        int cs = std::min(total_tokens - s0, 65535);
+        dim3 grid(n_heads, cs);
+        csa2_batched_sparse_attn_generic_kernel<<<grid, 256, 0, stream>>>(
+            q + static_cast<size_t>(s0) * n_heads * head_dim,
+            descs + s0, attn_sink,
+            out + static_cast<size_t>(s0) * n_heads * head_dim,
+            n_heads, head_dim, softmax_scale);
+        SPARK_KERNEL_CHECK();
+    }
 }
 
 }  // namespace kernels

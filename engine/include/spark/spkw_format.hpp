@@ -21,8 +21,10 @@ struct MappedTensor {
     uint32_t flags = 0;
     const void* data = nullptr;    // Device pointer (single-slab GPU stream) or host mmap pointer
     size_t data_bytes = 0;
+    size_t data_cap_bytes = 0;     // Allocated GPU slab capacity for zero-overhead in-place .spko fusion
     const void* scale = nullptr;
     size_t scale_bytes = 0;
+    size_t scale_cap_bytes = 0;
     const void* aux = nullptr;
     size_t aux_bytes = 0;
 };
@@ -46,8 +48,11 @@ public:
     void load_extra_spkw(const std::string& path, bool cuda_register = true);
 
     // Apply a .spko abliteration overlay in-place in tensor map (zero runtime overhead!).
-    // When parallel_mode == TP_EP_2X, full-width wo_b overlays are automatically column-sliced for this rank.
-    void apply_overlay(const std::string& spko_path, bool cuda_register = true);
+    // Enforces hard finite kl_divergence <= 0.02 in meta_json unless allow_unverified_kl=true.
+    // Overwrites primary GPU slab slices in-place when capacity permits so resident memory does not grow.
+    void apply_overlay(const std::string& spko_path,
+                       bool cuda_register = true,
+                       bool allow_unverified_kl = false);
 
     const ModelConfig& config() const { return config_; }
     uint32_t world_size() const { return header_.world_size; }
@@ -70,13 +75,11 @@ private:
     void* mapped_ = nullptr;
     size_t file_size_ = 0;
     size_t resident_bytes_ = 0;
-    bool cuda_registered_ = false;
 
     // Optional overlay backing buffers (either direct mmap or owned GPU/host buffers)
     int overlay_fd_ = -1;
     void* overlay_mapped_ = nullptr;
     size_t overlay_file_size_ = 0;
-    bool overlay_cuda_registered_ = false;
     std::vector<GpuBuffer> owned_cuda_buffers_;
     std::vector<std::unique_ptr<uint8_t[]>> owned_host_buffers_;
 

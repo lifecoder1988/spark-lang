@@ -9,11 +9,16 @@
 #include "spark/kernels_elem.cuh"
 #include <arpa/inet.h>
 #include <infiniband/verbs.h>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
+
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
 
 #include <algorithm>
 #include <cerrno>
@@ -55,7 +60,59 @@ struct RailListMsg {
     uint32_t n_rails;
     uint8_t  gids[MAX_RDMA_RAILS][16];
 };
+
+struct RailPairWire {
+    uint8_t peer_rail;
+    uint8_t local_rail;
+};
+
+struct RailPlanMsg {
+    uint32_t n_pairs;
+    RailPairWire pairs[MAX_PEER_RAILS];
+};
 #pragma pack(pop)
+
+struct UniqueFd {
+    int fd = -1;
+    UniqueFd() = default;
+    explicit UniqueFd(int f) : fd(f) {}
+    UniqueFd(const UniqueFd&) = delete;
+    UniqueFd& operator=(const UniqueFd&) = delete;
+    UniqueFd(UniqueFd&& o) noexcept : fd(o.fd) { o.fd = -1; }
+    UniqueFd& operator=(UniqueFd&& o) noexcept {
+        if (this != &o) {
+            reset();
+            fd = o.fd;
+            o.fd = -1;
+        }
+        return *this;
+    }
+    ~UniqueFd() { reset(); }
+    void reset(int nfd = -1) noexcept {
+        if (fd >= 0) ::close(fd);
+        fd = nfd;
+    }
+    int release() noexcept {
+        int t = fd;
+        fd = -1;
+        return t;
+    }
+};
+
+void resolve_ipv4_endpoint(const std::string& host, int port, sockaddr_in& out_addr) {
+    struct addrinfo hints{};
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    struct addrinfo* res = nullptr;
+    std::string port_str = std::to_string(port);
+    int rc = ::getaddrinfo(host.c_str(), port_str.c_str(), &hints, &res);
+    if (rc != 0 || !res) {
+        throw std::runtime_error("RDMA bootstrap failed to resolve IPv4 peer '" + host + ":" + port_str +
+                                 "': " + ::gai_strerror(rc));
+    }
+    std::memcpy(&out_addr, res->ai_addr, sizeof(sockaddr_in));
+    ::freeaddrinfo(res);
+}
 
 void set_ctrl_sock_opts(int fd) {
     int one = 1;
@@ -112,21 +169,43 @@ void recv_exact(int fd, void* p, size_t n) {
     }
 }
 
-// Zero-spin infinite-wait control-plane recv using poll() (no RDMA CQ polling, no 15s timeout).
+// Bounded-wait control-plane recv using poll() configured via RuntimeConfig::global().ctrl_timeout_sec.
 void recv_ctrl_blocking(int fd, void* p, size_t n) {
+    if (n == 0) return;
     uint8_t* b = static_cast<uint8_t*>(p);
     size_t off = 0;
+    const int cfg_sec = RuntimeConfig::global().ctrl_timeout_sec;
+    const int64_t first_byte_ms = (cfg_sec > 0)
+        ? std::clamp<int64_t>(static_cast<int64_t>(cfg_sec) * 1000LL, 15000LL, 86400000LL)
+        : -1LL;
+    auto phase_deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(first_byte_ms > 0 ? first_byte_ms : 0);
     while (off < n) {
+        int timeout_ms = -1;
+        if (cfg_sec > 0) {
+            auto now = std::chrono::steady_clock::now();
+            auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(phase_deadline - now).count();
+            if (rem <= 0) {
+                throw std::runtime_error("RDMA ctrl poll timed out");
+            }
+            timeout_ms = static_cast<int>(std::min<int64_t>(rem, 86400000LL));
+        }
         struct pollfd pfd{};
         pfd.fd = fd;
         pfd.events = POLLIN;
-        int pr = ::poll(&pfd, 1, -1);
+        int pr = ::poll(&pfd, 1, timeout_ms);
         if (pr < 0) {
             if (errno == EINTR) continue;
             throw std::runtime_error("RDMA ctrl poll failed");
         }
+        if (pr == 0) {
+            throw std::runtime_error("RDMA ctrl poll timed out");
+        }
         if (pfd.revents & (POLLERR | POLLNVAL)) {
             throw std::runtime_error("RDMA ctrl socket error");
+        }
+        if ((pfd.revents & POLLHUP) && !(pfd.revents & POLLIN)) {
+            throw std::runtime_error("RDMA ctrl peer disconnected (POLLHUP)");
         }
         ssize_t r = ::recv(fd, b + off, n - off, 0);
         if (r < 0) {
@@ -135,6 +214,9 @@ void recv_ctrl_blocking(int fd, void* p, size_t n) {
         }
         if (r == 0) throw std::runtime_error("RDMA ctrl peer disconnected");
         off += static_cast<size_t>(r);
+        if (cfg_sec > 0 && off < n) {
+            phase_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(15000);
+        }
     }
 }
 
@@ -172,7 +254,7 @@ inline uint16_t f32_to_bf16(float f) {
 int select_roce_v2_gid(ibv_context* ctx, const std::string& hca_name, uint8_t port_num, int gid_tbl_len, ibv_gid& out_gid) {
     int fallback_v2 = -1;
     ibv_gid fallback_gid{};
-    int max_idx = std::max(32, gid_tbl_len);
+    int max_idx = std::min(256, gid_tbl_len);
     for (int idx = 0; idx < max_idx; ++idx) {
         ibv_gid g{};
         if (ibv_query_gid(ctx, port_num, idx, &g) != 0) continue;
@@ -417,7 +499,9 @@ public:
             ensure_send_idle(q0);
             ensure_send_idle(q1);
             ensure_slot_idle(q0, q0.recv_slot);
+            ensure_slot_idle(q0, q0.recv_slot ^ 1u);
             ensure_slot_idle(q1, q1.recv_slot);
+            ensure_slot_idle(q1, q1.recv_slot ^ 1u);
             const uint8_t* src_b = static_cast<const uint8_t*>(send_src);
             uint8_t* dst_b = static_cast<uint8_t*>(recv_dst);
 
@@ -457,7 +541,7 @@ public:
 
             bool s0 = false, r0 = false, s1 = false, r1 = false;
             auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
-            auto poll_one = [](ibv_cq* cq, bool& flag, const char* tag) {
+            auto poll_one = [peer](ibv_cq* cq, bool& flag, bool is_recv, size_t expected_len, const char* tag) {
                 if (flag) return;
                 ibv_wc wc{};
                 int n = ibv_poll_cq(cq, 1, &wc);
@@ -467,14 +551,22 @@ public:
                         throw std::runtime_error(std::string("RDMA WC error (") + tag + "): " +
                                                  ibv_wc_status_str(wc.status));
                     }
+                    if (is_recv) {
+                        uint32_t peer_bytes = ntohl(wc.imm_data);
+                        if (peer_bytes != static_cast<uint32_t>(expected_len)) {
+                            throw std::runtime_error("Dual-rail RDMA size mismatch with peer " + std::to_string(peer) +
+                                                     " (" + tag + "): expected " + std::to_string(expected_len) +
+                                                     "B, got " + std::to_string(peer_bytes) + "B");
+                        }
+                    }
                     flag = true;
                 }
             };
             while (!s0 || !r0 || !s1 || !r1) {
-                poll_one(q0.send_cq, s0, "r0-send");
-                poll_one(q0.recv_cq, r0, "r0-recv");
-                poll_one(q1.send_cq, s1, "r1-send");
-                poll_one(q1.recv_cq, r1, "r1-recv");
+                poll_one(q0.send_cq, s0, false, b0, "r0-send");
+                poll_one(q0.recv_cq, r0, true,  b0, "r0-recv");
+                poll_one(q1.send_cq, s1, false, b1, "r1-send");
+                poll_one(q1.recv_cq, r1, true,  b1, "r1-recv");
                 if ((!s0 || !r0 || !s1 || !r1) && std::chrono::steady_clock::now() > deadline) {
                     throw std::runtime_error("Dual-rail RDMA exchange timeout with peer " + std::to_string(peer));
                 }
@@ -493,6 +585,7 @@ public:
         PeerRailQp& pq = pc.rails[0];
         ensure_send_idle(pq);
         ensure_slot_idle(pq, pq.recv_slot);
+        ensure_slot_idle(pq, pq.recv_slot ^ 1u);
         std::memcpy(pq.send_buf, send_src, bytes);
 
         ibv_recv_wr rwr{};
@@ -570,18 +663,25 @@ public:
             }
             return;
         }
-        if (stage_local_.size() < count) stage_local_.resize(count);
-        if (stage_peer_.size() < count) stage_peer_.resize(count);
-        std::memcpy(stage_local_.data(), buf, count * sizeof(float));
+        const size_t total_elems = static_cast<size_t>(world_size_) * count;
+        if (stage_peer_.size() < total_elems) stage_peer_.resize(total_elems);
+        float* my_slice = stage_peer_.data() + static_cast<size_t>(rank_) * count;
+        std::memcpy(my_slice, buf, count * sizeof(float));
         for (int p = 0; p < world_size_; ++p) {
             if (p == rank_) continue;
-            rdma_exchange(p, stage_local_.data(), stage_peer_.data(), count * sizeof(float));
-            for (size_t i = 0; i < count; ++i) buf[i] += stage_peer_[i];
+            rdma_exchange(p, my_slice, stage_peer_.data() + static_cast<size_t>(p) * count, count * sizeof(float));
+        }
+        // Accumulate in deterministic canonical rank order (0 .. world_size_ - 1)
+        std::memcpy(buf, stage_peer_.data(), count * sizeof(float));
+        for (int p = 1; p < world_size_; ++p) {
+            const float* src = stage_peer_.data() + static_cast<size_t>(p) * count;
+            for (size_t i = 0; i < count; ++i) buf[i] += src[i];
         }
     }
 
     size_t rdma_exchange_inplace(PeerRailQp& pq, int peer, size_t bytes) {
         ensure_slot_idle(pq, pq.recv_slot);
+        ensure_slot_idle(pq, pq.recv_slot ^ 1u);
         const size_t slot_off = static_cast<size_t>(pq.recv_slot) * RDMA_STAGE_BYTES;
         ibv_recv_wr rwr{};
         ibv_recv_wr* bad_rwr = nullptr;
@@ -660,7 +760,9 @@ public:
         out_slot_lo = q_lo.recv_slot;
         out_slot_hi = q_hi.recv_slot;
         ensure_slot_idle(q_lo, out_slot_lo);
+        ensure_slot_idle(q_lo, out_slot_lo ^ 1u);
         ensure_slot_idle(q_hi, out_slot_hi);
+        ensure_slot_idle(q_hi, out_slot_hi ^ 1u);
         out_off_lo = static_cast<size_t>(out_slot_lo) * RDMA_STAGE_BYTES;
         out_off_hi = static_cast<size_t>(out_slot_hi) * RDMA_STAGE_BYTES;
 
@@ -742,8 +844,10 @@ public:
         PeerRailQp& hi0 = pc_hi.rails[0]; PeerRailQp& hi1 = pc_hi.rails[1];
         s_lo0 = lo0.recv_slot; s_lo1 = lo1.recv_slot;
         s_hi0 = hi0.recv_slot; s_hi1 = hi1.recv_slot;
-        ensure_slot_idle(lo0, s_lo0); ensure_slot_idle(lo1, s_lo1);
-        ensure_slot_idle(hi0, s_hi0); ensure_slot_idle(hi1, s_hi1);
+        ensure_slot_idle(lo0, s_lo0); ensure_slot_idle(lo0, s_lo0 ^ 1u);
+        ensure_slot_idle(lo1, s_lo1); ensure_slot_idle(lo1, s_lo1 ^ 1u);
+        ensure_slot_idle(hi0, s_hi0); ensure_slot_idle(hi0, s_hi0 ^ 1u);
+        ensure_slot_idle(hi1, s_hi1); ensure_slot_idle(hi1, s_hi1 ^ 1u);
         o_lo0 = static_cast<size_t>(s_lo0) * RDMA_STAGE_BYTES;
         o_lo1 = static_cast<size_t>(s_lo1) * RDMA_STAGE_BYTES;
         o_hi0 = static_cast<size_t>(s_hi0) * RDMA_STAGE_BYTES;
@@ -777,6 +881,7 @@ public:
             lo0.send_cq, lo0.recv_cq, lo1.send_cq, lo1.recv_cq,
             hi0.send_cq, hi0.recv_cq, hi1.send_cq, hi1.recv_cq
         };
+        const size_t expected_recv[8] = {0, b0, 0, b1, 0, b0, 0, b1};
         auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
         uint32_t spins = 0;
         int rem = 8;
@@ -788,6 +893,14 @@ public:
                 if (n < 0) throw std::runtime_error("4-rail ibv_poll_cq error");
                 if (n == 1) {
                     if (wc.status != IBV_WC_SUCCESS) throw std::runtime_error("4-rail RDMA WC error");
+                    if ((k & 1) != 0) {
+                        uint32_t peer_bytes = ntohl(wc.imm_data);
+                        if (peer_bytes != static_cast<uint32_t>(expected_recv[k])) {
+                            throw std::runtime_error("4-rail 3-node RDMA size mismatch: expected " +
+                                                     std::to_string(expected_recv[k]) + "B, got " +
+                                                     std::to_string(peer_bytes) + "B");
+                        }
+                    }
                     done[k] = true;
                     --rem;
                 }
@@ -825,7 +938,9 @@ public:
                 SPARK_CUDA_CHECK(cudaMemcpyAsync(q1.send_buf, reinterpret_cast<const uint8_t*>(buf) + b0, b1, cudaMemcpyDeviceToHost, stream));
                 SPARK_CUDA_CHECK(cudaStreamSynchronize(stream));
                 ensure_slot_idle(q0, q0.recv_slot);
+                ensure_slot_idle(q0, q0.recv_slot ^ 1u);
                 ensure_slot_idle(q1, q1.recv_slot);
+                ensure_slot_idle(q1, q1.recv_slot ^ 1u);
 
                 auto post_rail = [&](PeerRailQp& pq, int r_idx, size_t len) {
                     ibv_recv_wr rwr{}; ibv_recv_wr* bad_r = nullptr;
@@ -850,20 +965,28 @@ public:
 
                 bool s0 = false, r0 = false, s1 = false, r1 = false;
                 auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
-                auto poll_one = [](ibv_cq* cq, bool& flag) {
+                auto poll_one = [](ibv_cq* cq, bool& flag, bool is_recv, size_t expected_len) {
                     if (flag) return;
                     ibv_wc wc{};
                     int n = ibv_poll_cq(cq, 1, &wc);
                     if (n < 0) throw std::runtime_error("ibv_poll_cq error");
                     if (n == 1) {
                         if (wc.status != IBV_WC_SUCCESS) throw std::runtime_error("RDMA WC error");
+                        if (is_recv) {
+                            uint32_t peer_bytes = ntohl(wc.imm_data);
+                            if (peer_bytes != static_cast<uint32_t>(expected_len)) {
+                                throw std::runtime_error("Dual-rail FP32 RDMA size mismatch: expected " +
+                                                         std::to_string(expected_len) + "B, got " +
+                                                         std::to_string(peer_bytes) + "B");
+                            }
+                        }
                         flag = true;
                     }
                 };
                 uint32_t spins = 0;
                 while (!s0 || !r0 || !s1 || !r1) {
-                    poll_one(q0.send_cq, s0); poll_one(q0.recv_cq, r0);
-                    poll_one(q1.send_cq, s1); poll_one(q1.recv_cq, r1);
+                    poll_one(q0.send_cq, s0, false, b0); poll_one(q0.recv_cq, r0, true, b0);
+                    poll_one(q1.send_cq, s1, false, b1); poll_one(q1.recv_cq, r1, true, b1);
                     if ((!s0 || !r0 || !s1 || !r1) && ((++spins & 4095u) == 0u) && std::chrono::steady_clock::now() > deadline) {
                         throw std::runtime_error("Dual-rail RDMA timeout");
                     }
@@ -956,8 +1079,29 @@ public:
                         c1, rank_, stream);
                     mark_slot_busy(lo0, s_lo0, stream); mark_slot_busy(lo1, s_lo1, stream);
                     mark_slot_busy(hi0, s_hi0, stream); mark_slot_busy(hi1, s_hi1, stream);
-                    return;
+                } else {
+                    float* __restrict__ d0 = reinterpret_cast<float*>(lo0.send_buf);
+                    const float* __restrict__ a0 = reinterpret_cast<const float*>(lo0.recv_buf + o_lo0);
+                    const float* __restrict__ pb0 = reinterpret_cast<const float*>(hi0.recv_buf + o_hi0);
+                    for (size_t i = 0; i < c0; ++i) {
+                        if (rank_ == 0) d0[i] = (d0[i] + a0[i]) + pb0[i];
+                        else if (rank_ == 1) d0[i] = (a0[i] + d0[i]) + pb0[i];
+                        else d0[i] = (a0[i] + pb0[i]) + d0[i];
+                    }
+                    float* __restrict__ d1 = reinterpret_cast<float*>(lo1.send_buf);
+                    const float* __restrict__ a1 = reinterpret_cast<const float*>(lo1.recv_buf + o_lo1);
+                    const float* __restrict__ pb1 = reinterpret_cast<const float*>(hi1.recv_buf + o_hi1);
+                    for (size_t i = 0; i < c1; ++i) {
+                        if (rank_ == 0) d1[i] = (d1[i] + a1[i]) + pb1[i];
+                        else if (rank_ == 1) d1[i] = (a1[i] + d1[i]) + pb1[i];
+                        else d1[i] = (a1[i] + pb1[i]) + d1[i];
+                    }
+                    SPARK_CUDA_CHECK(cudaMemcpyAsync(buf, lo0.send_buf, b0, cudaMemcpyHostToDevice, stream));
+                    SPARK_CUDA_CHECK(cudaMemcpyAsync(reinterpret_cast<uint8_t*>(buf) + b0, lo1.send_buf, b1, cudaMemcpyHostToDevice, stream));
+                    mark_send_busy(lo0, stream);
+                    mark_send_busy(lo1, stream);
                 }
+                return;
             }
             PeerRailQp& q_lo = pc_lo.rails[0];
             PeerRailQp& q_hi = pc_hi.rails[0];
@@ -1043,7 +1187,9 @@ public:
                 SPARK_CUDA_CHECK(cudaMemcpyAsync(q1.send_buf, reinterpret_cast<const uint8_t*>(buf) + b0, b1, cudaMemcpyDeviceToHost, stream));
                 SPARK_CUDA_CHECK(cudaStreamSynchronize(stream));
                 ensure_slot_idle(q0, q0.recv_slot);
+                ensure_slot_idle(q0, q0.recv_slot ^ 1u);
                 ensure_slot_idle(q1, q1.recv_slot);
+                ensure_slot_idle(q1, q1.recv_slot ^ 1u);
 
                 auto post_rail = [&](PeerRailQp& pq, int r_idx, size_t len) {
                     ibv_recv_wr rwr{}; ibv_recv_wr* bad_r = nullptr;
@@ -1068,20 +1214,28 @@ public:
 
                 bool s0 = false, r0 = false, s1 = false, r1 = false;
                 auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
-                auto poll_one = [](ibv_cq* cq, bool& flag) {
+                auto poll_one = [](ibv_cq* cq, bool& flag, bool is_recv, size_t expected_len) {
                     if (flag) return;
                     ibv_wc wc{};
                     int n = ibv_poll_cq(cq, 1, &wc);
                     if (n < 0) throw std::runtime_error("ibv_poll_cq error");
                     if (n == 1) {
                         if (wc.status != IBV_WC_SUCCESS) throw std::runtime_error("RDMA WC error");
+                        if (is_recv) {
+                            uint32_t peer_bytes = ntohl(wc.imm_data);
+                            if (peer_bytes != static_cast<uint32_t>(expected_len)) {
+                                throw std::runtime_error("Dual-rail BF16 RDMA size mismatch: expected " +
+                                                         std::to_string(expected_len) + "B, got " +
+                                                         std::to_string(peer_bytes) + "B");
+                            }
+                        }
                         flag = true;
                     }
                 };
                 uint32_t spins = 0;
                 while (!s0 || !r0 || !s1 || !r1) {
-                    poll_one(q0.send_cq, s0); poll_one(q0.recv_cq, r0);
-                    poll_one(q1.send_cq, s1); poll_one(q1.recv_cq, r1);
+                    poll_one(q0.send_cq, s0, false, b0); poll_one(q0.recv_cq, r0, true, b0);
+                    poll_one(q1.send_cq, s1, false, b1); poll_one(q1.recv_cq, r1, true, b1);
                     if ((!s0 || !r0 || !s1 || !r1) && ((++spins & 4095u) == 0u) && std::chrono::steady_clock::now() > deadline) {
                         throw std::runtime_error("Dual-rail BF16 RDMA timeout");
                     }
@@ -1171,8 +1325,29 @@ public:
                         c1, rank_, stream);
                     mark_slot_busy(lo0, s_lo0, stream); mark_slot_busy(lo1, s_lo1, stream);
                     mark_slot_busy(hi0, s_hi0, stream); mark_slot_busy(hi1, s_hi1, stream);
-                    return;
+                } else {
+                    uint16_t* __restrict__ d0 = reinterpret_cast<uint16_t*>(lo0.send_buf);
+                    const uint16_t* __restrict__ a0 = reinterpret_cast<const uint16_t*>(lo0.recv_buf + o_lo0);
+                    const uint16_t* __restrict__ pb0 = reinterpret_cast<const uint16_t*>(hi0.recv_buf + o_hi0);
+                    for (size_t i = 0; i < c0; ++i) {
+                        float fd = bf16_to_f32(d0[i]), fa = bf16_to_f32(a0[i]), fb = bf16_to_f32(pb0[i]);
+                        float sum = (rank_ == 0) ? ((fd + fa) + fb) : ((rank_ == 1) ? ((fa + fd) + fb) : ((fa + fb) + fd));
+                        d0[i] = f32_to_bf16(sum);
+                    }
+                    uint16_t* __restrict__ d1 = reinterpret_cast<uint16_t*>(lo1.send_buf);
+                    const uint16_t* __restrict__ a1 = reinterpret_cast<const uint16_t*>(lo1.recv_buf + o_lo1);
+                    const uint16_t* __restrict__ pb1 = reinterpret_cast<const uint16_t*>(hi1.recv_buf + o_hi1);
+                    for (size_t i = 0; i < c1; ++i) {
+                        float fd = bf16_to_f32(d1[i]), fa = bf16_to_f32(a1[i]), fb = bf16_to_f32(pb1[i]);
+                        float sum = (rank_ == 0) ? ((fd + fa) + fb) : ((rank_ == 1) ? ((fa + fd) + fb) : ((fa + fb) + fd));
+                        d1[i] = f32_to_bf16(sum);
+                    }
+                    SPARK_CUDA_CHECK(cudaMemcpyAsync(buf, lo0.send_buf, b0, cudaMemcpyHostToDevice, stream));
+                    SPARK_CUDA_CHECK(cudaMemcpyAsync(reinterpret_cast<uint8_t*>(buf) + b0, lo1.send_buf, b1, cudaMemcpyHostToDevice, stream));
+                    mark_send_busy(lo0, stream);
+                    mark_send_busy(lo1, stream);
                 }
+                return;
             }
             PeerRailQp& q_lo = pc_lo.rails[0];
             PeerRailQp& q_hi = pc_hi.rails[0];
@@ -1371,6 +1546,9 @@ private:
         int lfd = -1;
         if (rank_ > 0) {
             lfd = ::socket(AF_INET, SOCK_STREAM, 0);
+            if (lfd < 0) {
+                throw std::runtime_error("RDMA bootstrap TCP socket() failed");
+            }
             int one = 1;
             setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
             sockaddr_in a{};
@@ -1401,25 +1579,23 @@ private:
                 try {
                     int accepted = 0;
                     while (accepted < rank_) {
-                        int c = ::accept(lfd, nullptr, nullptr);
-                        if (c < 0) {
+                        UniqueFd c(::accept(lfd, nullptr, nullptr));
+                        if (c.fd < 0) {
                             if (errno == EINTR) continue;
                             throw std::runtime_error("RDMA bootstrap TCP accept failed");
                         }
-                        set_ctrl_sock_opts(c);
+                        set_ctrl_sock_opts(c.fd);
                         int32_t pr = -1;
                         try {
-                            recv_exact(c, &pr, sizeof(pr));
+                            recv_exact(c.fd, &pr, sizeof(pr));
                         } catch (const std::exception&) {
                             // Ignore stray/empty port-probe connections without aborting bootstrap
-                            ::close(c);
                             continue;
                         }
                         if (pr < 0 || pr >= rank_ || peers_[pr].ctrl_fd >= 0) {
-                            ::close(c);
                             continue;
                         }
-                        peers_[pr].ctrl_fd = c;
+                        peers_[pr].ctrl_fd = c.release();
                         ++accepted;
                     }
                 } catch (...) {
@@ -1432,28 +1608,23 @@ private:
             int pp = 0;
             parse_hp(topo.peer_addrs[p], ph, pp);
             sockaddr_in a{};
-            a.sin_family = AF_INET;
-            a.sin_port = htons(static_cast<uint16_t>(pp));
-            if (inet_pton(AF_INET, ph.c_str(), &a.sin_addr) != 1) {
-                throw std::runtime_error("RDMA bootstrap invalid IPv4 peer address: " + ph);
-            }
-            int fd = -1;
+            resolve_ipv4_endpoint(ph, pp, a);
+            UniqueFd fd;
             for (int t = 0; t < 1200; ++t) {
-                fd = ::socket(AF_INET, SOCK_STREAM, 0);
-                if (fd < 0) {
+                fd.reset(::socket(AF_INET, SOCK_STREAM, 0));
+                if (fd.fd < 0) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(100));
                     continue;
                 }
-                if (::connect(fd, reinterpret_cast<sockaddr*>(&a), sizeof(a)) == 0) break;
-                ::close(fd);
-                fd = -1;
+                if (::connect(fd.fd, reinterpret_cast<sockaddr*>(&a), sizeof(a)) == 0) break;
+                fd.reset();
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
             }
-            if (fd < 0) throw std::runtime_error("RDMA bootstrap TCP connect failed to " + topo.peer_addrs[p]);
-            set_ctrl_sock_opts(fd);
+            if (fd.fd < 0) throw std::runtime_error("RDMA bootstrap TCP connect failed to " + topo.peer_addrs[p]);
+            set_ctrl_sock_opts(fd.fd);
             int32_t mr = rank_;
-            send_exact(fd, &mr, sizeof(mr));
-            peers_[p].ctrl_fd = fd;
+            send_exact(fd.fd, &mr, sizeof(mr));
+            peers_[p].ctrl_fd = fd.release();
         }
         if (ath.joinable()) ath.join();
         if (lfd >= 0) { ::close(lfd); lfd = -1; }
@@ -1463,8 +1634,9 @@ private:
     void setup_peer_rails(int p) {
         PeerConn& pc = peers_[p];
         RailListMsg my_msg{}, peer_msg{};
-        my_msg.n_rails = static_cast<uint32_t>(std::min<size_t>(rails_.size(), MAX_RDMA_RAILS));
-        for (uint32_t i = 0; i < my_msg.n_rails; ++i) {
+        const uint32_t my_n = static_cast<uint32_t>(std::min<size_t>(rails_.size(), MAX_RDMA_RAILS));
+        my_msg.n_rails = my_n;
+        for (uint32_t i = 0; i < my_n; ++i) {
             std::memcpy(my_msg.gids[i], rails_[i].local_gid.raw, 16);
         }
         if (rank_ < p) {
@@ -1475,42 +1647,124 @@ private:
             send_exact(pc.ctrl_fd, &my_msg, sizeof(my_msg));
         }
         const uint32_t peer_n = std::min<uint32_t>(peer_msg.n_rails, MAX_RDMA_RAILS);
-
-        // Subnet-aware RoCE v2 rail pairing:
-        // - 2x DGX Spark dual-rail: pairs .200.x<->.200.y and .201.x<->.201.y regardless of HCA enumeration order.
-        // - 3x DGX Spark switchless triangle: pairs ONLY the single physical CX7 cable connecting this peer!
-        struct RailPair { uint32_t subnet_key; int local_idx; };
-        std::vector<RailPair> matched;
-        for (uint32_t lr = 0; lr < my_msg.n_rails; ++lr) {
-            if (!is_ipv4_mapped_gid(my_msg.gids[lr])) continue;
-            for (uint32_t rr = 0; rr < peer_n; ++rr) {
-                if (!is_ipv4_mapped_gid(peer_msg.gids[rr])) continue;
-                if (my_msg.gids[lr][12] == peer_msg.gids[rr][12] &&
-                    my_msg.gids[lr][13] == peer_msg.gids[rr][13] &&
-                    my_msg.gids[lr][14] == peer_msg.gids[rr][14] &&
-                    my_msg.gids[lr][15] != peer_msg.gids[rr][15]) {
-                    uint32_t skey = (static_cast<uint32_t>(my_msg.gids[lr][12]) << 16) |
-                                    (static_cast<uint32_t>(my_msg.gids[lr][13]) << 8) |
-                                    static_cast<uint32_t>(my_msg.gids[lr][14]);
-                    matched.push_back(RailPair{skey, static_cast<int>(lr)});
-                    break;
-                }
-            }
+        if (my_n == 0 || peer_n == 0) {
+            throw std::runtime_error("Zero active RDMA rails advertised with peer " + std::to_string(p));
         }
-        std::sort(matched.begin(), matched.end(), [](const RailPair& a, const RailPair& b) {
-            return a.subnet_key < b.subnet_key;
-        });
 
+        // Strict 1-to-1 subnet/GID rail pairing negotiated explicitly over ctrl_fd:
+        // Lower rank computes 1-to-1 (local_rail, peer_rail) pairs without reuse and sends
+        // pair count + (peer_rail, local_rail) indices to higher rank.
         std::vector<int> local_rail_indices;
-        if (!matched.empty()) {
-            for (const auto& mp : matched) {
-                if (static_cast<int>(local_rail_indices.size()) < MAX_PEER_RAILS) {
-                    local_rail_indices.push_back(mp.local_idx);
+        if (rank_ < p) {
+            struct MatchedPair {
+                uint64_t sort_key;
+                int lr;
+                int rr;
+            };
+            std::vector<MatchedPair> matched;
+            bool used_lr[MAX_RDMA_RAILS] = {};
+            bool used_rr[MAX_RDMA_RAILS] = {};
+
+            // Pass 1a: IPv4-mapped RoCE v2 /24 subnet match across distinct hosts (1-to-1 without reuse)
+            for (uint32_t lr = 0; lr < my_n; ++lr) {
+                if (used_lr[lr] || !is_ipv4_mapped_gid(my_msg.gids[lr])) continue;
+                for (uint32_t rr = 0; rr < peer_n; ++rr) {
+                    if (used_rr[rr] || !is_ipv4_mapped_gid(peer_msg.gids[rr])) continue;
+                    if (my_msg.gids[lr][12] == peer_msg.gids[rr][12] &&
+                        my_msg.gids[lr][13] == peer_msg.gids[rr][13] &&
+                        my_msg.gids[lr][14] == peer_msg.gids[rr][14] &&
+                        my_msg.gids[lr][15] != peer_msg.gids[rr][15]) {
+                        uint64_t skey = (static_cast<uint64_t>(my_msg.gids[lr][12]) << 16) |
+                                        (static_cast<uint64_t>(my_msg.gids[lr][13]) << 8) |
+                                        static_cast<uint64_t>(my_msg.gids[lr][14]);
+                        matched.push_back(MatchedPair{skey, static_cast<int>(lr), static_cast<int>(rr)});
+                        used_lr[lr] = true;
+                        used_rr[rr] = true;
+                        break;
+                    }
                 }
             }
+            // Pass 1b: Loopback same-host SoftRoCE/SIW exact IPv4 GID match (1-to-1 without reuse)
+            for (uint32_t lr = 0; lr < my_n; ++lr) {
+                if (used_lr[lr] || !is_ipv4_mapped_gid(my_msg.gids[lr])) continue;
+                for (uint32_t rr = 0; rr < peer_n; ++rr) {
+                    if (used_rr[rr] || !is_ipv4_mapped_gid(peer_msg.gids[rr])) continue;
+                    if (std::memcmp(my_msg.gids[lr] + 12, peer_msg.gids[rr] + 12, 4) == 0) {
+                        uint64_t skey = (static_cast<uint64_t>(my_msg.gids[lr][12]) << 16) |
+                                        (static_cast<uint64_t>(my_msg.gids[lr][13]) << 8) |
+                                        static_cast<uint64_t>(my_msg.gids[lr][14]);
+                        matched.push_back(MatchedPair{skey, static_cast<int>(lr), static_cast<int>(rr)});
+                        used_lr[lr] = true;
+                        used_rr[rr] = true;
+                        break;
+                    }
+                }
+            }
+            // Pass 2: Routable non-link-local IPv6 /64 prefix match (1-to-1 without reuse)
+            auto is_routable_ipv6 = [](const uint8_t g[16]) -> bool {
+                if (!is_nonzero_gid(g) || is_ipv4_mapped_gid(g)) return false;
+                if (g[0] == 0xfe && (g[1] & 0xc0) == 0x80) return false;  // fe80::/10 link-local is non-unique across ports
+                return true;
+            };
+            for (uint32_t lr = 0; lr < my_n; ++lr) {
+                if (used_lr[lr] || !is_routable_ipv6(my_msg.gids[lr])) continue;
+                for (uint32_t rr = 0; rr < peer_n; ++rr) {
+                    if (used_rr[rr] || !is_routable_ipv6(peer_msg.gids[rr])) continue;
+                    if (std::memcmp(my_msg.gids[lr], peer_msg.gids[rr], 8) == 0) {
+                        uint64_t skey = 0;
+                        for (int b = 0; b < 8; ++b) skey = (skey << 8) | my_msg.gids[lr][b];
+                        matched.push_back(MatchedPair{skey, static_cast<int>(lr), static_cast<int>(rr)});
+                        used_lr[lr] = true;
+                        used_rr[rr] = true;
+                        break;
+                    }
+                }
+            }
+
+            std::sort(matched.begin(), matched.end(), [](const MatchedPair& a, const MatchedPair& b) {
+                if (a.sort_key != b.sort_key) return a.sort_key < b.sort_key;
+                if (a.lr != b.lr) return a.lr < b.lr;
+                return a.rr < b.rr;
+            });
+
+            RailPlanMsg plan{};
+            if (!matched.empty()) {
+                uint32_t n_use = static_cast<uint32_t>(std::min<size_t>(matched.size(), MAX_PEER_RAILS));
+                plan.n_pairs = n_use;
+                for (uint32_t i = 0; i < n_use; ++i) {
+                    plan.pairs[i].peer_rail  = static_cast<uint8_t>(matched[i].rr);
+                    plan.pairs[i].local_rail = static_cast<uint8_t>(matched[i].lr);
+                    local_rail_indices.push_back(matched[i].lr);
+                }
+            } else {
+                // Non-IPv4 / link-local fallback: on >=3-node clusters NEVER blindly bind 2 unverified ports!
+                const int max_fb = (world_size_ >= 3) ? 1 : MAX_PEER_RAILS;
+                const int fallback_n = static_cast<int>(
+                    std::min<uint32_t>(std::min(my_n, peer_n), static_cast<uint32_t>(max_fb)));
+                plan.n_pairs = static_cast<uint32_t>(fallback_n);
+                for (int r = 0; r < fallback_n; ++r) {
+                    plan.pairs[r].peer_rail  = static_cast<uint8_t>(r);
+                    plan.pairs[r].local_rail = static_cast<uint8_t>(r);
+                    local_rail_indices.push_back(r);
+                }
+            }
+            send_exact(pc.ctrl_fd, &plan, sizeof(plan));
         } else {
-            int fallback_n = static_cast<int>(std::min<uint32_t>(std::min(my_msg.n_rails, peer_n), MAX_PEER_RAILS));
-            for (int r = 0; r < fallback_n; ++r) local_rail_indices.push_back(r);
+            RailPlanMsg plan{};
+            recv_exact(pc.ctrl_fd, &plan, sizeof(plan));
+            if (plan.n_pairs == 0 || plan.n_pairs > MAX_PEER_RAILS) {
+                throw std::runtime_error("Invalid negotiated RDMA rail pair count from peer " + std::to_string(p));
+            }
+            bool used_my[MAX_RDMA_RAILS] = {};
+            for (uint32_t i = 0; i < plan.n_pairs; ++i) {
+                uint8_t my_idx = plan.pairs[i].peer_rail;
+                if (my_idx >= my_n || used_my[my_idx]) {
+                    throw std::runtime_error("Invalid or duplicate negotiated RDMA rail index from peer " +
+                                             std::to_string(p));
+                }
+                used_my[my_idx] = true;
+                local_rail_indices.push_back(static_cast<int>(my_idx));
+            }
         }
 
         pc.n_rails = static_cast<int>(local_rail_indices.size());
@@ -1527,6 +1781,21 @@ private:
         } else {
             recv_exact(pc.ctrl_fd, &peer_ready, 1);
             send_exact(pc.ctrl_fd, &ready, 1);
+        }
+        if (peer_ready != 1) {
+            throw std::runtime_error("RDMA peer ready handshake failed with peer " + std::to_string(p));
+        }
+
+        // Hardware-verify every bound rail QP end-to-end before entering collectives!
+        for (int slot = 0; slot < pc.n_rails; ++slot) {
+            constexpr uint32_t kPingMagic = 0x52444D41u;
+            std::memcpy(pc.rails[slot].send_buf, &kPingMagic, sizeof(kPingMagic));
+            size_t roff = rdma_exchange_inplace(pc.rails[slot], p, sizeof(kPingMagic));
+            uint32_t got_magic = 0;
+            std::memcpy(&got_magic, pc.rails[slot].recv_buf + roff, sizeof(got_magic));
+            if (got_magic != kPingMagic) {
+                throw std::runtime_error("RDMA rail verification ping corrupted with peer " + std::to_string(p));
+            }
         }
     }
 
@@ -1601,6 +1870,16 @@ private:
             throw std::runtime_error("QP -> INIT failed");
         }
 
+        // Pre-post 16 receive WRs in INIT BEFORE transitioning QP -> RTR -> RTS so remote peer can never hit RNR!
+        for (int k = 0; k < 16; ++k) {
+            ibv_recv_wr rwr{};
+            ibv_recv_wr* bad_rwr = nullptr;
+            rwr.wr_id = static_cast<uint64_t>(p) * 8 + qp_slot * 2 + 1;
+            if (ibv_post_recv(pq.qp, &rwr, &bad_rwr) != 0) {
+                throw std::runtime_error("Pre-post ibv_post_recv in INIT failed");
+            }
+        }
+
         RdmaHandshake local_hs{}, remote_hs{};
         local_hs.qpn = pq.qp->qp_num;
         local_hs.psn = static_cast<uint32_t>(1000 + rank_ * 31 + p * 7 + qp_slot);
@@ -1655,15 +1934,6 @@ private:
                           IBV_QP_STATE | IBV_QP_TIMEOUT | IBV_QP_RETRY_CNT |
                           IBV_QP_RNR_RETRY | IBV_QP_SQ_PSN | IBV_QP_MAX_QP_RD_ATOMIC) != 0) {
             throw std::runtime_error("QP -> RTS failed on rail " + rl.hca_name);
-        }
-
-        for (int k = 0; k < 16; ++k) {
-            ibv_recv_wr rwr{};
-            ibv_recv_wr* bad_rwr = nullptr;
-            rwr.wr_id = static_cast<uint64_t>(p) * 8 + qp_slot * 2 + 1;
-            if (ibv_post_recv(pq.qp, &rwr, &bad_rwr) != 0) {
-                throw std::runtime_error("Pre-post ibv_post_recv failed");
-            }
         }
     }
 

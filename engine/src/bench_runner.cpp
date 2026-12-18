@@ -201,6 +201,8 @@ int run_bench_cli(DeepSeekV41Model& model, Communicator& comm, const BenchCliOpt
                 br.params.enable_dspark = bc.use_ds;
                 br.params.dspark_conf_threshold = conf_threshold;
                 br.params.dspark_adaptive = (conf_threshold <= 0.78f);
+                br.params.expert_topp = expert_topp;
+                br.params.enable_copy_drafter = opts.enable_copy_drafter;
                 br.params.enable_radix_cache = false;
                 breqs.push_back(std::move(br));
             }

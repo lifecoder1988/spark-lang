@@ -15,29 +15,69 @@
 
 namespace spark {
 
-// Strict RFC 8259 JSON string escaping (escapes all control bytes 0x00..0x1F as \u00XX).
+// Strict RFC 8259 + RFC 3629 UTF-8 JSON string escaping (escapes control bytes 0x00..0x1F as \u00XX
+// and replaces any ill-formed UTF-8 byte sequences with U+FFFD so emitted JSON is always valid UTF-8).
 inline std::string json_escape(std::string_view s) {
     static constexpr char kHex[] = "0123456789abcdef";
     std::string out;
     out.reserve(s.size() + 16);
-    for (unsigned char c : s) {
-        switch (c) {
-            case '"':  out += "\\\""; break;
-            case '\\': out += "\\\\"; break;
-            case '\b': out += "\\b"; break;
-            case '\f': out += "\\f"; break;
-            case '\n': out += "\\n"; break;
-            case '\r': out += "\\r"; break;
-            case '\t': out += "\\t"; break;
-            default:
-                if (c < 0x20) {
-                    out += "\\u00";
-                    out.push_back(kHex[(c >> 4) & 0x0F]);
-                    out.push_back(kHex[c & 0x0F]);
-                } else {
-                    out.push_back(static_cast<char>(c));
-                }
-                break;
+    size_t i = 0;
+    const size_t n = s.size();
+    while (i < n) {
+        unsigned char c = static_cast<unsigned char>(s[i]);
+        if (c < 0x80u) {
+            ++i;
+            switch (c) {
+                case '"':  out += "\\\""; break;
+                case '\\': out += "\\\\"; break;
+                case '\b': out += "\\b"; break;
+                case '\f': out += "\\f"; break;
+                case '\n': out += "\\n"; break;
+                case '\r': out += "\\r"; break;
+                case '\t': out += "\\t"; break;
+                default:
+                    if (c < 0x20u) {
+                        out += "\\u00";
+                        out.push_back(kHex[(c >> 4) & 0x0F]);
+                        out.push_back(kHex[c & 0x0F]);
+                    } else {
+                        out.push_back(static_cast<char>(c));
+                    }
+                    break;
+            }
+            continue;
+        }
+        // Validate multi-byte UTF-8 sequence per RFC 3629
+        size_t need = 0;
+        bool ok = false;
+        if (c >= 0xC2u && c <= 0xDFu && i + 2 <= n) {
+            unsigned char c1 = static_cast<unsigned char>(s[i + 1]);
+            ok = (c1 >= 0x80u && c1 <= 0xBFu);
+            need = 2;
+        } else if (c >= 0xE0u && c <= 0xEFu && i + 3 <= n) {
+            unsigned char c1 = static_cast<unsigned char>(s[i + 1]);
+            unsigned char c2 = static_cast<unsigned char>(s[i + 2]);
+            bool c1_ok = (c == 0xE0u) ? (c1 >= 0xA0u && c1 <= 0xBFu)
+                       : (c == 0xEDu) ? (c1 >= 0x80u && c1 <= 0x9Fu)
+                                      : (c1 >= 0x80u && c1 <= 0xBFu);
+            ok = c1_ok && (c2 >= 0x80u && c2 <= 0xBFu);
+            need = 3;
+        } else if (c >= 0xF0u && c <= 0xF4u && i + 4 <= n) {
+            unsigned char c1 = static_cast<unsigned char>(s[i + 1]);
+            unsigned char c2 = static_cast<unsigned char>(s[i + 2]);
+            unsigned char c3 = static_cast<unsigned char>(s[i + 3]);
+            bool c1_ok = (c == 0xF0u) ? (c1 >= 0x90u && c1 <= 0xBFu)
+                       : (c == 0xF4u) ? (c1 >= 0x80u && c1 <= 0x8Fu)
+                                      : (c1 >= 0x80u && c1 <= 0xBFu);
+            ok = c1_ok && (c2 >= 0x80u && c2 <= 0xBFu) && (c3 >= 0x80u && c3 <= 0xBFu);
+            need = 4;
+        }
+        if (ok) {
+            out.append(s.data() + i, need);
+            i += need;
+        } else {
+            out += "\xEF\xBF\xBD";
+            ++i;
         }
     }
     return out;
@@ -81,6 +121,20 @@ struct JsonValue {
     bool is_string() const { return type == Type::String; }
     bool is_array() const { return type == Type::Array; }
     bool is_object() const { return type == Type::Object; }
+
+    bool is_strict_int(int64_t& out) const {
+        if (type == Type::Int) {
+            out = int_val;
+            return true;
+        }
+        if (type == Type::Double && std::isfinite(double_val) &&
+            std::trunc(double_val) == double_val &&
+            double_val >= -9223372036854775808.0 && double_val < 9223372036854775808.0) {
+            out = static_cast<int64_t>(double_val);
+            return true;
+        }
+        return false;
+    }
 
     int64_t as_int(int64_t def = 0) const {
         if (type == Type::Int) return int_val;

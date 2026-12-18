@@ -39,7 +39,9 @@ __device__ __forceinline__ uint4 ld_cs_u4(const uint4* p) {
 }
 
 __device__ __forceinline__ float ue8m0_decode(uint8_t u) {
-    return (u == 255) ? 0.0f : __uint_as_float(static_cast<uint32_t>(u) << 23);
+    if (u == 255) return 0.0f;
+    if (u == 0) return __uint_as_float(0x00400000u);
+    return __uint_as_float(static_cast<uint32_t>(u) << 23);
 }
 
 __device__ __forceinline__ float warp_sum(float v) {

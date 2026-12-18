@@ -4,6 +4,10 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
+
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
@@ -59,12 +63,24 @@ void send_http_response(int fd,
          << "Access-Control-Allow-Origin: *\r\n"
          << "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
          << "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+         << "Access-Control-Allow-Private-Network: true\r\n"
          << extra_headers
          << "Connection: close\r\n\r\n";
     std::string hdr = http.str();
     if (send_all_str(fd, hdr) && !body.empty()) {
         send_all_str(fd, body);
     }
+}
+
+std::string build_sse_http_headers() {
+    return "HTTP/1.1 200 OK\r\n"
+           "Content-Type: text/event-stream; charset=utf-8\r\n"
+           "Cache-Control: no-cache\r\n"
+           "Access-Control-Allow-Origin: *\r\n"
+           "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
+           "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+           "Access-Control-Allow-Private-Network: true\r\n"
+           "Connection: close\r\n\r\n";
 }
 
 void send_openai_error(int fd,
@@ -336,7 +352,45 @@ bool read_http_request(int fd, HttpRequest& out, std::string& err_status, std::s
                 return false;
             }
             cursor = crlf + 2;
-            if (chunk_sz == 0) break;
+            if (chunk_sz == 0) {
+                // RFC 9112 §7.1: consume optional trailer fields up to the terminating empty line "\r\n".
+                size_t trailer_bytes = 0;
+                while (true) {
+                    compact_if_needed();
+                    size_t tcrlf = buf.find("\r\n", cursor);
+                    while (tcrlf == std::string::npos) {
+                        if (trailer_bytes + (buf.size() - cursor) > kMaxHttpHeaderBytes) {
+                            err_status = "431 Request Header Fields Too Large";
+                            err_msg = "HTTP chunked trailer exceeds 64 KiB limit";
+                            return false;
+                        }
+                        if (!ensure_bytes((buf.size() - cursor) + 1)) return false;
+                        tcrlf = buf.find("\r\n", cursor);
+                    }
+                    const size_t line_len = tcrlf - cursor;
+                    if (line_len == 0) {
+                        cursor = tcrlf + 2;
+                        break;
+                    }
+                    trailer_bytes += line_len + 2;
+                    if (trailer_bytes > kMaxHttpHeaderBytes) {
+                        err_status = "431 Request Header Fields Too Large";
+                        err_msg = "HTTP chunked trailer exceeds 64 KiB limit";
+                        return false;
+                    }
+                    std::string_view tline(buf.data() + cursor, line_len);
+                    size_t tcol = tline.find(':');
+                    if (tline.find('\r') != std::string_view::npos ||
+                        tline.find('\n') != std::string_view::npos ||
+                        tcol == std::string_view::npos || tcol == 0) {
+                        err_status = "400 Bad Request";
+                        err_msg = "Malformed HTTP chunked trailer line";
+                        return false;
+                    }
+                    cursor = tcrlf + 2;
+                }
+                break;
+            }
             if (chunk_sz > kMaxHttpBodyBytes || out.body.size() > kMaxHttpBodyBytes - chunk_sz) {
                 err_status = "413 Payload Too Large";
                 err_msg = "Decoded chunked body exceeds 32 MiB limit";
@@ -408,15 +462,23 @@ bool extract_content_blocks(const JsonValue& val,
     if (val.is_array()) {
         bool has_non_text = false;
         for (const auto& part : val.arr_val) {
-            if (!part.is_object()) continue;
+            if (!part.is_object()) {
+                err = "Each element in 'content' array must be an object";
+                return false;
+            }
             const auto* t = part.find("type");
-            if (!t || !t->is_string()) continue;
+            if (!t || !t->is_string() || t->str_val.empty()) {
+                err = "Each content part must specify a non-empty string 'type'";
+                return false;
+            }
             if (t->str_val == "text") {
                 const auto* txt = part.find("text");
-                if (txt && txt->is_string()) {
-                    out_text += txt->str_val;
-                    out_blocks.push_back(ContentBlock{"text", txt->str_val, "", ""});
+                if (!txt || !txt->is_string()) {
+                    err = "text content part must specify a string 'text' field";
+                    return false;
                 }
+                out_text += txt->str_val;
+                out_blocks.push_back(ContentBlock{"text", txt->str_val, "", ""});
             } else if (t->str_val == "image_url") {
                 std::string url;
                 if (const auto* iu = part.find("image_url")) {
@@ -429,7 +491,7 @@ bool extract_content_blocks(const JsonValue& val,
                     }
                 }
                 if (url.empty()) {
-                    err = "image_url content part must specify a non-empty 'url'";
+                    err = "image_url content part must specify a non-empty string 'url'";
                     return false;
                 }
                 has_non_text = true;
@@ -437,20 +499,29 @@ bool extract_content_blocks(const JsonValue& val,
             } else if (t->str_val == "image") {
                 std::string url;
                 if (const auto* src = part.find("source"); src && src->is_object()) {
-                    if (const auto* d = src->find("data"); d && d->is_string()) {
+                    if (const auto* m = src->find("media_type"); m && !m->is_null() && !m->is_string()) {
+                        err = "image content part 'source.media_type' must be a string";
+                        return false;
+                    }
+                    if (const auto* d = src->find("data"); d && d->is_string() && !d->str_val.empty()) {
                         std::string mt = "image/png";
-                        if (const auto* m = src->find("media_type"); m && m->is_string()) mt = m->str_val;
+                        if (const auto* m = src->find("media_type"); m && m->is_string() && !m->str_val.empty()) {
+                            mt = m->str_val;
+                        }
                         url = "data:" + mt + ";base64," + d->str_val;
                     }
                 } else if (const auto* u = part.find("url"); u && u->is_string()) {
                     url = u->str_val;
                 }
                 if (url.empty()) {
-                    err = "image content part must specify 'source.data' or 'url'";
+                    err = "image content part must specify non-empty 'source.data' or 'url'";
                     return false;
                 }
                 has_non_text = true;
                 out_blocks.push_back(ContentBlock{"image_url", "", std::move(url), ""});
+            } else {
+                err = "Unsupported content part type: " + t->str_val;
+                return false;
             }
         }
         if (!has_non_text) {
@@ -512,6 +583,25 @@ std::string build_sse_chunk_json(const std::string& req_id,
         else oss << "null";
         oss << "}]}";
     }
+    return oss.str();
+}
+
+std::string build_sse_usage_chunk_json(const std::string& req_id,
+                                       int64_t created_ts,
+                                       const std::string& model_name,
+                                       bool is_completion,
+                                       int prompt_tokens,
+                                       int completion_tokens,
+                                       int cached_tokens) {
+    std::ostringstream oss;
+    oss << "{\"id\":\"" << json_escape(req_id)
+        << "\",\"object\":\"" << (is_completion ? "text_completion" : "chat.completion.chunk")
+        << "\",\"created\":" << created_ts
+        << ",\"model\":\"" << json_escape(model_name)
+        << "\",\"choices\":[],\"usage\":{\"prompt_tokens\":" << prompt_tokens
+        << ",\"completion_tokens\":" << completion_tokens
+        << ",\"total_tokens\":" << (prompt_tokens + completion_tokens)
+        << ",\"prompt_tokens_details\":{\"cached_tokens\":" << cached_tokens << "}}}";
     return oss.str();
 }
 
