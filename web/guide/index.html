@@ -1,0 +1,85 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>spark-lang 源码导读站 · DeepSeek-V4.1-Flash-1214 推理与离线工具链</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="progress-bar" id="readProgress"></div>
+
+  <header class="topbar">
+    <div class="topbar-left">
+      <button class="icon-btn mobile-only" id="menuToggle" aria-label="切换目录">☰</button>
+      <a class="brand" href="#outline">
+        <span class="brand-mark">⚡</span>
+        <span class="brand-name">spark-lang</span>
+        <span class="brand-badge">源码导读站</span>
+      </a>
+    </div>
+
+    <div class="topbar-center">
+      <div class="search-box">
+        <span class="search-icon">⌕</span>
+        <input id="searchInput" type="search" placeholder="搜索概念、文件或函数… (按 / 聚焦)" autocomplete="off" />
+        <kbd class="kbd">/</kbd>
+        <div class="search-results hidden" id="searchResults"></div>
+      </div>
+    </div>
+
+    <div class="topbar-right">
+      <div class="progress-pill" id="studyProgressPill" title="已阅读完成章节数">
+        <span class="dot"></span>
+        <span id="studyProgressText">0 / 15 已读</span>
+      </div>
+      <a class="ghost-link" href="../playground.html" title="打开 Spark-Lang Playground">Playground ↗</a>
+      <button class="icon-btn" id="themeToggle" title="切换亮/暗主题" aria-label="切换主题">☀</button>
+    </div>
+  </header>
+
+  <div class="layout">
+    <aside class="sidebar" id="sidebar">
+      <div class="sidebar-header">
+        <span class="sidebar-title">学习路径</span>
+        <span class="sidebar-meta">15 篇全栈覆盖</span>
+      </div>
+      <nav id="chapterNav" class="chapter-nav"></nav>
+      <div class="sidebar-footer">
+        <div class="sidebar-note">
+          <strong>仓库目标</strong>：面向 NVIDIA DGX Spark（GB10 <code>sm_121a</code>，128 GB 统一内存）的 DeepSeek-V4.1-Flash-1214 全栈推理与离线工具链。
+        </div>
+      </div>
+    </aside>
+
+    <main class="content-wrap">
+      <article class="article" id="articleRoot"></article>
+      <footer class="article-footer" id="articleFooter"></footer>
+    </main>
+
+    <aside class="toc-rail" id="tocRail">
+      <div class="toc-title">本页目录</div>
+      <nav id="tocNav" class="toc-nav"></nav>
+    </aside>
+  </div>
+
+  <!-- Modular chapter files (plain scripts so file:// and http:// both work with zero build step) -->
+  <script>window.SPARK_GUIDE_CHAPTERS = [];</script>
+  <script src="chapters/outline.js"></script>
+  <script src="chapters/engram.js"></script>
+  <script src="chapters/containers.js"></script>
+  <script src="chapters/quantizer.js"></script>
+  <script src="chapters/abliterate.js"></script>
+  <script src="chapters/prefill.js"></script>
+  <script src="chapters/decoding.js"></script>
+  <script src="chapters/csa2_mhc.js"></script>
+  <script src="chapters/rdma.js"></script>
+  <script src="chapters/dspark.js"></script>
+  <script src="chapters/cuda_gb10.js"></script>
+  <script src="chapters/memory_tuning.js"></script>
+  <script src="chapters/serving.js"></script>
+  <script src="chapters/vision.js"></script>
+  <script src="chapters/glossary.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
