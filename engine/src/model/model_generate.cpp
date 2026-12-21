@@ -204,11 +204,14 @@ std::vector<int32_t> DeepSeekV41Model::generate(const std::vector<int32_t>& prom
                 }
                 return {};
             }
-            // Keep idx_sc = cur_chunk * comp_len * 4 <= 128 MiB at all contexts (including 8K..32K+)
+            // Keep idx_sc = cur_chunk * comp_len * 4 within ScratchArena budget (256 MiB for 8K arena, else 128 MiB)
+            const uint64_t max_idx_sc_bytes = (scratch_.capacity() >= 1200ULL * 1024 * 1024)
+                                                  ? (256ULL * 1024 * 1024)
+                                                  : (128ULL * 1024 * 1024);
             int cur_chunk = max_prefill_chunk;
             while (cur_chunk > 256) {
                 int est_comp = prefill_pos + cur_chunk;
-                if (static_cast<uint64_t>(cur_chunk) * static_cast<uint64_t>(est_comp) * 4ULL <= (128ULL * 1024 * 1024)) {
+                if (static_cast<uint64_t>(cur_chunk) * static_cast<uint64_t>(est_comp) * 4ULL <= max_idx_sc_bytes) {
                     break;
                 }
                 cur_chunk /= 2;

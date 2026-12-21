@@ -1,6 +1,9 @@
+#include "device_primitives.cuh"
 #include "spark/kernels.cuh"
 #include "spark/memory.hpp"
 #include "spark/pdl.cuh"
+
+#include <cuda_fp8.h>
 
 #include <atomic>
 #include <cmath>
@@ -201,6 +204,176 @@ __global__ void parallel_embedding_kernel(
     }
 }
 
+__global__ void parallel_embedding_scalar_kernel(
+    int32_t tok,
+    const __nv_bfloat16* __restrict__ weight,
+    __nv_bfloat16* __restrict__ out,
+    int dim,
+    int vocab_start,
+    int vocab_count) {
+    const bool in_range = (tok >= vocab_start && tok < vocab_start + vocab_count);
+    const __nv_bfloat16* src = in_range ? (weight + static_cast<size_t>(tok - vocab_start) * dim) : nullptr;
+    if ((dim & 7) == 0 && ((reinterpret_cast<uintptr_t>(out) | reinterpret_cast<uintptr_t>(weight)) & 15u) == 0u) {
+        const int d8 = dim >> 3;
+        uint4* o8 = reinterpret_cast<uint4*>(out);
+        const uint4* s8 = reinterpret_cast<const uint4*>(src);
+        for (int i = threadIdx.x + blockIdx.x * blockDim.x; i < d8; i += blockDim.x * gridDim.x) {
+            o8[i] = in_range ? __ldg(s8 + i) : make_uint4(0u, 0u, 0u, 0u);
+        }
+        return;
+    }
+    for (int d = threadIdx.x + blockIdx.x * blockDim.x; d < dim; d += blockDim.x * gridDim.x) {
+        out[d] = in_range ? src[d] : __float2bfloat16(0.0f);
+    }
+}
+
+__global__ void dspark_broadcast_hc_init_kernel(
+    const __nv_bfloat16* __restrict__ emb0,
+    const __nv_bfloat16* __restrict__ noise_emb,
+    __nv_bfloat16* __restrict__ h_out,
+    float* __restrict__ pre_mix_out,
+    int block_size,
+    int dim,
+    int hc_mult) {
+    size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (pre_mix_out && tid < static_cast<size_t>(block_size) * static_cast<size_t>(hc_mult)) {
+        pre_mix_out[tid] = ((tid % static_cast<size_t>(hc_mult)) == 0) ? 1.0f : 0.0f;
+    }
+    size_t total = static_cast<size_t>(block_size) * static_cast<size_t>(hc_mult) * static_cast<size_t>(dim);
+    if (tid >= total) return;
+    size_t d = tid % static_cast<size_t>(dim);
+    size_t s = tid / (static_cast<size_t>(hc_mult) * static_cast<size_t>(dim));
+    h_out[tid] = (s == 0) ? emb0[d] : noise_emb[d];
+}
+
+__global__ void concat_bf16_rows_vec_kernel(
+    const uint4* __restrict__ a8,
+    int a_u4,
+    const uint4* __restrict__ b8,
+    int b_u4,
+    uint4* __restrict__ out8) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < a_u4) {
+        out8[idx] = a8[idx];
+    } else if (idx < a_u4 + b_u4) {
+        out8[idx] = b8[idx - a_u4];
+    }
+}
+
+__global__ void concat_bf16_rows_scalar_kernel(
+    const __nv_bfloat16* __restrict__ a,
+    int a_elems,
+    const __nv_bfloat16* __restrict__ b,
+    int b_elems,
+    __nv_bfloat16* __restrict__ out) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < a_elems) {
+        out[idx] = a[idx];
+    } else if (idx < a_elems + b_elems) {
+        out[idx] = b[idx - a_elems];
+    }
+}
+
+__global__ void dspark_conf_argmax_f32_kernel(
+    const float* __restrict__ logits_row,
+    int local_vocab,
+    int vocab_start,
+    const __nv_bfloat16* __restrict__ x_col_row,
+    const __nv_bfloat16* __restrict__ mk_e,
+    int dim,
+    int markov_rank,
+    const void* __restrict__ conf_w,
+    const uint8_t* __restrict__ conf_scale,
+    uint32_t conf_dtype,
+    DSparkStepOut* __restrict__ out_dev) {
+    __shared__ float s_val[32];
+    __shared__ int32_t s_idx[32];
+
+    float best_v = -INFINITY;
+    int32_t best_i = 0;
+    for (int i = threadIdx.x; i < local_vocab; i += blockDim.x) {
+        float v = logits_row[i];
+        if (v > best_v) {
+            best_v = v;
+            best_i = i;
+        }
+    }
+    const int lane = threadIdx.x & 31;
+    const int wid = threadIdx.x >> 5;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        float pv = __shfl_down_sync(0xffffffff, best_v, off);
+        int32_t pi = __shfl_down_sync(0xffffffff, best_i, off);
+        if (pv > best_v || (pv == best_v && pi < best_i)) {
+            best_v = pv;
+            best_i = pi;
+        }
+    }
+    if (lane == 0) {
+        s_val[wid] = best_v;
+        s_idx[wid] = best_i;
+    }
+
+    // Warp 1 computes exact 32-lane confidence projection dot([x_col_row, mk_e], conf_w) with zero cat_dev copy!
+    if (wid == 1) {
+        float c_acc = 0.0f;
+        const int K = dim + markov_rank;
+        if (conf_w != nullptr) {
+            auto read_x = [&](int k) -> float {
+                return __bfloat162float((k < dim) ? x_col_row[k] : mk_e[k - dim]);
+            };
+            if (conf_dtype == static_cast<uint32_t>(TensorDType::FP16)) {
+                const auto* w16 = static_cast<const __half*>(conf_w);
+                for (int k = lane; k < K; k += 32) {
+                    c_acc = fmaf(read_x(k), __half2float(w16[k]), c_acc);
+                }
+            } else if (conf_dtype == static_cast<uint32_t>(TensorDType::BF16)) {
+                const auto* wb = static_cast<const __nv_bfloat16*>(conf_w);
+                for (int k = lane; k < K; k += 32) {
+                    c_acc = fmaf(read_x(k), __bfloat162float(wb[k]), c_acc);
+                }
+            } else if (conf_dtype == static_cast<uint32_t>(TensorDType::FP32)) {
+                const auto* wf = static_cast<const float*>(conf_w);
+                for (int k = lane; k < K; k += 32) {
+                    c_acc = fmaf(read_x(k), wf[k], c_acc);
+                }
+            } else if (conf_dtype == static_cast<uint32_t>(TensorDType::MXFP8_UE8M0) && conf_scale != nullptr) {
+                const auto* w8 = static_cast<const uint8_t*>(conf_w);
+                for (int k = lane; k < K; k += 32) {
+                    float sc = detail::ue8m0_decode(conf_scale[k >> 5]);
+                    __nv_fp8_e4m3 fp8_v;
+                    fp8_v.__x = w8[k];
+                    c_acc = fmaf(read_x(k), static_cast<float>(fp8_v) * sc, c_acc);
+                }
+            }
+        }
+        float c_sum = warp_reduce_sum(c_acc);
+        if (lane == 0) {
+            out_dev->clogit = c_sum;
+        }
+    }
+
+    __syncthreads();
+    if (wid == 0) {
+        int nw = blockDim.x >> 5;
+        best_v = (lane < nw) ? s_val[lane] : -INFINITY;
+        best_i = (lane < nw) ? s_idx[lane] : 0;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            float pv = __shfl_down_sync(0xffffffff, best_v, off);
+            int32_t pi = __shfl_down_sync(0xffffffff, best_i, off);
+            if (pv > best_v || (pv == best_v && pi < best_i)) {
+                best_v = pv;
+                best_i = pi;
+            }
+        }
+        if (lane == 0) {
+            out_dev->best_val = best_v;
+            out_dev->best_idx = vocab_start + best_i;
+        }
+    }
+}
+
 }  // namespace
 
 void launch_rmsnorm(
@@ -363,6 +536,88 @@ void launch_parallel_embedding(
     int blocks = static_cast<int>((total + threads - 1) / threads);
     parallel_embedding_kernel<<<blocks, threads, 0, stream>>>(
         token_ids, embed_weight, out, n_tokens, dim, vocab_start, vocab_count);
+    SPARK_KERNEL_CHECK();
+}
+
+void launch_parallel_embedding_scalar(
+    int32_t token_id,
+    const __nv_bfloat16* embed_weight,
+    __nv_bfloat16* out,
+    int dim,
+    int vocab_start,
+    int vocab_count,
+    cudaStream_t stream) {
+    if (dim <= 0) return;
+    int threads = 256;
+    int work = ((dim & 7) == 0) ? (dim >> 3) : dim;
+    int blocks = std::max(1, (work + threads - 1) / threads);
+    parallel_embedding_scalar_kernel<<<blocks, threads, 0, stream>>>(
+        token_id, embed_weight, out, dim, vocab_start, vocab_count);
+    SPARK_KERNEL_CHECK();
+}
+
+void launch_dspark_broadcast_hc_init(
+    const __nv_bfloat16* emb0,
+    const __nv_bfloat16* noise_emb,
+    __nv_bfloat16* h_out,
+    float* pre_mix_out,
+    int block_size,
+    int dim,
+    int hc_mult,
+    cudaStream_t stream) {
+    if (block_size <= 0 || dim <= 0 || hc_mult <= 0) return;
+    size_t total = static_cast<size_t>(block_size) * static_cast<size_t>(hc_mult) * static_cast<size_t>(dim);
+    int threads = 256;
+    int blocks = static_cast<int>((total + threads - 1) / threads);
+    dspark_broadcast_hc_init_kernel<<<blocks, threads, 0, stream>>>(
+        emb0, noise_emb, h_out, pre_mix_out, block_size, dim, hc_mult);
+    SPARK_KERNEL_CHECK();
+}
+
+void launch_concat_bf16_rows(
+    const __nv_bfloat16* a,
+    int a_elems,
+    const __nv_bfloat16* b,
+    int b_elems,
+    __nv_bfloat16* out,
+    cudaStream_t stream) {
+    if (a_elems < 0 || b_elems < 0 || (a_elems + b_elems) <= 0) return;
+    const bool vec_ok = ((a_elems & 7) == 0) && ((b_elems & 7) == 0) &&
+                        (((reinterpret_cast<uintptr_t>(a) |
+                           reinterpret_cast<uintptr_t>(b) |
+                           reinterpret_cast<uintptr_t>(out)) & 15u) == 0u);
+    int threads = 256;
+    if (vec_ok) {
+        int a_u4 = a_elems >> 3;
+        int b_u4 = b_elems >> 3;
+        int blocks = (a_u4 + b_u4 + threads - 1) / threads;
+        concat_bf16_rows_vec_kernel<<<blocks, threads, 0, stream>>>(
+            reinterpret_cast<const uint4*>(a), a_u4, reinterpret_cast<const uint4*>(b), b_u4,
+            reinterpret_cast<uint4*>(out));
+    } else {
+        int blocks = (a_elems + b_elems + threads - 1) / threads;
+        concat_bf16_rows_scalar_kernel<<<blocks, threads, 0, stream>>>(a, a_elems, b, b_elems, out);
+    }
+    SPARK_KERNEL_CHECK();
+}
+
+void launch_dspark_conf_argmax_f32(
+    const float* logits_row,
+    int local_vocab,
+    int vocab_start,
+    const __nv_bfloat16* x_col_row,
+    const __nv_bfloat16* mk_e,
+    int dim,
+    int markov_rank,
+    const MappedTensor* conf_proj,
+    DSparkStepOut* out_dev,
+    cudaStream_t stream) {
+    if (local_vocab <= 0 || !out_dev) return;
+    const void* cw = conf_proj ? conf_proj->data : nullptr;
+    const uint8_t* cs = (conf_proj && conf_proj->scale) ? static_cast<const uint8_t*>(conf_proj->scale) : nullptr;
+    uint32_t cd = conf_proj ? static_cast<uint32_t>(conf_proj->dtype) : 0u;
+    dspark_conf_argmax_f32_kernel<<<1, 512, 0, stream>>>(
+        logits_row, local_vocab, vocab_start, x_col_row, mk_e, dim, markov_rank, cw, cs, cd, out_dev);
     SPARK_KERNEL_CHECK();
 }
 

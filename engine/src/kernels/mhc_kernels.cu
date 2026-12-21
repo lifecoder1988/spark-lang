@@ -67,6 +67,100 @@ __device__ __forceinline__ void hc_mma_m16n8k16_bf16(
 
 constexpr int kHcSplitK = 8;
 
+// Zero-__syncthreads(), zero-SMEM software-pipelined warp-per-(row, ksplit) mHC projection for M = 1..8!
+// 192 warps (48 blocks x 128 threads = 1 exact wave across all 48 GB10 SMs for hc_mult=4), 1-step register prefetch.
+template <int MAX_T, bool EXACT_T>
+__global__ void hc_mixes_proj_warp_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const float* __restrict__ hc_fn,
+    float* __restrict__ raw_mix_out,
+    int n_tokens,
+    int hc_dim,
+    int mix_hc) {
+    const int gw = blockIdx.x * 4 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    const int total_warps = mix_hc * kHcSplitK;
+
+    pdl_wait_producer();
+    if (gw < total_warps) {
+        const int m = gw % mix_hc;
+        const int ksplit = gw / mix_hc;
+        const int n8 = hc_dim >> 3;
+        const int chunk = (n8 + kHcSplitK - 1) / kHcSplitK;
+        const int i_beg = ksplit * chunk;
+        const int i_end = min(n8, i_beg + chunk);
+        const float4* f4 = reinterpret_cast<const float4*>(hc_fn + static_cast<size_t>(m) * hc_dim);
+
+        const uint4* x8_ptrs[MAX_T];
+        float acc[MAX_T];
+        float sq[MAX_T];
+        #pragma unroll
+        for (int lt = 0; lt < MAX_T; ++lt) {
+            int tok = (EXACT_T || lt < n_tokens) ? lt : 0;
+            x8_ptrs[lt] = reinterpret_cast<const uint4*>(x + static_cast<size_t>(tok) * hc_dim);
+            acc[lt] = 0.0f;
+            sq[lt] = 0.0f;
+        }
+
+        const int first_i = i_beg + lane;
+        float4 fv0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float4 fv1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (first_i < i_end) {
+            fv0 = hc_ld_cs_f4(f4 + first_i * 2);
+            fv1 = hc_ld_cs_f4(f4 + first_i * 2 + 1);
+        }
+        for (int i = first_i; i < i_end; i += 32) {
+            const int next_i = i + 32;
+            float4 fv0_next = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            float4 fv1_next = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (next_i < i_end) {
+                fv0_next = hc_ld_cs_f4(f4 + next_i * 2);
+                fv1_next = hc_ld_cs_f4(f4 + next_i * 2 + 1);
+            }
+            #pragma unroll
+            for (int lt = 0; lt < MAX_T; ++lt) {
+                if (EXACT_T || lt < n_tokens) {
+                    uint4 xv = __ldg(x8_ptrs[lt] + i);
+                    const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
+                    float2 a0 = __bfloat1622float2(x2[0]);
+                    float2 a1 = __bfloat1622float2(x2[1]);
+                    float2 a2 = __bfloat1622float2(x2[2]);
+                    float2 a3 = __bfloat1622float2(x2[3]);
+                    float at = acc[lt];
+                    at = fmaf(a0.x, fv0.x, at); at = fmaf(a0.y, fv0.y, at);
+                    at = fmaf(a1.x, fv0.z, at); at = fmaf(a1.y, fv0.w, at);
+                    at = fmaf(a2.x, fv1.x, at); at = fmaf(a2.y, fv1.y, at);
+                    at = fmaf(a3.x, fv1.z, at); at = fmaf(a3.y, fv1.w, at);
+                    acc[lt] = at;
+                    if (m == 0) {
+                        float st = sq[lt];
+                        st = fmaf(a0.x, a0.x, st); st = fmaf(a0.y, a0.y, st);
+                        st = fmaf(a1.x, a1.x, st); st = fmaf(a1.y, a1.y, st);
+                        st = fmaf(a2.x, a2.x, st); st = fmaf(a2.y, a2.y, st);
+                        st = fmaf(a3.x, a3.x, st); st = fmaf(a3.y, a3.y, st);
+                        sq[lt] = st;
+                    }
+                }
+            }
+            fv0 = fv0_next;
+            fv1 = fv1_next;
+        }
+
+        #pragma unroll
+        for (int lt = 0; lt < MAX_T; ++lt) {
+            if (EXACT_T || lt < n_tokens) {
+                float s = warp_reduce_sum(acc[lt]);
+                if (lane == 0) raw_mix_out[(static_cast<size_t>(lt) * 65 + m) * kHcSplitK + ksplit] = s;
+                if (m == 0) {
+                    float q = warp_reduce_sum(sq[lt]);
+                    if (lane == 0) raw_mix_out[(static_cast<size_t>(lt) * 65 + 64) * kHcSplitK + ksplit] = q;
+                }
+            }
+        }
+    }
+    pdl_trigger_next();
+}
+
 // -> ZERO cudaMemsetAsync, ZERO atomicAdd, 100% bit-exact deterministic!
 __global__ void hc_mixes_proj_kernel(
     const __nv_bfloat16* __restrict__ x,
@@ -308,6 +402,7 @@ __global__ void hc_mixes_proj_tc_kernel(
     const int gt0 = t_base + r0;
     const int gt1 = t_base + r1;
 
+    pdl_wait_producer();
     for (int kb = kb_beg; kb < kb_end; ++kb) {
         const int k_off = kb << 6;
 
@@ -405,6 +500,7 @@ __global__ void hc_mixes_proj_tc_kernel(
             dst[(ni * 8 + t4 * 2 + 1) * kHcSplitK] = acc_hi[ni][3] + acc_lo[ni][3];
         }
     }
+    pdl_trigger_next();
 }
 
 // Stage 2: Exact 20-iter Sinkhorn-Knopp doubly stochastic projection (Grid = n_tokens, Block = 32)
@@ -420,6 +516,7 @@ __global__ void hc_sinkhorn_finalize_kernel(
     int sinkhorn_iters,
     float norm_eps,
     float hc_eps) {
+    pdl_wait_producer();
     const int tok = blockIdx.x;
     const float* rm = raw_mix + static_cast<size_t>(tok) * 65 * kHcSplitK;
     auto sum_k = [&](int idx) -> float {
@@ -465,10 +562,14 @@ __global__ void hc_sinkhorn_finalize_kernel(
             }
             comb_out[static_cast<size_t>(tok) * 16 + lane] = v;
         }
+        pdl_trigger_next();
         return;
     }
 
-    if (threadIdx.x != 0) return;
+    if (threadIdx.x != 0) {
+        pdl_trigger_next();
+        return;
+    }
     const float rstd = rsqrtf(sum_k(64) / static_cast<float>(hc_mult * dim) + norm_eps);
 
     const float sc0 = hc_scale[0];
@@ -529,6 +630,7 @@ __global__ void hc_sinkhorn_finalize_kernel(
             c_dst[r * hc_mult + c] = comb[r][c];
         }
     }
+    pdl_trigger_next();
 }
 
 // Per-stream, CUDA-Graph-safe scratch for mHC Split-K projection.
@@ -777,12 +879,30 @@ void launch_hc_mixes_sinkhorn(
         throw std::invalid_argument("launch_hc_mixes_sinkhorn: hc_mult=" + std::to_string(hc_mult) + " exceeds max supported mix_hc=64");
     }
     float* raw_mix = g_hc_scratch.ensure(n_tokens, stream);
-    if (n_tokens > 32 && hc_mult == 4 && (dim & 15) == 0 &&
-        ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(hc_fn)) & 15u) == 0u) {
+    const int hc_dim = hc_mult * dim;
+    const bool aligned16 = (((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(hc_fn)) & 15u) == 0u);
+    if (n_tokens > 32 && hc_mult == 4 && (dim & 15) == 0 && aligned16) {
         dim3 pgrid((n_tokens + 63) / 64, kHcSplitK);
-        hc_mixes_proj_tc_kernel<<<pgrid, 128, 0, stream>>>(
-            x, hc_fn, raw_mix, n_tokens, hc_mult * dim);
-        SPARK_KERNEL_CHECK();
+        launch_pdl(hc_mixes_proj_tc_kernel, pgrid, dim3(128), 0, stream,
+            x, hc_fn, raw_mix, n_tokens, hc_dim);
+    } else if (n_tokens >= 1 && n_tokens <= 8 && (hc_dim & 7) == 0 && aligned16) {
+        dim3 pgrid((mix_hc * kHcSplitK + 3) / 4);
+        if (n_tokens == 1) {
+            launch_pdl(hc_mixes_proj_warp_kernel<1, true>, pgrid, dim3(128), 0, stream,
+                x, hc_fn, raw_mix, n_tokens, hc_dim, mix_hc);
+        } else if (n_tokens == 5) {
+            launch_pdl(hc_mixes_proj_warp_kernel<5, true>, pgrid, dim3(128), 0, stream,
+                x, hc_fn, raw_mix, n_tokens, hc_dim, mix_hc);
+        } else if (n_tokens == 6) {
+            launch_pdl(hc_mixes_proj_warp_kernel<6, true>, pgrid, dim3(128), 0, stream,
+                x, hc_fn, raw_mix, n_tokens, hc_dim, mix_hc);
+        } else if (n_tokens <= 4) {
+            launch_pdl(hc_mixes_proj_warp_kernel<4, false>, pgrid, dim3(128), 0, stream,
+                x, hc_fn, raw_mix, n_tokens, hc_dim, mix_hc);
+        } else {
+            launch_pdl(hc_mixes_proj_warp_kernel<8, false>, pgrid, dim3(128), 0, stream,
+                x, hc_fn, raw_mix, n_tokens, hc_dim, mix_hc);
+        }
     } else if (n_tokens >= 2 && n_tokens <= 6) {
         hc_mixes_proj_batched_kernel<6><<<mix_hc * kHcSplitK, 128, 0, stream>>>(
             x, hc_fn, raw_mix, n_tokens, dim, hc_mult, mix_hc);
@@ -802,10 +922,9 @@ void launch_hc_mixes_sinkhorn(
             x, hc_fn, raw_mix, dim, hc_mult, mix_hc);
         SPARK_KERNEL_CHECK();
     }
-    hc_sinkhorn_finalize_kernel<<<n_tokens, 32, 0, stream>>>(
+    launch_pdl(hc_sinkhorn_finalize_kernel, dim3(n_tokens), dim3(32), 0, stream,
         raw_mix, hc_scale, hc_base, pre_out, post_out, comb_out,
         dim, hc_mult, sinkhorn_iters, norm_eps, hc_eps);
-    SPARK_KERNEL_CHECK();
 }
 
 __global__ void hc_mean_capture_kernel(
@@ -901,6 +1020,7 @@ __global__ void hc_pre_rmsnorm_kernel(
     float eps) {
     __shared__ float smem[32];
     __shared__ float s_rstd;
+    pdl_wait_producer();
     int t = blockIdx.x;
     const float* pt = pre + t * hc_mult;
     __nv_bfloat16* yr = out + static_cast<size_t>(t) * dim;
@@ -909,6 +1029,91 @@ __global__ void hc_pre_rmsnorm_kernel(
     const uintptr_t w_ptr = w_f32 ? reinterpret_cast<uintptr_t>(w_f32) : reinterpret_cast<uintptr_t>(w_bf16);
     const bool aligned16 = (((reinterpret_cast<uintptr_t>(x) |
                               reinterpret_cast<uintptr_t>(yr) | w_ptr) & 15u) == 0u);
+    if ((dim & 7) == 0 && hc_mult == 4 && aligned16 && dim <= 8192) {
+        const int d8 = dim >> 3;
+        const float p0 = pt[0], p1 = pt[1], p2 = pt[2], p3 = pt[3];
+        const uint4* c0 = reinterpret_cast<const uint4*>(x + static_cast<size_t>(t * 4 + 0) * dim);
+        const uint4* c1 = reinterpret_cast<const uint4*>(x + static_cast<size_t>(t * 4 + 1) * dim);
+        const uint4* c2 = reinterpret_cast<const uint4*>(x + static_cast<size_t>(t * 4 + 2) * dim);
+        const uint4* c3 = reinterpret_cast<const uint4*>(x + static_cast<size_t>(t * 4 + 3) * dim);
+        uint4* y8 = reinterpret_cast<uint4*>(yr);
+        uint4 q_reg[4];
+        #pragma unroll
+        for (int step = 0; step < 4; ++step) {
+            const int i = threadIdx.x + step * 256;
+            if (i < d8) {
+                uint4 u0 = c0[i], u1 = c1[i], u2 = c2[i], u3 = c3[i];
+                const __nv_bfloat162* b0 = reinterpret_cast<const __nv_bfloat162*>(&u0);
+                const __nv_bfloat162* b1 = reinterpret_cast<const __nv_bfloat162*>(&u1);
+                const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&u2);
+                const __nv_bfloat162* b3 = reinterpret_cast<const __nv_bfloat162*>(&u3);
+                uint4 tmp;
+                __nv_bfloat162* bt = reinterpret_cast<__nv_bfloat162*>(&tmp);
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float2 f0 = __bfloat1622float2(b0[j]);
+                    float2 f1 = __bfloat1622float2(b1[j]);
+                    float2 f2 = __bfloat1622float2(b2[j]);
+                    float2 f3 = __bfloat1622float2(b3[j]);
+                    float vx = p0 * f0.x + p1 * f1.x + p2 * f2.x + p3 * f3.x;
+                    float vy = p0 * f0.y + p1 * f1.y + p2 * f2.y + p3 * f3.y;
+                    __nv_bfloat162 q = __floats2bfloat162_rn(vx, vy);
+                    bt[j] = q;
+                    float2 qf = __bfloat1622float2(q);
+                    sum_sq = fmaf(qf.x, qf.x, sum_sq);
+                    sum_sq = fmaf(qf.y, qf.y, sum_sq);
+                }
+                q_reg[step] = tmp;
+            }
+        }
+        sum_sq = block_reduce_sum(sum_sq, smem);
+        if (threadIdx.x == 0) s_rstd = rsqrtf(sum_sq / static_cast<float>(dim) + eps);
+        __syncthreads();
+        float rstd = s_rstd;
+        if (w_f32 == nullptr && w_bf16 != nullptr) {
+            const uint4* w8 = reinterpret_cast<const uint4*>(w_bf16);
+            #pragma unroll
+            for (int step = 0; step < 4; ++step) {
+                const int i = threadIdx.x + step * 256;
+                if (i < d8) {
+                    uint4 qv = q_reg[step];
+                    uint4 wv = __ldg(w8 + i);
+                    uint4 ov;
+                    const __nv_bfloat162* q2 = reinterpret_cast<const __nv_bfloat162*>(&qv);
+                    const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&wv);
+                    __nv_bfloat162* o2 = reinterpret_cast<__nv_bfloat162*>(&ov);
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        float2 qf = __bfloat1622float2(q2[j]);
+                        float2 wf = __bfloat1622float2(w2[j]);
+                        o2[j] = __floats2bfloat162_rn((qf.x * rstd) * wf.x, (qf.y * rstd) * wf.y);
+                    }
+                    y8[i] = ov;
+                }
+            }
+        } else {
+            const float4* wf4 = reinterpret_cast<const float4*>(w_f32);
+            #pragma unroll
+            for (int step = 0; step < 4; ++step) {
+                const int i = threadIdx.x + step * 256;
+                if (i < d8) {
+                    uint4 qv = q_reg[step];
+                    float4 wa = __ldg(wf4 + i * 2);
+                    float4 wb = __ldg(wf4 + i * 2 + 1);
+                    uint4 ov;
+                    const __nv_bfloat162* q2 = reinterpret_cast<const __nv_bfloat162*>(&qv);
+                    __nv_bfloat162* o2 = reinterpret_cast<__nv_bfloat162*>(&ov);
+                    float2 q0 = __bfloat1622float2(q2[0]); o2[0] = __floats2bfloat162_rn((q0.x * rstd) * wa.x, (q0.y * rstd) * wa.y);
+                    float2 q1 = __bfloat1622float2(q2[1]); o2[1] = __floats2bfloat162_rn((q1.x * rstd) * wa.z, (q1.y * rstd) * wa.w);
+                    float2 q2f = __bfloat1622float2(q2[2]); o2[2] = __floats2bfloat162_rn((q2f.x * rstd) * wb.x, (q2f.y * rstd) * wb.y);
+                    float2 q3 = __bfloat1622float2(q2[3]); o2[3] = __floats2bfloat162_rn((q3.x * rstd) * wb.z, (q3.y * rstd) * wb.w);
+                    y8[i] = ov;
+                }
+            }
+        }
+        pdl_trigger_next();
+        return;
+    }
     if ((dim & 7) == 0 && hc_mult == 4 && aligned16) {
         int d8 = dim >> 3;
         float p0 = pt[0], p1 = pt[1], p2 = pt[2], p3 = pt[3];
@@ -979,6 +1184,7 @@ __global__ void hc_pre_rmsnorm_kernel(
                 y8[i] = ov;
             }
         }
+        pdl_trigger_next();
         return;
     }
 
@@ -998,6 +1204,7 @@ __global__ void hc_pre_rmsnorm_kernel(
         float w = w_f32 ? w_f32[d] : __bfloat162float(w_bf16[d]);
         yr[d] = __float2bfloat16((__bfloat162float(yr[d]) * rstd) * w);
     }
+    pdl_trigger_next();
 }
 
 void launch_hc_pre_rmsnorm(
@@ -1015,8 +1222,188 @@ void launch_hc_pre_rmsnorm(
     if (!weight_bf16 && !weight_f32) {
         throw std::invalid_argument("launch_hc_pre_rmsnorm: both weight_bf16 and weight_f32 are null");
     }
-    hc_pre_rmsnorm_kernel<<<n_tokens, 256, 0, stream>>>(x, pre, weight_bf16, weight_f32, out, dim, hc_mult, eps);
-    SPARK_KERNEL_CHECK();
+    launch_pdl(hc_pre_rmsnorm_kernel, dim3(n_tokens), dim3(256), 0, stream,
+        x, pre, weight_bf16, weight_f32, out, dim, hc_mult, eps);
+}
+
+// Fused hc_post (BF16 or FP32 sublayer) + optional pre_mix copy + register-direct hc_pre + RMSNorm!
+// Eliminates global DRAM re-read of `out` [n_tokens, 4, dim] AND `x_col` [n_tokens, dim] (~500 MB/L saved @ 4K prefill)
+// while preserving 100% bit-exact BF16 intermediate rounding at both `out` and `x_col`!
+template <bool SUB_IS_F32>
+__global__ void hc_post_fused_pre_rmsnorm_vec4_kernel(
+    const void* __restrict__ sub_ptr,
+    const __nv_bfloat16* __restrict__ res,
+    const float* __restrict__ post,
+    const float* __restrict__ comb,
+    __nv_bfloat16* __restrict__ out,
+    float* __restrict__ pre_mix_dst,
+    const float* __restrict__ pre_mix_src,
+    const float* __restrict__ norm_pre,
+    const __nv_bfloat16* __restrict__ w_bf16,
+    const float* __restrict__ w_f32,
+    __nv_bfloat16* __restrict__ x_norm_out,
+    int dim,
+    float eps) {
+    __shared__ float smem[32];
+    __shared__ float s_rstd;
+
+    pdl_wait_producer();
+    const int t = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int d8 = dim >> 3;
+    const size_t stride = static_cast<size_t>(d8);
+
+    const float* np = norm_pre + static_cast<size_t>(t) * 4;
+    const float np0 = np[0], np1 = np[1], np2 = np[2], np3 = np[3];
+    if (pre_mix_dst && pre_mix_src && tid < 4) {
+        pre_mix_dst[static_cast<size_t>(t) * 4 + tid] = pre_mix_src[static_cast<size_t>(t) * 4 + tid];
+    }
+
+    const float* pt = post + static_cast<size_t>(t) * 4;
+    const float* ct = comb + static_cast<size_t>(t) * 16;
+    const float p0 = pt[0], p1 = pt[1], p2 = pt[2], p3 = pt[3];
+    const float c00 = ct[0],  c01 = ct[1],  c02 = ct[2],  c03 = ct[3];
+    const float c10 = ct[4],  c11 = ct[5],  c12 = ct[6],  c13 = ct[7];
+    const float c20 = ct[8],  c21 = ct[9],  c22 = ct[10], c23 = ct[11];
+    const float c30 = ct[12], c31 = ct[13], c32 = ct[14], c33 = ct[15];
+
+    const uint4* res8 = reinterpret_cast<const uint4*>(res) + static_cast<size_t>(t) * 4u * stride;
+    uint4* out8 = reinterpret_cast<uint4*>(out) + static_cast<size_t>(t) * 4u * stride;
+    uint4* yn8 = reinterpret_cast<uint4*>(x_norm_out) + static_cast<size_t>(t) * stride;
+
+    uint4 q_reg[4];
+    float sum_sq = 0.0f;
+
+    #pragma unroll
+    for (int step = 0; step < 4; ++step) {
+        const int i = tid + step * 256;
+        if (i < d8) {
+            uint4 sv_u;
+            if constexpr (SUB_IS_F32) {
+                const float4* sf4 = reinterpret_cast<const float4*>(
+                    static_cast<const float*>(sub_ptr) + static_cast<size_t>(t) * dim);
+                float4 fa = __ldg(sf4 + i * 2);
+                float4 fb = __ldg(sf4 + i * 2 + 1);
+                __nv_bfloat162* sb2 = reinterpret_cast<__nv_bfloat162*>(&sv_u);
+                sb2[0] = __floats2bfloat162_rn(fa.x, fa.y);
+                sb2[1] = __floats2bfloat162_rn(fa.z, fa.w);
+                sb2[2] = __floats2bfloat162_rn(fb.x, fb.y);
+                sb2[3] = __floats2bfloat162_rn(fb.z, fb.w);
+            } else {
+                const uint4* sub8 = reinterpret_cast<const uint4*>(sub_ptr) + static_cast<size_t>(t) * stride;
+                sv_u = __ldg(sub8 + i);
+            }
+
+            uint4 rv0_u = __ldg(res8 + 0u * stride + i);
+            uint4 rv1_u = __ldg(res8 + 1u * stride + i);
+            uint4 rv2_u = __ldg(res8 + 2u * stride + i);
+            uint4 rv3_u = __ldg(res8 + 3u * stride + i);
+
+            const __nv_bfloat162* s2  = reinterpret_cast<const __nv_bfloat162*>(&sv_u);
+            const __nv_bfloat162* r02 = reinterpret_cast<const __nv_bfloat162*>(&rv0_u);
+            const __nv_bfloat162* r12 = reinterpret_cast<const __nv_bfloat162*>(&rv1_u);
+            const __nv_bfloat162* r22 = reinterpret_cast<const __nv_bfloat162*>(&rv2_u);
+            const __nv_bfloat162* r32 = reinterpret_cast<const __nv_bfloat162*>(&rv3_u);
+
+            uint4 o0_u, o1_u, o2_u, o3_u, q_u;
+            __nv_bfloat162* o02 = reinterpret_cast<__nv_bfloat162*>(&o0_u);
+            __nv_bfloat162* o12 = reinterpret_cast<__nv_bfloat162*>(&o1_u);
+            __nv_bfloat162* o22 = reinterpret_cast<__nv_bfloat162*>(&o2_u);
+            __nv_bfloat162* o32 = reinterpret_cast<__nv_bfloat162*>(&o3_u);
+            __nv_bfloat162* qb2 = reinterpret_cast<__nv_bfloat162*>(&q_u);
+
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float2 sf = __bfloat1622float2(s2[j]);
+                float2 f0 = __bfloat1622float2(r02[j]);
+                float2 f1 = __bfloat1622float2(r12[j]);
+                float2 f2 = __bfloat1622float2(r22[j]);
+                float2 f3 = __bfloat1622float2(r32[j]);
+                __nv_bfloat162 b0 = __float22bfloat162_rn(make_float2(
+                    fmaf(c30, f3.x, fmaf(c20, f2.x, fmaf(c10, f1.x, fmaf(c00, f0.x, p0 * sf.x)))),
+                    fmaf(c30, f3.y, fmaf(c20, f2.y, fmaf(c10, f1.y, fmaf(c00, f0.y, p0 * sf.y))))));
+                __nv_bfloat162 b1 = __float22bfloat162_rn(make_float2(
+                    fmaf(c31, f3.x, fmaf(c21, f2.x, fmaf(c11, f1.x, fmaf(c01, f0.x, p1 * sf.x)))),
+                    fmaf(c31, f3.y, fmaf(c21, f2.y, fmaf(c11, f1.y, fmaf(c01, f0.y, p1 * sf.y))))));
+                __nv_bfloat162 b2 = __float22bfloat162_rn(make_float2(
+                    fmaf(c32, f3.x, fmaf(c22, f2.x, fmaf(c12, f1.x, fmaf(c02, f0.x, p2 * sf.x)))),
+                    fmaf(c32, f3.y, fmaf(c22, f2.y, fmaf(c12, f1.y, fmaf(c02, f0.y, p2 * sf.y))))));
+                __nv_bfloat162 b3 = __float22bfloat162_rn(make_float2(
+                    fmaf(c33, f3.x, fmaf(c23, f2.x, fmaf(c13, f1.x, fmaf(c03, f0.x, p3 * sf.x)))),
+                    fmaf(c33, f3.y, fmaf(c23, f2.y, fmaf(c13, f1.y, fmaf(c03, f0.y, p3 * sf.y))))));
+                o02[j] = b0;
+                o12[j] = b1;
+                o22[j] = b2;
+                o32[j] = b3;
+
+                float2 of0 = __bfloat1622float2(b0);
+                float2 of1 = __bfloat1622float2(b1);
+                float2 of2 = __bfloat1622float2(b2);
+                float2 of3 = __bfloat1622float2(b3);
+                float vx = np0 * of0.x + np1 * of1.x + np2 * of2.x + np3 * of3.x;
+                float vy = np0 * of0.y + np1 * of1.y + np2 * of2.y + np3 * of3.y;
+                __nv_bfloat162 q = __floats2bfloat162_rn(vx, vy);
+                qb2[j] = q;
+                float2 qf = __bfloat1622float2(q);
+                sum_sq = fmaf(qf.x, qf.x, sum_sq);
+                sum_sq = fmaf(qf.y, qf.y, sum_sq);
+            }
+
+            out8[0u * stride + i] = o0_u;
+            out8[1u * stride + i] = o1_u;
+            out8[2u * stride + i] = o2_u;
+            out8[3u * stride + i] = o3_u;
+            q_reg[step] = q_u;
+        }
+    }
+
+    sum_sq = block_reduce_sum(sum_sq, smem);
+    if (tid == 0) s_rstd = rsqrtf(sum_sq / static_cast<float>(dim) + eps);
+    __syncthreads();
+    const float rstd = s_rstd;
+
+    if (w_f32 == nullptr && w_bf16 != nullptr) {
+        const uint4* w8 = reinterpret_cast<const uint4*>(w_bf16);
+        #pragma unroll
+        for (int step = 0; step < 4; ++step) {
+            const int i = tid + step * 256;
+            if (i < d8) {
+                uint4 qv = q_reg[step];
+                uint4 wv = __ldg(w8 + i);
+                uint4 ov;
+                const __nv_bfloat162* q2 = reinterpret_cast<const __nv_bfloat162*>(&qv);
+                const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&wv);
+                __nv_bfloat162* o2 = reinterpret_cast<__nv_bfloat162*>(&ov);
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float2 qf = __bfloat1622float2(q2[j]);
+                    float2 wf = __bfloat1622float2(w2[j]);
+                    o2[j] = __floats2bfloat162_rn((qf.x * rstd) * wf.x, (qf.y * rstd) * wf.y);
+                }
+                yn8[i] = ov;
+            }
+        }
+    } else {
+        const float4* wf4 = reinterpret_cast<const float4*>(w_f32);
+        #pragma unroll
+        for (int step = 0; step < 4; ++step) {
+            const int i = tid + step * 256;
+            if (i < d8) {
+                uint4 qv = q_reg[step];
+                float4 wa = __ldg(wf4 + i * 2);
+                float4 wb = __ldg(wf4 + i * 2 + 1);
+                uint4 ov;
+                const __nv_bfloat162* q2 = reinterpret_cast<const __nv_bfloat162*>(&qv);
+                __nv_bfloat162* o2 = reinterpret_cast<__nv_bfloat162*>(&ov);
+                float2 q0 = __bfloat1622float2(q2[0]); o2[0] = __floats2bfloat162_rn((q0.x * rstd) * wa.x, (q0.y * rstd) * wa.y);
+                float2 q1 = __bfloat1622float2(q2[1]); o2[1] = __floats2bfloat162_rn((q1.x * rstd) * wa.z, (q1.y * rstd) * wa.w);
+                float2 q2f = __bfloat1622float2(q2[2]); o2[2] = __floats2bfloat162_rn((q2f.x * rstd) * wb.x, (q2f.y * rstd) * wb.y);
+                float2 q3 = __bfloat1622float2(q2[3]); o2[3] = __floats2bfloat162_rn((q3.x * rstd) * wb.z, (q3.y * rstd) * wb.w);
+                yn8[i] = ov;
+            }
+        }
+    }
+    pdl_trigger_next();
 }
 
 // Vectorized 4-element (float4 sub_f32 + uint2 BF16 res/out) hc_post_f32_update when (dim & 3) == 0 and aligned.
@@ -1294,6 +1681,78 @@ void launch_hc_post_f32_update(
     hc_post_f32_update_kernel<<<blocks, threads, 0, stream>>>(
         sub_f32, res, post, comb, out, pre_mix_dst, pre_mix_src, n_tokens, dim, hc_mult);
     SPARK_KERNEL_CHECK();
+}
+
+void launch_hc_post_bf16_pre_rmsnorm(
+    const __nv_bfloat16* sub_bf16,
+    const __nv_bfloat16* res,
+    const float* post,
+    const float* comb,
+    __nv_bfloat16* out,
+    float* pre_mix_dst,
+    const float* pre_mix_src,
+    const float* norm_pre,
+    const __nv_bfloat16* norm_w_bf16,
+    const float* norm_w_f32,
+    __nv_bfloat16* x_norm_out,
+    int n_tokens,
+    int dim,
+    int hc_mult,
+    float eps,
+    cudaStream_t stream) {
+    if (n_tokens <= 0 || dim <= 0 || hc_mult <= 0) return;
+    if (!norm_w_bf16 && !norm_w_f32) {
+        throw std::invalid_argument("launch_hc_post_bf16_pre_rmsnorm: both norm_w_bf16 and norm_w_f32 are null");
+    }
+    const uintptr_t w_ptr = norm_w_f32 ? reinterpret_cast<uintptr_t>(norm_w_f32) : reinterpret_cast<uintptr_t>(norm_w_bf16);
+    const bool aligned16 = (((reinterpret_cast<uintptr_t>(sub_bf16) |
+                              reinterpret_cast<uintptr_t>(res) |
+                              reinterpret_cast<uintptr_t>(out) |
+                              reinterpret_cast<uintptr_t>(x_norm_out) | w_ptr) & 15u) == 0u);
+    if (hc_mult == 4 && (dim & 7) == 0 && dim <= 8192 && aligned16) {
+        launch_pdl(hc_post_fused_pre_rmsnorm_vec4_kernel<false>, dim3(n_tokens), dim3(256), 0, stream,
+            static_cast<const void*>(sub_bf16), res, post, comb, out, pre_mix_dst, pre_mix_src,
+            norm_pre, norm_w_bf16, norm_w_f32, x_norm_out, dim, eps);
+        return;
+    }
+    launch_hc_post_bf16_update(sub_bf16, res, post, comb, out, pre_mix_dst, pre_mix_src, n_tokens, dim, hc_mult, stream);
+    launch_hc_pre_rmsnorm(out, norm_pre, norm_w_bf16, norm_w_f32, x_norm_out, n_tokens, dim, hc_mult, eps, stream);
+}
+
+void launch_hc_post_f32_pre_rmsnorm(
+    const float* sub_f32,
+    const __nv_bfloat16* res,
+    const float* post,
+    const float* comb,
+    __nv_bfloat16* out,
+    float* pre_mix_dst,
+    const float* pre_mix_src,
+    const float* norm_pre,
+    const __nv_bfloat16* norm_w_bf16,
+    const float* norm_w_f32,
+    __nv_bfloat16* x_norm_out,
+    int n_tokens,
+    int dim,
+    int hc_mult,
+    float eps,
+    cudaStream_t stream) {
+    if (n_tokens <= 0 || dim <= 0 || hc_mult <= 0) return;
+    if (!norm_w_bf16 && !norm_w_f32) {
+        throw std::invalid_argument("launch_hc_post_f32_pre_rmsnorm: both norm_w_bf16 and norm_w_f32 are null");
+    }
+    const uintptr_t w_ptr = norm_w_f32 ? reinterpret_cast<uintptr_t>(norm_w_f32) : reinterpret_cast<uintptr_t>(norm_w_bf16);
+    const bool aligned16 = (((reinterpret_cast<uintptr_t>(sub_f32) |
+                              reinterpret_cast<uintptr_t>(res) |
+                              reinterpret_cast<uintptr_t>(out) |
+                              reinterpret_cast<uintptr_t>(x_norm_out) | w_ptr) & 15u) == 0u);
+    if (hc_mult == 4 && (dim & 7) == 0 && dim <= 8192 && aligned16) {
+        launch_pdl(hc_post_fused_pre_rmsnorm_vec4_kernel<true>, dim3(n_tokens), dim3(256), 0, stream,
+            static_cast<const void*>(sub_f32), res, post, comb, out, pre_mix_dst, pre_mix_src,
+            norm_pre, norm_w_bf16, norm_w_f32, x_norm_out, dim, eps);
+        return;
+    }
+    launch_hc_post_f32_update(sub_f32, res, post, comb, out, pre_mix_dst, pre_mix_src, n_tokens, dim, hc_mult, stream);
+    launch_hc_pre_rmsnorm(out, norm_pre, norm_w_bf16, norm_w_f32, x_norm_out, n_tokens, dim, hc_mult, eps, stream);
 }
 
 }  // namespace kernels

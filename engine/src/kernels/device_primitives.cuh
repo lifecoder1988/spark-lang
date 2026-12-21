@@ -57,6 +57,13 @@ __device__ __forceinline__ float half_warp_sum(float v, int lane) {
     return v;
 }
 
+__device__ __forceinline__ float quarter_warp_sum(float v) {
+    v += __shfl_xor_sync(0xffffffff, v, 4);
+    v += __shfl_xor_sync(0xffffffff, v, 2);
+    v += __shfl_xor_sync(0xffffffff, v, 1);
+    return v;
+}
+
 __device__ __forceinline__ float fwht16_exact(float v, int lane16) {
     const uint32_t hw_mask = (threadIdx.x & 16) ? 0xFFFF0000u : 0x0000FFFFu;
     #pragma unroll

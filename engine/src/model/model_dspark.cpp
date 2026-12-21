@@ -105,199 +105,411 @@ std::vector<int32_t> DeepSeekV41Model::run_dspark_draft_dev(int32_t last_tok,
     ModelConfig::shard_range(cfg_.vocab_size, comm_->rank(), comm_->world_size(), v_start, v_count);
     const auto& emb_w = weights_->get("embed.weight");
     const bool emb_sharded = (emb_w.shape[0] < cfg_.vocab_size);
-    auto* emb_dev = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(B) * D);
+    const auto& head_w = weights_->get("head.weight");
+    const int local_v = static_cast<int>(head_w.shape[0]);
+    const int hs = (local_v < cfg_.vocab_size) ? v_start : 0;
+    if (logits_local_.bytes() < static_cast<size_t>(B) * static_cast<size_t>(local_v) * sizeof(float)) {
+        invalidate_decode_graphs();
+        logits_local_.allocate(static_cast<size_t>(B) * static_cast<size_t>(local_v) * sizeof(float));
+    }
 
     // Cache constant dspark_noise_token_id embedding once -> only embed + AllReduce 1 token (last_tok) instead of 5!
-    auto* dids_dev = scratch_.alloc<int32_t>(1);
     if (!noise_emb_ready_ && B > 1) {
-        int32_t nid = cfg_.dspark_noise_token_id;
-        SPARK_CUDA_CHECK(cudaMemcpyAsync(dids_dev, &nid, 4, cudaMemcpyHostToDevice, stream_));
-        kernels::launch_parallel_embedding(
-            dids_dev, static_cast<const __nv_bfloat16*>(emb_w.data), noise_emb_dev_.as<__nv_bfloat16>(),
-            1, D, emb_sharded ? v_start : 0, emb_sharded ? v_count : cfg_.vocab_size, stream_);
+        kernels::launch_parallel_embedding_scalar(
+            cfg_.dspark_noise_token_id, static_cast<const __nv_bfloat16*>(emb_w.data),
+            noise_emb_dev_.as<__nv_bfloat16>(),
+            D, emb_sharded ? v_start : 0, emb_sharded ? v_count : cfg_.vocab_size, stream_);
         if (emb_sharded && comm_->world_size() > 1) {
             comm_->all_reduce_sum_bf16(reinterpret_cast<uint16_t*>(noise_emb_dev_.data()), D, stream_);
         }
         noise_emb_ready_ = true;
     }
-    SPARK_CUDA_CHECK(cudaMemcpyAsync(dids_dev, &last_tok, 4, cudaMemcpyHostToDevice, stream_));
-    kernels::launch_parallel_embedding(
-        dids_dev, static_cast<const __nv_bfloat16*>(emb_w.data), emb_dev,
-        1, D, emb_sharded ? v_start : 0, emb_sharded ? v_count : cfg_.vocab_size, stream_);
+
+    const bool fixed_bufs_ok = (B >= 1 && B <= kMaxGraphM &&
+                                dspark_emb0_.bytes() >= static_cast<size_t>(D) * sizeof(__nv_bfloat16) &&
+                                dspark_h_d_.bytes() >= static_cast<size_t>(B) * hc * D * sizeof(__nv_bfloat16) &&
+                                dspark_pre_d_.bytes() >= static_cast<size_t>(B) * hc * sizeof(float) &&
+                                dspark_dpos_.bytes() >= static_cast<size_t>(B) * sizeof(int32_t) &&
+                                dspark_kv_cat_.bytes() >= static_cast<size_t>(win + B) * cfg_.head_dim * sizeof(__nv_bfloat16));
+    auto* emb0_dev = fixed_bufs_ok ? dspark_emb0_.as<__nv_bfloat16>() : scratch_.alloc<__nv_bfloat16>(D);
+    kernels::launch_parallel_embedding_scalar(
+        last_tok, static_cast<const __nv_bfloat16*>(emb_w.data), emb0_dev,
+        D, emb_sharded ? v_start : 0, emb_sharded ? v_count : cfg_.vocab_size, stream_);
     if (emb_sharded && comm_->world_size() > 1) {
-        comm_->all_reduce_sum_bf16(reinterpret_cast<uint16_t*>(emb_dev), D, stream_);
-    }
-    for (int s = 1; s < B; ++s) {
-        SPARK_CUDA_CHECK(cudaMemcpyAsync(
-            emb_dev + static_cast<size_t>(s) * D, noise_emb_dev_.data(),
-            static_cast<size_t>(D) * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream_));
+        comm_->all_reduce_sum_bf16(reinterpret_cast<uint16_t*>(emb0_dev), D, stream_);
     }
 
-    auto* h_d = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(B) * hc * D);
-    auto* pre_d = scratch_.alloc<float>(static_cast<size_t>(B) * hc);
-    kernels::launch_broadcast_hc_init(emb_dev, h_d, pre_d, B, D, hc, stream_);
+    auto* h_d = fixed_bufs_ok ? dspark_h_d_.as<__nv_bfloat16>()
+                              : scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(B) * hc * D);
+    auto* pre_d = fixed_bufs_ok ? dspark_pre_d_.as<float>()
+                                : scratch_.alloc<float>(static_cast<size_t>(B) * hc);
 
     // Positions: main token at cur_pos, draft tokens at cur_pos + 1 .. cur_pos + B
     const int rope_max_pos = std::max(0, rope_len_ - 1);
-    std::vector<int32_t> dpos_h(B);
+    int32_t dpos_stack[32];
+    std::vector<int32_t> dpos_vec;
+    int32_t* dpos_h = (B <= 32) ? dpos_stack : (dpos_vec.resize(B), dpos_vec.data());
     for (int s = 0; s < B; ++s) dpos_h[s] = std::min(cur_pos + 1 + s, rope_max_pos);
-    auto* mpos_dev = scratch_.alloc<int32_t>(1);
-    auto* dpos_dev = scratch_.alloc<int32_t>(B);
-    SPARK_CUDA_CHECK(cudaMemcpyAsync(mpos_dev, &cur_pos, 4, cudaMemcpyHostToDevice, stream_));
-    SPARK_CUDA_CHECK(cudaMemcpyAsync(dpos_dev, dpos_h.data(), B * 4, cudaMemcpyHostToDevice, stream_));
+    int32_t* mpos_dev = nullptr;
+    if (!main_kv_already_seeded) {
+        mpos_dev = scratch_.alloc<int32_t>(1);
+        SPARK_CUDA_CHECK(cudaMemcpyAsync(mpos_dev, &cur_pos, 4, cudaMemcpyHostToDevice, stream_));
+    }
+    auto* dpos_dev = fixed_bufs_ok ? dspark_dpos_.as<int32_t>() : scratch_.alloc<int32_t>(B);
+    SPARK_CUDA_CHECK(cudaMemcpyAsync(dpos_dev, dpos_h, static_cast<size_t>(B) * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
 
     // Build DSpark attention indices: [0..min(win, cur_pos+1)-1, win..win+B-1]
-    int valid_w = std::min(win, cur_pos + 1);
-    int total_k = valid_w + B;
-    std::vector<int32_t> d_idxs(static_cast<size_t>(B) * total_k);
-    for (int s = 0; s < B; ++s) {
-        for (int j = 0; j < valid_w; ++j) d_idxs[s * total_k + j] = j;
-        for (int j = 0; j < B; ++j) d_idxs[s * total_k + valid_w + j] = win + j;
+    const int valid_w = std::min(win, cur_pos + 1);
+    const int total_k = valid_w + B;
+    int32_t* d_idxs_dev = nullptr;
+    if (valid_w == win && fixed_bufs_ok &&
+        dspark_idxs_win_.bytes() >= static_cast<size_t>(B) * total_k * sizeof(int32_t)) {
+        if (!dspark_idxs_win_ready_) {
+            std::vector<int32_t> d_idxs(static_cast<size_t>(B) * total_k);
+            for (int s = 0; s < B; ++s) {
+                for (int j = 0; j < win + B; ++j) d_idxs[static_cast<size_t>(s) * total_k + j] = j;
+            }
+            SPARK_CUDA_CHECK(cudaMemcpyAsync(dspark_idxs_win_.data(), d_idxs.data(),
+                                             d_idxs.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
+            dspark_idxs_win_ready_ = true;
+        }
+        d_idxs_dev = dspark_idxs_win_.as<int32_t>();
+    } else {
+        std::vector<int32_t> d_idxs(static_cast<size_t>(B) * total_k);
+        for (int s = 0; s < B; ++s) {
+            for (int j = 0; j < valid_w; ++j) d_idxs[static_cast<size_t>(s) * total_k + j] = j;
+            for (int j = 0; j < B; ++j) d_idxs[static_cast<size_t>(s) * total_k + valid_w + j] = win + j;
+        }
+        d_idxs_dev = scratch_.alloc<int32_t>(d_idxs.size());
+        SPARK_CUDA_CHECK(cudaMemcpyAsync(d_idxs_dev, d_idxs.data(), d_idxs.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
     }
-    auto* d_idxs_dev = scratch_.alloc<int32_t>(d_idxs.size());
-    SPARK_CUDA_CHECK(cudaMemcpyAsync(d_idxs_dev, d_idxs.data(), d_idxs.size() * 4, cudaMemcpyHostToDevice, stream_));
 
-    // 2. Run 3 DSparkBlock stages (mtp.0 .. mtp.2)
-    auto* attn_pre = scratch_.alloc<float>(static_cast<size_t>(B) * hc);
-    auto* attn_post = scratch_.alloc<float>(static_cast<size_t>(B) * hc);
-    auto* attn_comb = scratch_.alloc<float>(static_cast<size_t>(B) * hc * hc);
-    auto* x_col = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(B) * D);
-    auto* x_norm = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(B) * D);
-    auto* sub_out = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(B) * D);
-    auto* h_next = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(B) * hc * D);
-    auto* kv_cat = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(win + B) * cfg_.head_dim);
+    // 2. Run 3 DSparkBlock stages (mtp.0 .. mtp.2) — Segmented CUDA-Graphed in steady state!
+    const int mtp_topk = cfg_.dspark_num_experts_per_tok;
+    bool all_mtp_seg_ok = (fixed_bufs_ok && comm_->world_size() > 1 && B * mtp_topk <= 256 &&
+                           static_cast<int>(mtp_moe_part_.size()) == cfg_.num_nextn_predict_layers &&
+                           static_cast<int>(mtp_expert_descs_.size()) == cfg_.num_nextn_predict_layers);
+    for (int m = 0; m < cfg_.num_nextn_predict_layers && all_mtp_seg_ok; ++m) {
+        const std::string fp_chk = "mtp." + std::to_string(m) + ".ffn.";
+        const MoEPartition& mp_chk = mtp_moe_part_[m];
+        const auto* sh_chk = weights_->find(fp_chk + "shared_experts.w1.weight");
+        const auto* fe_chk = weights_->find(fp_chk + "experts." + std::to_string(mp_chk.exp_start) + ".w1.weight");
+        const int shi = sh_chk ? static_cast<int>(sh_chk->shape[0]) : 0;
+        if (!sh_chk || shi >= cfg_.moe_intermediate_size ||
+            !fe_chk || fe_chk->dtype != TensorDType::MXFP4_UE8M0 ||
+            mtp_expert_descs_[m].bytes() == 0 ||
+            decode_act_buf_.bytes() < static_cast<size_t>(B) * mtp_topk * mp_chk.inter_dim * sizeof(__nv_bfloat16) ||
+            shared_act_buf_.bytes() < static_cast<size_t>(B) * shi * sizeof(__nv_bfloat16) ||
+            shared_out_f32_.bytes() < static_cast<size_t>(B) * D * sizeof(float)) {
+            all_mtp_seg_ok = false;
+        }
+    }
+    const bool can_graph_dspark =
+        (all_mtp_seg_ok && use_decode_graph_ && !profile_enabled_ &&
+         main_kv_already_seeded && valid_w == win &&
+         !mtp_window_kv_.empty() && mtp_window_kv_[0].data() == dspark_primary_kv0_ptr_ &&
+         static_cast<int>(dspark_attn_graphs_.size()) == cfg_.num_nextn_predict_layers &&
+         static_cast<int>(dspark_ffn_graphs_.size()) == cfg_.num_nextn_predict_layers);
 
+    auto* attn_pre  = fixed_bufs_ok ? decode_attn_pre_.as<float>()  : scratch_.alloc<float>(static_cast<size_t>(B) * hc);
+    auto* attn_post = fixed_bufs_ok ? decode_attn_post_.as<float>() : scratch_.alloc<float>(static_cast<size_t>(B) * hc);
+    auto* attn_comb = fixed_bufs_ok ? decode_attn_comb_.as<float>() : scratch_.alloc<float>(static_cast<size_t>(B) * hc * hc);
+    auto* ffn_pre   = fixed_bufs_ok ? decode_ffn_pre_.as<float>()   : scratch_.alloc<float>(static_cast<size_t>(B) * hc);
+    auto* ffn_post  = fixed_bufs_ok ? decode_ffn_post_.as<float>()  : scratch_.alloc<float>(static_cast<size_t>(B) * hc);
+    auto* ffn_comb  = fixed_bufs_ok ? decode_ffn_comb_.as<float>()  : scratch_.alloc<float>(static_cast<size_t>(B) * hc * hc);
+    auto* x_col     = fixed_bufs_ok ? decode_x_col_.as<__nv_bfloat16>() : scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(B) * D);
+    auto* x_norm    = fixed_bufs_ok ? decode_x_norm_.as<__nv_bfloat16>() : scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(B) * D);
+    auto* sub_out   = fixed_bufs_ok ? decode_sub_out_.as<__nv_bfloat16>() : scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(B) * D);
+    auto* h_next    = fixed_bufs_ok ? decode_h_next_.as<__nv_bfloat16>() : scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(B) * hc * D);
+    auto* y_acc_f32 = fixed_bufs_ok ? decode_y_acc_f32_.as<float>() : scratch_.alloc<float>(static_cast<size_t>(B) * D);
+    auto* kv_cat    = fixed_bufs_ok ? dspark_kv_cat_.as<__nv_bfloat16>() : scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(win + B) * cfg_.head_dim);
+    auto* qr        = fixed_bufs_ok ? seg_qr_.as<__nv_bfloat16>() : scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(B) * cfg_.q_lora_rank);
+    auto* qrn       = fixed_bufs_ok ? seg_qr_norm_.as<__nv_bfloat16>() : scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(B) * cfg_.q_lora_rank);
+    auto* q         = fixed_bufs_ok ? seg_q_.as<__nv_bfloat16>() : scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(B) * n_local_heads * cfg_.head_dim);
+    auto* dkv       = fixed_bufs_ok ? seg_kv_.as<__nv_bfloat16>() : scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(B) * cfg_.head_dim);
+    auto* dkvn      = fixed_bufs_ok ? seg_kv_norm_.as<__nv_bfloat16>() : scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(B) * cfg_.head_dim);
+    auto* ao        = fixed_bufs_ok ? seg_attn_o_.as<__nv_bfloat16>() : scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(B) * n_local_heads * cfg_.head_dim);
+    auto* wom       = fixed_bufs_ok ? seg_wo_mid_.as<__nv_bfloat16>() : scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(B) * n_local_groups * cfg_.o_lora_rank);
+
+    auto run_or_cap_mtp = [&](cudaGraphExec_t& gexec, uint8_t& warmed, auto&& body) {
+        if (!can_graph_dspark) {
+            body();
+            return;
+        }
+        if (gexec != nullptr) {
+            SPARK_CUDA_CHECK(cudaGraphLaunch(gexec, stream_));
+            return;
+        }
+        if (!warmed) {
+            warmed = 1;
+            body();
+            return;
+        }
+        SPARK_CUDA_CHECK(cudaStreamSynchronize(stream_));
+        cudaGraph_t graph = nullptr;
+        SPARK_CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed));
+        bool captured = false;
+        struct CaptureAbortGuard {
+            cudaStream_t s;
+            bool& done;
+            ~CaptureAbortGuard() {
+                if (!done) {
+                    cudaGraph_t tmp = nullptr;
+                    cudaStreamEndCapture(s, &tmp);
+                    if (tmp) cudaGraphDestroy(tmp);
+                }
+            }
+        } cap_guard{stream_, captured};
+        body();
+        SPARK_CUDA_CHECK(cudaStreamEndCapture(stream_, &graph));
+        captured = true;
+        SPARK_CUDA_CHECK(cudaGraphInstantiate(&gexec, graph, 0));
+        SPARK_CUDA_CHECK(cudaGraphDestroy(graph));
+        SPARK_CUDA_CHECK(cudaGraphLaunch(gexec, stream_));
+    };
+
+    if (!can_graph_dspark) {
+        kernels::launch_dspark_broadcast_hc_init(emb0_dev, noise_emb_dev_.as<__nv_bfloat16>(), h_d, pre_d, B, D, hc, stream_);
+    }
+
+    cudaGraphExec_t dummy_g = nullptr;
+    uint8_t dummy_w = 0;
     for (int m = 0; m < cfg_.num_nextn_predict_layers; ++m) {
-        std::string lp = "mtp." + std::to_string(m) + ".";
-        std::string ap = lp + "attn.";
+        const std::string lp = "mtp." + std::to_string(m) + ".";
+        const std::string ap = lp + "attn.";
+        const std::string fp = lp + "ffn.";
+        cudaGraphExec_t& ga = can_graph_dspark ? dspark_attn_graphs_[m] : dummy_g;
+        uint8_t& wa = can_graph_dspark ? dspark_attn_warmed_[m] : dummy_w;
+        cudaGraphExec_t& gf = can_graph_dspark ? dspark_ffn_graphs_[m] : dummy_g;
+        uint8_t& wf = can_graph_dspark ? dspark_ffn_warmed_[m] : dummy_w;
 
-        kernels::launch_hc_mixes_sinkhorn(
-            h_d,
-            static_cast<const float*>(weights_->get(lp + "hc_attn_fn").data),
-            static_cast<const float*>(weights_->get(lp + "hc_attn_scale").data),
-            static_cast<const float*>(weights_->get(lp + "hc_attn_base").data),
-            attn_pre, attn_post, attn_comb, B, D, hc, cfg_.hc_sinkhorn_iters, cfg_.rms_norm_eps, cfg_.hc_eps, stream_);
-        const auto& anw = weights_->get(lp + "attn_norm.weight");
-        kernels::launch_hc_pre_rmsnorm(h_d, pre_d,
-                                       anw.dtype == TensorDType::BF16 ? static_cast<const __nv_bfloat16*>(anw.data) : nullptr,
-                                       anw.dtype == TensorDType::FP32 ? static_cast<const float*>(anw.data) : nullptr,
-                                       x_norm, B, D, hc, cfg_.rms_norm_eps, stream_);
+        run_or_cap_mtp(ga, wa, [&]() {
+            const auto& anw = weights_->get(lp + "attn_norm.weight");
+            const auto* anw_bf16 = anw.dtype == TensorDType::BF16 ? static_cast<const __nv_bfloat16*>(anw.data) : nullptr;
+            const auto* anw_f32  = anw.dtype == TensorDType::FP32 ? static_cast<const float*>(anw.data) : nullptr;
+            if (can_graph_dspark && m == 0) {
+                kernels::launch_dspark_broadcast_hc_init(emb0_dev, noise_emb_dev_.as<__nv_bfloat16>(), h_d, pre_d, B, D, hc, stream_);
+            }
+            if (can_graph_dspark && m > 0) {
+                if (use_bf16_rdma_ || comm_->world_size() == 1) {
+                    kernels::launch_hc_post_bf16_pre_rmsnorm(
+                        sub_out, h_next, ffn_post, ffn_comb, h_d, pre_d, ffn_pre,
+                        ffn_pre, anw_bf16, anw_f32, x_norm, B, D, hc, cfg_.rms_norm_eps, stream_);
+                } else {
+                    kernels::launch_hc_post_f32_pre_rmsnorm(
+                        y_acc_f32, h_next, ffn_post, ffn_comb, h_d, pre_d, ffn_pre,
+                        ffn_pre, anw_bf16, anw_f32, x_norm, B, D, hc, cfg_.rms_norm_eps, stream_);
+                }
+                kernels::launch_hc_mixes_sinkhorn(
+                    h_d,
+                    static_cast<const float*>(weights_->get(lp + "hc_attn_fn").data),
+                    static_cast<const float*>(weights_->get(lp + "hc_attn_scale").data),
+                    static_cast<const float*>(weights_->get(lp + "hc_attn_base").data),
+                    attn_pre, attn_post, attn_comb, B, D, hc, cfg_.hc_sinkhorn_iters, cfg_.rms_norm_eps, cfg_.hc_eps, stream_);
+            } else {
+                kernels::launch_hc_mixes_sinkhorn(
+                    h_d,
+                    static_cast<const float*>(weights_->get(lp + "hc_attn_fn").data),
+                    static_cast<const float*>(weights_->get(lp + "hc_attn_scale").data),
+                    static_cast<const float*>(weights_->get(lp + "hc_attn_base").data),
+                    attn_pre, attn_post, attn_comb, B, D, hc, cfg_.hc_sinkhorn_iters, cfg_.rms_norm_eps, cfg_.hc_eps, stream_);
+                kernels::launch_hc_pre_rmsnorm(h_d, pre_d, anw_bf16, anw_f32, x_norm, B, D, hc, cfg_.rms_norm_eps, stream_);
+            }
 
-        // DSparkAttention: append main_x KV to mtp_window_kv_[m] if not already seeded, concat draft KV
-        const auto& kvnw = weights_->get(ap + "kv_norm.weight");
-        if (!main_kv_already_seeded) {
-            auto* mkv = scratch_.alloc<__nv_bfloat16>(cfg_.head_dim);
-            auto* mkvn = scratch_.alloc<__nv_bfloat16>(cfg_.head_dim);
-            kernels::launch_linear(mx_norm, weights_->get(ap + "wkv.weight"), mkv, 1, cfg_.head_dim, D, false, stream_);
-            kernels::launch_rmsnorm(mkv,
+            const auto& kvnw = weights_->get(ap + "kv_norm.weight");
+            if (!main_kv_already_seeded) {
+                auto* mkv = scratch_.alloc<__nv_bfloat16>(cfg_.head_dim);
+                auto* mkvn = scratch_.alloc<__nv_bfloat16>(cfg_.head_dim);
+                kernels::launch_linear(mx_norm, weights_->get(ap + "wkv.weight"), mkv, 1, cfg_.head_dim, D, false, stream_);
+                kernels::launch_rmsnorm(mkv,
+                                        kvnw.dtype == TensorDType::BF16 ? static_cast<const __nv_bfloat16*>(kvnw.data) : nullptr,
+                                        kvnw.dtype == TensorDType::FP32 ? static_cast<const float*>(kvnw.data) : nullptr,
+                                        mkvn, 1, cfg_.head_dim, cfg_.rms_norm_eps, stream_);
+                kernels::launch_apply_rope_tail(mkvn, rope_cos_sw_.as<float>(), rope_sin_sw_.as<float>(),
+                                                mpos_dev, 1, 1, cfg_.head_dim, cfg_.qk_rope_head_dim, false, stream_, rope_len_);
+                kernels::launch_act_quant_fp8_inplace(mkvn, 1, cfg_.head_dim, stream_);
+                SPARK_CUDA_CHECK(cudaMemcpyAsync(
+                    mtp_window_kv_[m].as<__nv_bfloat16>() + static_cast<size_t>(cur_pos % win) * cfg_.head_dim,
+                    mkvn, static_cast<size_t>(cfg_.head_dim) * 2, cudaMemcpyDeviceToDevice, stream_));
+            }
+
+            kernels::launch_linear(x_norm, weights_->get(ap + "wq_a.weight"), qr, B, cfg_.q_lora_rank, D, false, stream_);
+            const auto& qnw = weights_->get(ap + "q_norm.weight");
+            kernels::launch_rmsnorm(qr,
+                                    qnw.dtype == TensorDType::BF16 ? static_cast<const __nv_bfloat16*>(qnw.data) : nullptr,
+                                    qnw.dtype == TensorDType::FP32 ? static_cast<const float*>(qnw.data) : nullptr,
+                                    qrn, B, cfg_.q_lora_rank, cfg_.rms_norm_eps, stream_);
+            kernels::launch_linear(qrn, weights_->get(ap + "wq_b.weight"), q, B, n_local_heads * cfg_.head_dim, cfg_.q_lora_rank, false, stream_);
+            kernels::launch_apply_rope_tail(q, rope_cos_sw_.as<float>(), rope_sin_sw_.as<float>(),
+                                            dpos_dev, B, n_local_heads, cfg_.head_dim, cfg_.qk_rope_head_dim, false, stream_, rope_len_);
+
+            kernels::launch_linear(x_norm, weights_->get(ap + "wkv.weight"), dkv, B, cfg_.head_dim, D, false, stream_);
+            kernels::launch_rmsnorm(dkv,
                                     kvnw.dtype == TensorDType::BF16 ? static_cast<const __nv_bfloat16*>(kvnw.data) : nullptr,
                                     kvnw.dtype == TensorDType::FP32 ? static_cast<const float*>(kvnw.data) : nullptr,
-                                    mkvn, 1, cfg_.head_dim, cfg_.rms_norm_eps, stream_);
-            kernels::launch_apply_rope_tail(mkvn, rope_cos_sw_.as<float>(), rope_sin_sw_.as<float>(),
-                                            mpos_dev, 1, 1, cfg_.head_dim, cfg_.qk_rope_head_dim, false, stream_, rope_len_);
-            kernels::launch_act_quant_fp8_inplace(mkvn, 1, cfg_.head_dim, stream_);
-            SPARK_CUDA_CHECK(cudaMemcpyAsync(
-                mtp_window_kv_[m].as<__nv_bfloat16>() + static_cast<size_t>(cur_pos % win) * cfg_.head_dim,
-                mkvn, static_cast<size_t>(cfg_.head_dim) * 2, cudaMemcpyDeviceToDevice, stream_));
-        }
+                                    dkvn, B, cfg_.head_dim, cfg_.rms_norm_eps, stream_);
+            kernels::launch_apply_rope_tail(dkvn, rope_cos_sw_.as<float>(), rope_sin_sw_.as<float>(),
+                                            dpos_dev, B, 1, cfg_.head_dim, cfg_.qk_rope_head_dim, false, stream_, rope_len_);
+            kernels::launch_act_quant_fp8_inplace(dkvn, B, cfg_.head_dim, stream_);
 
-        auto* qr = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(B) * cfg_.q_lora_rank);
-        auto* qrn = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(B) * cfg_.q_lora_rank);
-        auto* q = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(B) * n_local_heads * cfg_.head_dim);
-        auto* dkv = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(B) * cfg_.head_dim);
-        auto* dkvn = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(B) * cfg_.head_dim);
+            kernels::launch_concat_bf16_rows(mtp_window_kv_[m].as<__nv_bfloat16>(), win * cfg_.head_dim,
+                                             dkvn, B * cfg_.head_dim, kv_cat, stream_);
 
-        kernels::launch_linear(x_norm, weights_->get(ap + "wq_a.weight"), qr, B, cfg_.q_lora_rank, D, false, stream_);
-        const auto& qnw = weights_->get(ap + "q_norm.weight");
-        kernels::launch_rmsnorm(qr,
-                                qnw.dtype == TensorDType::BF16 ? static_cast<const __nv_bfloat16*>(qnw.data) : nullptr,
-                                qnw.dtype == TensorDType::FP32 ? static_cast<const float*>(qnw.data) : nullptr,
-                                qrn, B, cfg_.q_lora_rank, cfg_.rms_norm_eps, stream_);
-        kernels::launch_linear(qrn, weights_->get(ap + "wq_b.weight"), q, B, n_local_heads * cfg_.head_dim, cfg_.q_lora_rank, false, stream_);
-        kernels::launch_apply_rope_tail(q, rope_cos_sw_.as<float>(), rope_sin_sw_.as<float>(),
-                                        dpos_dev, B, n_local_heads, cfg_.head_dim, cfg_.qk_rope_head_dim, false, stream_, rope_len_);
+            const auto* sink_t = weights_->find(ap + "attn_sink");
+            kernels::launch_csa2_sparse_attn(q, kv_cat, nullptr, nullptr,
+                                             sink_t ? static_cast<const float*>(sink_t->data) : nullptr,
+                                             d_idxs_dev, ao, B, n_local_heads, cfg_.head_dim, win + B, 0, total_k,
+                                             1.0f / std::sqrt(static_cast<float>(cfg_.head_dim)), stream_);
+            kernels::launch_apply_rope_tail(ao, rope_cos_sw_.as<float>(), rope_sin_sw_.as<float>(),
+                                            dpos_dev, B, n_local_heads, cfg_.head_dim, cfg_.qk_rope_head_dim, true, stream_, rope_len_);
+            kernels::launch_act_quant_fp8_inplace(ao, B * n_local_heads, cfg_.head_dim, stream_);
 
-        kernels::launch_linear(x_norm, weights_->get(ap + "wkv.weight"), dkv, B, cfg_.head_dim, D, false, stream_);
-        kernels::launch_rmsnorm(dkv,
-                                kvnw.dtype == TensorDType::BF16 ? static_cast<const __nv_bfloat16*>(kvnw.data) : nullptr,
-                                kvnw.dtype == TensorDType::FP32 ? static_cast<const float*>(kvnw.data) : nullptr,
-                                dkvn, B, cfg_.head_dim, cfg_.rms_norm_eps, stream_);
-        kernels::launch_apply_rope_tail(dkvn, rope_cos_sw_.as<float>(), rope_sin_sw_.as<float>(),
-                                        dpos_dev, B, 1, cfg_.head_dim, cfg_.qk_rope_head_dim, false, stream_, rope_len_);
-        kernels::launch_act_quant_fp8_inplace(dkvn, B, cfg_.head_dim, stream_);
+            int gid = (n_local_heads * cfg_.head_dim) / n_local_groups;
+            kernels::launch_grouped_wo_a_tensor(ao, weights_->get(ap + "wo_a.weight"),
+                                                wom, B, n_local_groups, cfg_.o_lora_rank, gid, stream_);
+            const auto& wob = weights_->get(ap + "wo_b.weight");
+            if (tp_attn && !use_bf16_rdma_) {
+                kernels::launch_linear_f32_out(wom, wob, y_acc_f32, B, D, n_local_groups * cfg_.o_lora_rank, false, stream_);
+            } else {
+                kernels::launch_linear(wom, wob, sub_out, B, D, n_local_groups * cfg_.o_lora_rank, false, stream_);
+            }
+        });
 
-        SPARK_CUDA_CHECK(cudaMemcpyAsync(kv_cat, mtp_window_kv_[m].data(), static_cast<size_t>(win) * cfg_.head_dim * 2, cudaMemcpyDeviceToDevice, stream_));
-        SPARK_CUDA_CHECK(cudaMemcpyAsync(kv_cat + static_cast<size_t>(win) * cfg_.head_dim, dkvn, static_cast<size_t>(B) * cfg_.head_dim * 2, cudaMemcpyDeviceToDevice, stream_));
-
-        auto* ao = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(B) * n_local_heads * cfg_.head_dim);
-        const auto* sink_t = weights_->find(ap + "attn_sink");
-        kernels::launch_csa2_sparse_attn(q, kv_cat, nullptr, nullptr,
-                                         sink_t ? static_cast<const float*>(sink_t->data) : nullptr,
-                                         d_idxs_dev, ao, B, n_local_heads, cfg_.head_dim, win + B, 0, total_k,
-                                         1.0f / std::sqrt(static_cast<float>(cfg_.head_dim)), stream_);
-        kernels::launch_apply_rope_tail(ao, rope_cos_sw_.as<float>(), rope_sin_sw_.as<float>(),
-                                        dpos_dev, B, n_local_heads, cfg_.head_dim, cfg_.qk_rope_head_dim, true, stream_, rope_len_);
-        kernels::launch_act_quant_fp8_inplace(ao, B * n_local_heads, cfg_.head_dim, stream_);
-
-        int gid = (n_local_heads * cfg_.head_dim) / n_local_groups;
-        auto* wom = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(B) * n_local_groups * cfg_.o_lora_rank);
-        kernels::launch_grouped_wo_a_tensor(ao, weights_->get(ap + "wo_a.weight"),
-                                            wom, B, n_local_groups, cfg_.o_lora_rank, gid, stream_);
-        const auto& wob = weights_->get(ap + "wo_b.weight");
         if (tp_attn) {
             if (use_bf16_rdma_) {
-                kernels::launch_linear(wom, wob, sub_out, B, D, n_local_groups * cfg_.o_lora_rank, false, stream_);
                 comm_->all_reduce_sum_bf16(reinterpret_cast<uint16_t*>(sub_out), static_cast<size_t>(B) * D, stream_);
-                kernels::launch_hc_post_bf16_update(sub_out, h_d, attn_post, attn_comb, h_next, nullptr, nullptr, B, D, hc, stream_);
             } else {
-                auto* pf32 = scratch_.alloc<float>(static_cast<size_t>(B) * D);
-                kernels::launch_linear_f32_out(wom, wob, pf32, B, D, n_local_groups * cfg_.o_lora_rank, false, stream_);
-                comm_->all_reduce_sum_f32(pf32, static_cast<size_t>(B) * D, stream_);
-                kernels::launch_hc_post_f32_update(pf32, h_d, attn_post, attn_comb, h_next, nullptr, nullptr, B, D, hc, stream_);
+                comm_->all_reduce_sum_f32(y_acc_f32, static_cast<size_t>(B) * D, stream_);
             }
-        } else {
-            kernels::launch_linear(wom, wob, sub_out, B, D, n_local_groups * cfg_.o_lora_rank, false, stream_);
-            kernels::launch_hc_post(sub_out, h_d, attn_post, attn_comb, h_next, B, D, hc, stream_);
         }
 
-        // MTP MoE sub-block
-        auto* ffn_pre = scratch_.alloc<float>(static_cast<size_t>(B) * hc);
-        auto* ffn_post = scratch_.alloc<float>(static_cast<size_t>(B) * hc);
-        auto* ffn_comb = scratch_.alloc<float>(static_cast<size_t>(B) * hc * hc);
-        kernels::launch_hc_mixes_sinkhorn(
-            h_next,
-            static_cast<const float*>(weights_->get(lp + "hc_ffn_fn").data),
-            static_cast<const float*>(weights_->get(lp + "hc_ffn_scale").data),
-            static_cast<const float*>(weights_->get(lp + "hc_ffn_base").data),
-            ffn_pre, ffn_post, ffn_comb, B, D, hc, cfg_.hc_sinkhorn_iters, cfg_.rms_norm_eps, cfg_.hc_eps, stream_);
-        const auto& fnw = weights_->get(lp + "ffn_norm.weight");
-        kernels::launch_hc_pre_rmsnorm(h_next, attn_pre,
-                                       fnw.dtype == TensorDType::BF16 ? static_cast<const __nv_bfloat16*>(fnw.data) : nullptr,
-                                       fnw.dtype == TensorDType::FP32 ? static_cast<const float*>(fnw.data) : nullptr,
-                                       x_norm, B, D, hc, cfg_.rms_norm_eps, stream_);
-        run_moe(cfg_.num_hidden_layers + m, x_norm, sub_out, B, true, m);
-        kernels::launch_hc_post(sub_out, h_next, ffn_post, ffn_comb, h_d, B, D, hc, stream_);
-        SPARK_CUDA_CHECK(cudaMemcpyAsync(pre_d, ffn_pre, static_cast<size_t>(B) * hc * 4, cudaMemcpyDeviceToDevice, stream_));
+        // MTP MoE sub-block (segmented CUDA Graph when can_graph_dspark, else fused eager run_moe!)
+        const MoEPartition& mp = mtp_moe_part_[m];
+        const auto* sh_w1_p = weights_->find(fp + "shared_experts.w1.weight");
+        const int sh_inter = sh_w1_p ? static_cast<int>(sh_w1_p->shape[0]) : 0;
+        const bool can_seg_mtp_moe = all_mtp_seg_ok;
+
+        if (can_seg_mtp_moe) {
+            run_or_cap_mtp(gf, wf, [&]() {
+                const auto& fnw = weights_->get(lp + "ffn_norm.weight");
+                const auto* fnw_bf16 = fnw.dtype == TensorDType::BF16 ? static_cast<const __nv_bfloat16*>(fnw.data) : nullptr;
+                const auto* fnw_f32  = fnw.dtype == TensorDType::FP32 ? static_cast<const float*>(fnw.data) : nullptr;
+                if (tp_attn && !use_bf16_rdma_) {
+                    kernels::launch_hc_post_f32_pre_rmsnorm(
+                        y_acc_f32, h_d, attn_post, attn_comb, h_next, nullptr, nullptr,
+                        attn_pre, fnw_bf16, fnw_f32, x_norm, B, D, hc, cfg_.rms_norm_eps, stream_);
+                } else {
+                    kernels::launch_hc_post_bf16_pre_rmsnorm(
+                        sub_out, h_d, attn_post, attn_comb, h_next, nullptr, nullptr,
+                        attn_pre, fnw_bf16, fnw_f32, x_norm, B, D, hc, cfg_.rms_norm_eps, stream_);
+                }
+                kernels::launch_hc_mixes_sinkhorn(
+                    h_next,
+                    static_cast<const float*>(weights_->get(lp + "hc_ffn_fn").data),
+                    static_cast<const float*>(weights_->get(lp + "hc_ffn_scale").data),
+                    static_cast<const float*>(weights_->get(lp + "hc_ffn_base").data),
+                    ffn_pre, ffn_post, ffn_comb, B, D, hc, cfg_.hc_sinkhorn_iters, cfg_.rms_norm_eps, cfg_.hc_eps, stream_);
+
+                const auto& sh_w1 = *sh_w1_p;
+                const auto& sh_w3 = weights_->get(fp + "shared_experts.w3.weight");
+                const auto& sh_w2 = weights_->get(fp + "shared_experts.w2.weight");
+                SPARK_CUDA_CHECK(cudaEventRecord(ev_xnorm_ready_, stream_));
+                SPARK_CUDA_CHECK(cudaStreamWaitEvent(shared_stream_, ev_xnorm_ready_, 0));
+                kernels::launch_shared_w13_swiglu(x_norm, sh_w1, sh_w3,
+                                                  decode_g_buf_.as<__nv_bfloat16>(), decode_u_buf_.as<__nv_bfloat16>(),
+                                                  shared_act_buf_.as<__nv_bfloat16>(), B, sh_inter, D,
+                                                  cfg_.swiglu_limit, shared_stream_);
+                kernels::launch_linear_f32_out(shared_act_buf_.as<__nv_bfloat16>(), sh_w2,
+                                               shared_out_f32_.as<float>(), B, D, sh_inter, false, shared_stream_);
+                SPARK_CUDA_CHECK(cudaEventRecord(ev_shared_done_, shared_stream_));
+
+                auto* rlog = decode_router_logits_.as<float>();
+                auto* tw = decode_topk_w_.as<float>();
+                auto* ti = decode_topk_i_.as<int32_t>();
+                kernels::launch_linear_f32_out(x_norm, weights_->get(fp + "gate.weight"),
+                                               rlog, B, cfg_.dspark_n_routed_experts, D, false, stream_);
+                const auto* gbias = weights_->find(fp + "gate.bias");
+                kernels::launch_moe_gate(rlog, gbias ? static_cast<const float*>(gbias->data) : nullptr,
+                                         tw, ti, B, cfg_.dspark_n_routed_experts, mtp_topk,
+                                         cfg_.norm_topk_prob, cfg_.routed_scaling_factor, stream_, 1.0f);
+
+                SPARK_CUDA_CHECK(cudaMemsetAsync(y_acc_f32, 0, static_cast<size_t>(B) * D * sizeof(float), stream_));
+                kernels::launch_moe_decode_w13_swiglu_mxfp4(
+                    x_norm, mtp_expert_descs_[m].as<kernels::ExpertWeightDesc>(),
+                    ti, tw, decode_act_buf_.as<__nv_bfloat16>(),
+                    mp.exp_start, mp.exp_count, mtp_topk, D, mp.inter_dim,
+                    cfg_.swiglu_limit, stream_, B);
+                kernels::launch_moe_decode_w2_reduce_mxfp4(
+                    decode_act_buf_.as<__nv_bfloat16>(), mtp_expert_descs_[m].as<kernels::ExpertWeightDesc>(),
+                    ti, y_acc_f32, mp.exp_start, mp.exp_count, mtp_topk, D, mp.inter_dim,
+                    stream_, B, /*reuse_groups=*/true, shared_out_f32_.as<float>(),
+                    use_bf16_rdma_ ? sub_out : nullptr, ev_shared_done_);
+            });
+
+            if (use_bf16_rdma_) {
+                comm_->all_reduce_sum_bf16(reinterpret_cast<uint16_t*>(sub_out), static_cast<size_t>(B) * D, stream_);
+                if (!can_graph_dspark) {
+                    kernels::launch_hc_post_bf16_update(
+                        sub_out, h_next, ffn_post, ffn_comb, h_d, pre_d, ffn_pre, B, D, hc, stream_);
+                }
+            } else {
+                comm_->all_reduce_sum_f32(y_acc_f32, static_cast<size_t>(B) * D, stream_);
+                if (!can_graph_dspark) {
+                    kernels::launch_hc_post_f32_update(
+                        y_acc_f32, h_next, ffn_post, ffn_comb, h_d, pre_d, ffn_pre, B, D, hc, stream_);
+                }
+            }
+        } else {
+            const auto& fnw = weights_->get(lp + "ffn_norm.weight");
+            const auto* fnw_bf16 = fnw.dtype == TensorDType::BF16 ? static_cast<const __nv_bfloat16*>(fnw.data) : nullptr;
+            const auto* fnw_f32  = fnw.dtype == TensorDType::FP32 ? static_cast<const float*>(fnw.data) : nullptr;
+            if (tp_attn && !use_bf16_rdma_) {
+                kernels::launch_hc_post_f32_pre_rmsnorm(
+                    y_acc_f32, h_d, attn_post, attn_comb, h_next, nullptr, nullptr,
+                    attn_pre, fnw_bf16, fnw_f32, x_norm, B, D, hc, cfg_.rms_norm_eps, stream_);
+            } else {
+                kernels::launch_hc_post_bf16_pre_rmsnorm(
+                    sub_out, h_d, attn_post, attn_comb, h_next, nullptr, nullptr,
+                    attn_pre, fnw_bf16, fnw_f32, x_norm, B, D, hc, cfg_.rms_norm_eps, stream_);
+            }
+            kernels::launch_hc_mixes_sinkhorn(
+                h_next,
+                static_cast<const float*>(weights_->get(lp + "hc_ffn_fn").data),
+                static_cast<const float*>(weights_->get(lp + "hc_ffn_scale").data),
+                static_cast<const float*>(weights_->get(lp + "hc_ffn_base").data),
+                ffn_pre, ffn_post, ffn_comb, B, D, hc, cfg_.hc_sinkhorn_iters, cfg_.rms_norm_eps, cfg_.hc_eps, stream_);
+            const size_t moe_mark = scratch_.mark();
+            run_moe(cfg_.num_hidden_layers + m, x_norm, sub_out, B, true, m);
+            scratch_.restore(moe_mark);
+            if (!can_graph_dspark) {
+                kernels::launch_hc_post_bf16_update(
+                    sub_out, h_next, ffn_post, ffn_comb, h_d, pre_d, ffn_pre, B, D, hc, stream_);
+            }
+        }
     }
 
     // 3. Final DSpark Head + Markov Head + Confidence Head (preserving BF16->FP32 precision!)
     std::string last_p = "mtp." + std::to_string(cfg_.num_nextn_predict_layers - 1) + ".";
-    kernels::launch_hc_pre(h_d, pre_d, x_col, B, D, hc, stream_);
-    const auto& lnorm = weights_->get(last_p + "norm.weight");
-    kernels::launch_rmsnorm(x_col,
-                            lnorm.dtype == TensorDType::BF16 ? static_cast<const __nv_bfloat16*>(lnorm.data) : nullptr,
-                            lnorm.dtype == TensorDType::FP32 ? static_cast<const float*>(lnorm.data) : nullptr,
-                            x_norm, B, D, cfg_.rms_norm_eps, stream_);
+    run_or_cap_mtp(dspark_head_graph_, dspark_head_warmed_, [&]() {
+        if (can_graph_dspark && cfg_.num_nextn_predict_layers > 0) {
+            if (use_bf16_rdma_ || comm_->world_size() == 1) {
+                kernels::launch_hc_post_bf16_update(
+                    sub_out, h_next, ffn_post, ffn_comb, h_d, pre_d, ffn_pre, B, D, hc, stream_);
+            } else {
+                kernels::launch_hc_post_f32_update(
+                    y_acc_f32, h_next, ffn_post, ffn_comb, h_d, pre_d, ffn_pre, B, D, hc, stream_);
+            }
+        }
+        kernels::launch_hc_pre(h_d, pre_d, x_col, B, D, hc, stream_);
+        const auto& lnorm = weights_->get(last_p + "norm.weight");
+        kernels::launch_rmsnorm(x_col,
+                                lnorm.dtype == TensorDType::BF16 ? static_cast<const __nv_bfloat16*>(lnorm.data) : nullptr,
+                                lnorm.dtype == TensorDType::FP32 ? static_cast<const float*>(lnorm.data) : nullptr,
+                                x_norm, B, D, cfg_.rms_norm_eps, stream_);
+        kernels::launch_linear_f32_out(x_norm, head_w, logits_local_.as<float>(), B, local_v, D, false, stream_);
+    });
 
-    const auto& head_w = weights_->get("head.weight");
-    int local_v = static_cast<int>(head_w.shape[0]);
-    int hs = (local_v < cfg_.vocab_size) ? v_start : 0;
-    if (logits_local_.bytes() < static_cast<size_t>(B) * static_cast<size_t>(local_v) * sizeof(float)) {
-        logits_local_.allocate(static_cast<size_t>(B) * static_cast<size_t>(local_v) * sizeof(float));
-    }
-    kernels::launch_linear_f32_out(x_norm, head_w, logits_local_.as<float>(), B, local_v, D, false, stream_);
-
-    // Autoregressive Markov bias + Confidence gate + GPU Argmax (8-byte inline RDMA per draft token!)
+    // Autoregressive Markov bias + Confidence gate + GPU Argmax (zero D2D/H2D/D2H copies per draft token!)
     const auto* mk_emb = weights_->find(last_p + "markov_head.embed.weight");
     const auto* mk_head = weights_->find(last_p + "markov_head.head.weight");
     const auto* conf_proj = weights_->find(last_p + "confidence_head.proj.weight");
@@ -305,12 +517,11 @@ std::vector<int32_t> DeepSeekV41Model::run_dspark_draft_dev(int32_t last_tok,
 
     std::vector<int32_t> drafted;
     int32_t prev_id = last_tok;
-    if (gpu_markov_fast) {
-        auto* pid_dev = scratch_.alloc<int32_t>(1);
+    if (gpu_markov_fast && dspark_step_host_ != nullptr && dspark_step_dev_ != nullptr) {
         int mr = cfg_.dspark_markov_rank;
-        auto* mk_e_dev = scratch_.alloc<__nv_bfloat16>(std::max(1, mr));
-        auto* cat_dev = scratch_.alloc<__nv_bfloat16>(D + std::max(1, mr));
-        auto* c_out = scratch_.alloc<float>(1);
+        auto* mk_e_dev = (dspark_mk_e_.bytes() >= static_cast<size_t>(std::max(1, mr)) * sizeof(__nv_bfloat16))
+                             ? dspark_mk_e_.as<__nv_bfloat16>()
+                             : scratch_.alloc<__nv_bfloat16>(std::max(1, mr));
 
         const bool use_opt_stop = (conf_threshold < 0.0f) || RuntimeConfig::global().optimal_stop;
         float p_cum = 1.0f;
@@ -322,47 +533,39 @@ std::vector<int32_t> DeepSeekV41Model::run_dspark_draft_dev(int32_t last_tok,
             float* row_local = logits_local_.as<float>() + static_cast<size_t>(i) * local_v;
             bool has_mke = false;
             if (mk_emb && mk_head) {
-                SPARK_CUDA_CHECK(cudaMemcpyAsync(pid_dev, &prev_id, 4, cudaMemcpyHostToDevice, stream_));
                 bool ms = (mk_emb->shape[0] < cfg_.vocab_size);
-                kernels::launch_parallel_embedding(pid_dev, static_cast<const __nv_bfloat16*>(mk_emb->data),
-                                                   mk_e_dev, 1, mr, ms ? v_start : 0, ms ? v_count : cfg_.vocab_size, stream_);
+                kernels::launch_parallel_embedding_scalar(
+                    prev_id, static_cast<const __nv_bfloat16*>(mk_emb->data),
+                    mk_e_dev, mr, ms ? v_start : 0, ms ? v_count : cfg_.vocab_size, stream_);
                 if (ms && comm_->world_size() > 1) {
                     comm_->all_reduce_sum_bf16(reinterpret_cast<uint16_t*>(mk_e_dev), mr, stream_);
                 }
-                // Accumulate Markov bias directly in-place on GPU shard (zero 517 KB RDMA AllGather!)
                 kernels::launch_linear_f32_out(mk_e_dev, *mk_head, row_local, 1, local_v, mr, true, stream_);
                 has_mke = true;
             }
-            float clogit = 0.0f;
-            bool has_conf = (conf_proj && has_mke);
-            if (has_conf) {
-                SPARK_CUDA_CHECK(cudaMemcpyAsync(cat_dev, x_col + static_cast<size_t>(i) * D, D * 2, cudaMemcpyDeviceToDevice, stream_));
-                SPARK_CUDA_CHECK(cudaMemcpyAsync(cat_dev + D, mk_e_dev, mr * 2, cudaMemcpyDeviceToDevice, stream_));
-                kernels::launch_linear_f32_out(cat_dev, *conf_proj, c_out, 1, 1, D + mr, false, stream_);
-                SPARK_CUDA_CHECK(cudaMemcpyAsync(&clogit, c_out, 4, cudaMemcpyDeviceToHost, stream_));
-            }
-            // Fuse GPU argmax + clogit sync into ONE single 12-byte inline RDMA all_gather (halves draft RTTs!)
-            if (argmax_vals_dev_.bytes() < sizeof(float)) {
-                argmax_vals_dev_.allocate(sizeof(float));
-                argmax_idxs_dev_.allocate(sizeof(int32_t));
-            }
-            kernels::launch_argmax_f32(row_local, argmax_vals_dev_.as<float>(), argmax_idxs_dev_.as<int32_t>(),
-                                       1, local_v, hs, stream_);
-            float local_val = 0.0f;
-            int32_t tok = 0;
-            SPARK_CUDA_CHECK(cudaMemcpyAsync(&local_val, argmax_vals_dev_.data(), sizeof(float), cudaMemcpyDeviceToHost, stream_));
-            SPARK_CUDA_CHECK(cudaMemcpyAsync(&tok, argmax_idxs_dev_.data(), sizeof(int32_t), cudaMemcpyDeviceToHost, stream_));
+            const bool has_conf = (conf_proj != nullptr && has_mke);
+            kernels::launch_dspark_conf_argmax_f32(
+                row_local, local_v, hs,
+                x_col + static_cast<size_t>(i) * D, mk_e_dev, D, mr,
+                has_conf ? conf_proj : nullptr, dspark_step_dev_, stream_);
             SPARK_CUDA_CHECK(cudaStreamSynchronize(stream_));
+            float local_val = dspark_step_host_->best_val;
+            int32_t tok = dspark_step_host_->best_idx;
+            float clogit = has_conf ? dspark_step_host_->clogit : 0.0f;
             if (comm_->world_size() > 1 && (local_v < cfg_.vocab_size || has_conf)) {
                 struct DraftArgConf { float val; int32_t idx; float clogit; };
                 DraftArgConf my_ac{local_val, tok, clogit};
-                std::vector<DraftArgConf> all_ac(static_cast<size_t>(comm_->world_size()));
-                comm_->all_gather_bytes_host(&my_ac, all_ac.data(), sizeof(DraftArgConf));
+                DraftArgConf all_ac[16];
+                std::vector<DraftArgConf> all_ac_vec;
+                DraftArgConf* ac_ptr = (comm_->world_size() <= 16)
+                                           ? all_ac
+                                           : (all_ac_vec.resize(static_cast<size_t>(comm_->world_size())), all_ac_vec.data());
+                comm_->all_gather_bytes_host(&my_ac, ac_ptr, sizeof(DraftArgConf));
                 if (local_v < cfg_.vocab_size) {
-                    float bv = all_ac[0].val;
-                    int32_t bi = all_ac[0].idx;
+                    float bv = ac_ptr[0].val;
+                    int32_t bi = ac_ptr[0].idx;
                     for (int w = 1; w < comm_->world_size(); ++w) {
-                        const auto& cand = all_ac[static_cast<size_t>(w)];
+                        const auto& cand = ac_ptr[w];
                         if (cand.val > bv || (cand.val == bv && cand.idx < bi)) {
                             bv = cand.val;
                             bi = cand.idx;
@@ -370,7 +573,7 @@ std::vector<int32_t> DeepSeekV41Model::run_dspark_draft_dev(int32_t last_tok,
                     }
                     tok = bi;
                 }
-                if (has_conf) clogit = all_ac[0].clogit;
+                if (has_conf) clogit = ac_ptr[0].clogit;
             }
             float conf_prob = has_conf ? (1.0f / (1.0f + std::exp(-clogit))) : 1.0f;
             if (out_conf) out_conf->push_back(conf_prob);
@@ -422,6 +625,7 @@ std::vector<int32_t> DeepSeekV41Model::run_dspark_draft_dev(int32_t last_tok,
             }
             int mlv = static_cast<int>(mk_head->shape[0]);
             if (logits_local_.bytes() < static_cast<size_t>(mlv) * sizeof(float)) {
+                invalidate_decode_graphs();
                 logits_local_.allocate(static_cast<size_t>(mlv) * sizeof(float));
             }
             kernels::launch_linear_f32_out(mk_e_dev, *mk_head, logits_local_.as<float>(), 1, mlv, mr, false, stream_);
@@ -712,20 +916,29 @@ bool DeepSeekV41Model::run_dspark_draft_batch_dev(const std::vector<DraftSlotReq
         kernels::launch_grouped_wo_a_tensor(ao, weights_->get(ap + "wo_a.weight"),
                                             wom, M_d, n_local_groups, cfg_.o_lora_rank, gid, stream_);
         const auto& wob = weights_->get(ap + "wo_b.weight");
+        const auto& fnw = weights_->get(lp + "ffn_norm.weight");
+        const auto* fnw_bf16 = fnw.dtype == TensorDType::BF16 ? static_cast<const __nv_bfloat16*>(fnw.data) : nullptr;
+        const auto* fnw_f32  = fnw.dtype == TensorDType::FP32 ? static_cast<const float*>(fnw.data) : nullptr;
         if (tp_attn) {
             if (use_bf16_rdma_) {
                 kernels::launch_linear(wom, wob, sub_out, M_d, D, n_local_groups * cfg_.o_lora_rank, false, stream_);
                 comm_->all_reduce_sum_bf16(reinterpret_cast<uint16_t*>(sub_out), static_cast<size_t>(M_d) * D, stream_);
-                kernels::launch_hc_post_bf16_update(sub_out, h_d, attn_post, attn_comb, h_next, nullptr, nullptr, M_d, D, hc, stream_);
+                kernels::launch_hc_post_bf16_pre_rmsnorm(
+                    sub_out, h_d, attn_post, attn_comb, h_next, nullptr, nullptr,
+                    attn_pre, fnw_bf16, fnw_f32, x_norm, M_d, D, hc, cfg_.rms_norm_eps, stream_);
             } else {
                 auto* pf32 = scratch_.alloc<float>(static_cast<size_t>(M_d) * D);
                 kernels::launch_linear_f32_out(wom, wob, pf32, M_d, D, n_local_groups * cfg_.o_lora_rank, false, stream_);
                 comm_->all_reduce_sum_f32(pf32, static_cast<size_t>(M_d) * D, stream_);
-                kernels::launch_hc_post_f32_update(pf32, h_d, attn_post, attn_comb, h_next, nullptr, nullptr, M_d, D, hc, stream_);
+                kernels::launch_hc_post_f32_pre_rmsnorm(
+                    pf32, h_d, attn_post, attn_comb, h_next, nullptr, nullptr,
+                    attn_pre, fnw_bf16, fnw_f32, x_norm, M_d, D, hc, cfg_.rms_norm_eps, stream_);
             }
         } else {
             kernels::launch_linear(wom, wob, sub_out, M_d, D, n_local_groups * cfg_.o_lora_rank, false, stream_);
-            kernels::launch_hc_post(sub_out, h_d, attn_post, attn_comb, h_next, M_d, D, hc, stream_);
+            kernels::launch_hc_post_bf16_pre_rmsnorm(
+                sub_out, h_d, attn_post, attn_comb, h_next, nullptr, nullptr,
+                attn_pre, fnw_bf16, fnw_f32, x_norm, M_d, D, hc, cfg_.rms_norm_eps, stream_);
         }
 
         auto* ffn_pre = scratch_.alloc<float>(static_cast<size_t>(M_d) * hc);
@@ -737,14 +950,9 @@ bool DeepSeekV41Model::run_dspark_draft_batch_dev(const std::vector<DraftSlotReq
             static_cast<const float*>(weights_->get(lp + "hc_ffn_scale").data),
             static_cast<const float*>(weights_->get(lp + "hc_ffn_base").data),
             ffn_pre, ffn_post, ffn_comb, M_d, D, hc, cfg_.hc_sinkhorn_iters, cfg_.rms_norm_eps, cfg_.hc_eps, stream_);
-        const auto& fnw = weights_->get(lp + "ffn_norm.weight");
-        kernels::launch_hc_pre_rmsnorm(h_next, attn_pre,
-                                       fnw.dtype == TensorDType::BF16 ? static_cast<const __nv_bfloat16*>(fnw.data) : nullptr,
-                                       fnw.dtype == TensorDType::FP32 ? static_cast<const float*>(fnw.data) : nullptr,
-                                       x_norm, M_d, D, hc, cfg_.rms_norm_eps, stream_);
         run_moe(cfg_.num_hidden_layers + m, x_norm, sub_out, M_d, true, m);
-        kernels::launch_hc_post(sub_out, h_next, ffn_post, ffn_comb, h_d, M_d, D, hc, stream_);
-        SPARK_CUDA_CHECK(cudaMemcpyAsync(pre_d, ffn_pre, static_cast<size_t>(M_d) * hc * 4, cudaMemcpyDeviceToDevice, stream_));
+        kernels::launch_hc_post_bf16_update(
+            sub_out, h_next, ffn_post, ffn_comb, h_d, pre_d, ffn_pre, M_d, D, hc, stream_);
     }
 
     // 3. Final Head (transpose [C, B, D] -> [B, C, D] so logits_local_[i * C ..] is contiguous per draft step!)
@@ -765,6 +973,7 @@ bool DeepSeekV41Model::run_dspark_draft_batch_dev(const std::vector<DraftSlotReq
         }
     }
     if (logits_local_.bytes() < static_cast<size_t>(M_d) * local_v * sizeof(float)) {
+        invalidate_decode_graphs();
         logits_local_.allocate(static_cast<size_t>(M_d) * local_v * sizeof(float));
     }
     kernels::launch_linear_f32_out(x_norm_t, head_w, logits_local_.as<float>(), M_d, local_v, D, false, stream_);

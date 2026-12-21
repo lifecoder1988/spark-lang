@@ -20,6 +20,10 @@
 
 namespace spark {
 
+namespace kernels {
+struct DSparkStepOut;
+}
+
 struct GenerationParams {
     int max_new_tokens = 256;
     float temperature = 0.6f;
@@ -278,7 +282,10 @@ private:
                    int start_pos,
                    const std::vector<int32_t>& token_history,
                    std::vector<std::future<std::vector<uint16_t>>>* engram_prefetch = nullptr,
-                   const uint8_t* image_mask_dev = nullptr);
+                   const uint8_t* image_mask_dev = nullptr,
+                   __nv_bfloat16* shared_x_norm_buf = nullptr,
+                   bool* inout_x_norm_ready = nullptr,
+                   size_t scratch_base_mark = 0);
     void run_attention(int layer_id,
                        const __nv_bfloat16* x_norm,
                        __nv_bfloat16* attn_out,
@@ -422,6 +429,23 @@ private:
     GpuBuffer shared_out_f32_;
     GpuBuffer noise_emb_dev_;
     bool noise_emb_ready_ = false;
+    std::vector<cudaGraphExec_t> dspark_attn_graphs_;
+    std::vector<cudaGraphExec_t> dspark_ffn_graphs_;
+    cudaGraphExec_t dspark_head_graph_ = nullptr;
+    std::vector<uint8_t> dspark_attn_warmed_;
+    std::vector<uint8_t> dspark_ffn_warmed_;
+    uint8_t dspark_head_warmed_ = 0;
+    const void* dspark_primary_kv0_ptr_ = nullptr;
+    bool dspark_idxs_win_ready_ = false;
+    GpuBuffer dspark_emb0_;
+    GpuBuffer dspark_h_d_;
+    GpuBuffer dspark_pre_d_;
+    GpuBuffer dspark_dpos_;
+    GpuBuffer dspark_idxs_win_;
+    GpuBuffer dspark_kv_cat_;
+    GpuBuffer dspark_mk_e_;
+    kernels::DSparkStepOut* dspark_step_host_ = nullptr;
+    kernels::DSparkStepOut* dspark_step_dev_ = nullptr;
 
     int active_kv_source_layer_ = -1;
     GpuBuffer shared_topk_idxs_dev_;

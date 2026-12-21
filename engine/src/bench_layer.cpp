@@ -312,6 +312,322 @@ void bench_sm121a_tc_prefill_verify() {
     cudaStreamDestroy(stream);
 }
 
+void bench_tp3_bottleneck_roofline() {
+    // Exact TP=3 bottleneck rank (24 heads, 3 o_groups, local_inter=768, 384 routed MXFP4 experts)
+    // Allocates 64 distinct cold routed experts (401 MB > 16x 24 MiB L2) + 8 distinct mHC/dense sets
+    // so every timed iteration streams cold LPDDR5X weights instead of hitting L2!
+    const int D = 5120;
+    const int hc = 4;
+    const int I_local = 768;
+    const int H_local = 24;
+    const int G_local = 3;
+    const int H_dim = 512;
+    const int q_lora = 1280;
+    const int o_lora = 1024;
+    const int grp_in = (H_local * H_dim) / G_local;  // 4096
+    const int topk = 6;
+    const int n_pool_exp = 96;  // 96 * 6.267 MB = 601.6 MB cold MXFP4 pool (25x L2 cache!)
+
+    cudaStream_t stream = nullptr;
+    SPARK_CUDA_CHECK(cudaStreamCreate(&stream));
+
+    uint64_t rng = 0xD1B54A32D192ED03ULL;
+    auto fill_rand = [&](void* dst, size_t nbytes, bool avoid_fp8_nan = true) {
+        std::vector<uint8_t> tmp(nbytes);
+        uint64_t s = rng;
+        for (size_t i = 0; i < nbytes; ++i) {
+            s ^= s >> 12; s ^= s << 25; s ^= s >> 27;
+            uint8_t b = static_cast<uint8_t>((s * 2685821657736338717ULL) >> 56);
+            if (avoid_fp8_nan && (b & 0x7Fu) == 0x7Fu) b ^= 0x01u;
+            tmp[i] = b;
+        }
+        rng = s;
+        SPARK_CUDA_CHECK(cudaMemcpy(dst, tmp.data(), nbytes, cudaMemcpyHostToDevice));
+    };
+
+    auto make_mxfp8 = [&](int N, int K, GpuBuffer& dw, GpuBuffer& ds) -> MappedTensor {
+        dw.allocate(static_cast<size_t>(N) * K);
+        ds.allocate(static_cast<size_t>((N + 31) / 32) * ((K + 31) / 32));
+        fill_rand(dw.data(), dw.bytes(), true);
+        SPARK_CUDA_CHECK(cudaMemset(ds.data(), 125, ds.bytes()));
+        MappedTensor t;
+        t.dtype = TensorDType::MXFP8_UE8M0;
+        t.data = dw.data();
+        t.scale = ds.data();
+        return t;
+    };
+
+    // 8 cold sets of dense weights (~620 MB total) to defeat 24 MiB L2 caching
+    constexpr int kSets = 8;
+    std::vector<GpuBuffer> dense_bufs;
+    dense_bufs.reserve(kSets * 20);
+    struct DenseSet {
+        MappedTensor wqa, wqb, wkv, woa, wob, sh1, sh3, sh2, gate;
+        const float* hc_fn;
+        const float* hc_scale;
+        const float* hc_base;
+    };
+    std::vector<DenseSet> sets(kSets);
+    for (int s = 0; s < kSets; ++s) {
+        dense_bufs.emplace_back(); dense_bufs.emplace_back();
+        sets[s].wqa = make_mxfp8(q_lora, D, dense_bufs[dense_bufs.size() - 2], dense_bufs.back());
+        dense_bufs.emplace_back(); dense_bufs.emplace_back();
+        sets[s].wqb = make_mxfp8(H_local * H_dim, q_lora, dense_bufs[dense_bufs.size() - 2], dense_bufs.back());
+        dense_bufs.emplace_back(); dense_bufs.emplace_back();
+        sets[s].wkv = make_mxfp8(H_dim, D, dense_bufs[dense_bufs.size() - 2], dense_bufs.back());
+        dense_bufs.emplace_back(); dense_bufs.emplace_back();
+        sets[s].woa = make_mxfp8(G_local * o_lora, grp_in, dense_bufs[dense_bufs.size() - 2], dense_bufs.back());
+        dense_bufs.emplace_back(); dense_bufs.emplace_back();
+        sets[s].wob = make_mxfp8(D, G_local * o_lora, dense_bufs[dense_bufs.size() - 2], dense_bufs.back());
+        dense_bufs.emplace_back(); dense_bufs.emplace_back();
+        sets[s].sh1 = make_mxfp8(I_local, D, dense_bufs[dense_bufs.size() - 2], dense_bufs.back());
+        dense_bufs.emplace_back(); dense_bufs.emplace_back();
+        sets[s].sh3 = make_mxfp8(I_local, D, dense_bufs[dense_bufs.size() - 2], dense_bufs.back());
+        dense_bufs.emplace_back(); dense_bufs.emplace_back();
+        sets[s].sh2 = make_mxfp8(D, I_local, dense_bufs[dense_bufs.size() - 2], dense_bufs.back());
+        dense_bufs.emplace_back(384ULL * D * 2);
+        SPARK_CUDA_CHECK(cudaMemset(dense_bufs.back().data(), 0x38, dense_bufs.back().bytes()));
+        sets[s].gate.dtype = TensorDType::BF16;
+        sets[s].gate.data = dense_bufs.back().data();
+        dense_bufs.emplace_back(24ULL * hc * D * 4);
+        SPARK_CUDA_CHECK(cudaMemset(dense_bufs.back().data(), 0x3B, dense_bufs.back().bytes()));
+        sets[s].hc_fn = dense_bufs.back().as<float>();
+        dense_bufs.emplace_back(3 * 4);
+        sets[s].hc_scale = dense_bufs.back().as<float>();
+        dense_bufs.emplace_back(24 * 4);
+        sets[s].hc_base = dense_bufs.back().as<float>();
+    }
+
+    std::vector<GpuBuffer> exp_bufs;
+    exp_bufs.reserve(n_pool_exp * 6);
+    std::vector<kernels::ExpertWeightDesc> h_descs(n_pool_exp);
+    for (int e = 0; e < n_pool_exp; ++e) {
+        auto alloc_m4 = [&](int N, int K, const void*& dp, const void*& sp) {
+            exp_bufs.emplace_back(static_cast<size_t>(N) * (K / 2));
+            fill_rand(exp_bufs.back().data(), exp_bufs.back().bytes(), false);
+            dp = exp_bufs.back().data();
+            exp_bufs.emplace_back(static_cast<size_t>(N) * (K / 32));
+            SPARK_CUDA_CHECK(cudaMemset(exp_bufs.back().data(), 125, exp_bufs.back().bytes()));
+            sp = exp_bufs.back().data();
+        };
+        auto& ed = h_descs[e];
+        ed.expert_id = e;
+        ed.dtype = static_cast<uint32_t>(TensorDType::MXFP4_UE8M0);
+        ed.bpw_x100 = 425;
+        ed.flags = 0;
+        ed.w1_aux = ed.w3_aux = ed.w2_aux = nullptr;
+        alloc_m4(I_local, D, ed.w1_data, ed.w1_scale);
+        alloc_m4(I_local, D, ed.w3_data, ed.w3_scale);
+        alloc_m4(D, I_local, ed.w2_data, ed.w2_scale);
+    }
+    GpuBuffer d_descs(h_descs.size() * sizeof(kernels::ExpertWeightDesc));
+    SPARK_CUDA_CHECK(cudaMemcpy(d_descs.data(), h_descs.data(), d_descs.bytes(), cudaMemcpyHostToDevice));
+
+    const int max_m = 8192;
+    GpuBuffer h_stream(static_cast<size_t>(max_m) * hc * D * 2), h_next(static_cast<size_t>(max_m) * hc * D * 2);
+    GpuBuffer pre_mix(static_cast<size_t>(max_m) * hc * 4), post_mix(static_cast<size_t>(max_m) * hc * 4), comb_mix(static_cast<size_t>(max_m) * 16 * 4);
+    GpuBuffer norm_w(D * 2), x_norm(static_cast<size_t>(max_m) * D * 2), sub_out(static_cast<size_t>(max_m) * D * 2);
+    GpuBuffer qr(static_cast<size_t>(max_m) * q_lora * 2), q(static_cast<size_t>(max_m) * H_local * H_dim * 2), kv(static_cast<size_t>(max_m) * H_dim * 2);
+    GpuBuffer wo_mid(static_cast<size_t>(max_m) * G_local * o_lora * 2), rlog(static_cast<size_t>(max_m) * 384 * 4);
+    GpuBuffer sh_g(static_cast<size_t>(max_m) * I_local * 2), sh_u(static_cast<size_t>(max_m) * I_local * 2), sh_a(static_cast<size_t>(max_m) * I_local * 2), sh_out(static_cast<size_t>(max_m) * D * 4);
+    GpuBuffer inter_act(static_cast<size_t>(max_m) * topk * I_local * 2), y_acc(static_cast<size_t>(max_m) * D * 4);
+    GpuBuffer x2_fp8(static_cast<size_t>(max_m) * topk * I_local), x2_sc(static_cast<size_t>(max_m) * topk * (I_local / 32));
+    h_stream.zero(stream); h_next.zero(stream); pre_mix.zero(stream); norm_w.zero(stream); sub_out.zero(stream);
+
+    // Full 384-expert cold pool (2.41 GB) for realistic TP=3 Binomial(M*6, 1/384) Prefill MoE benchmark!
+    const int n_full_exp = 384;
+    std::vector<GpuBuffer> extra_exp_bufs;
+    extra_exp_bufs.reserve((n_full_exp - n_pool_exp) * 6);
+    std::vector<kernels::ExpertWeightDesc> h_descs384(n_full_exp);
+    for (int e = 0; e < n_full_exp; ++e) {
+        if (e < n_pool_exp) {
+            h_descs384[e] = h_descs[e];
+            h_descs384[e].expert_id = e;
+            continue;
+        }
+        auto alloc_m4_e = [&](int N, int K, const void*& dp, const void*& sp) {
+            extra_exp_bufs.emplace_back(static_cast<size_t>(N) * (K / 2));
+            fill_rand(extra_exp_bufs.back().data(), extra_exp_bufs.back().bytes(), false);
+            dp = extra_exp_bufs.back().data();
+            extra_exp_bufs.emplace_back(static_cast<size_t>(N) * (K / 32));
+            SPARK_CUDA_CHECK(cudaMemset(extra_exp_bufs.back().data(), 125, extra_exp_bufs.back().bytes()));
+            sp = extra_exp_bufs.back().data();
+        };
+        auto& ed = h_descs384[e];
+        ed.expert_id = e;
+        ed.dtype = static_cast<uint32_t>(TensorDType::MXFP4_UE8M0);
+        ed.bpw_x100 = 425;
+        ed.flags = 0;
+        ed.w1_aux = ed.w3_aux = ed.w2_aux = nullptr;
+        alloc_m4_e(I_local, D, ed.w1_data, ed.w1_scale);
+        alloc_m4_e(I_local, D, ed.w3_data, ed.w3_scale);
+        alloc_m4_e(D, I_local, ed.w2_data, ed.w2_scale);
+    }
+    GpuBuffer d_descs384(h_descs384.size() * sizeof(kernels::ExpertWeightDesc));
+    SPARK_CUDA_CHECK(cudaMemcpy(d_descs384.data(), h_descs384.data(), d_descs384.bytes(), cudaMemcpyHostToDevice));
+
+    // Prepare cold rotating expert IDs for M=1 (16 steps x 6 distinct experts) and M=6 (4 steps x 24 experts, some grouped!)
+    std::vector<GpuBuffer> eids_m1(16), ewts_m1(16);
+    for (int s = 0; s < 16; ++s) {
+        std::vector<int32_t> id(topk);
+        std::vector<float> wt(topk, 1.0f / 6.0f);
+        for (int k = 0; k < topk; ++k) id[k] = (s * topk + k) % n_pool_exp;
+        eids_m1[s].allocate(topk * 4); ewts_m1[s].allocate(topk * 4);
+        SPARK_CUDA_CHECK(cudaMemcpy(eids_m1[s].data(), id.data(), topk * 4, cudaMemcpyHostToDevice));
+        SPARK_CUDA_CHECK(cudaMemcpy(ewts_m1[s].data(), wt.data(), topk * 4, cudaMemcpyHostToDevice));
+    }
+    std::vector<GpuBuffer> eids_m6(4), ewts_m6(4);
+    for (int s = 0; s < 4; ++s) {
+        std::vector<int32_t> id(6 * topk);
+        std::vector<float> wt(6 * topk, 1.0f / 6.0f);
+        // Realistic DSpark M=6: ~25 unique experts across 36 slots (mix of cnt=1,2,3)
+        for (int slot = 0; slot < 36; ++slot) id[slot] = (s * 24 + (slot * 17) % 24) % n_pool_exp;
+        eids_m6[s].allocate(36 * 4); ewts_m6[s].allocate(36 * 4);
+        SPARK_CUDA_CHECK(cudaMemcpy(eids_m6[s].data(), id.data(), 36 * 4, cudaMemcpyHostToDevice));
+        SPARK_CUDA_CHECK(cudaMemcpy(ewts_m6[s].data(), wt.data(), 36 * 4, cudaMemcpyHostToDevice));
+    }
+
+    auto time_cold = [&](const char* tag, int M_tag, double bytes_mb, int reps, auto&& fn) {
+        for (int w = 0; w < 4; ++w) fn(w);
+        SPARK_CUDA_CHECK(cudaStreamSynchronize(stream));
+        auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < reps; ++i) fn(i);
+        SPARK_CUDA_CHECK(cudaStreamSynchronize(stream));
+        auto t1 = std::chrono::steady_clock::now();
+        double us = std::chrono::duration<double, std::micro>(t1 - t0).count() / reps;
+        double gbs = (bytes_mb * 1e6) / (us * 1e-6) / 1e9;
+        std::cout << "  [TP3 M=" << M_tag << "] " << tag << ": " << us << " us/L (" << (us * 40.0 / 1000.0)
+                  << " ms/40L, " << gbs << " GB/s)\n";
+    };
+
+    std::cout << "\n=== Cold-DRAM TP=3 Bottleneck-Rank (24H/3G, I=768) Roofline Microbenchmark ===\n";
+    time_cold("mhc (2x subL) ", 1, 3.932, 32, [&](int i) {
+        const auto& st = sets[i % kSets];
+        kernels::launch_hc_post_bf16_pre_rmsnorm(
+            sub_out.as<__nv_bfloat16>(), h_next.as<__nv_bfloat16>(),
+            post_mix.as<float>(), comb_mix.as<float>(), h_stream.as<__nv_bfloat16>(),
+            pre_mix.as<float>(), pre_mix.as<float>(), pre_mix.as<float>(),
+            norm_w.as<__nv_bfloat16>(), nullptr, x_norm.as<__nv_bfloat16>(), 1, D, hc, 1e-20f, stream);
+        kernels::launch_hc_mixes_sinkhorn(h_stream.as<__nv_bfloat16>(), st.hc_fn, st.hc_scale, st.hc_base,
+                                          pre_mix.as<float>(), post_mix.as<float>(), comb_mix.as<float>(),
+                                          1, D, hc, 20, 1e-20f, 1e-6f, stream);
+        kernels::launch_hc_post_bf16_pre_rmsnorm(
+            sub_out.as<__nv_bfloat16>(), h_stream.as<__nv_bfloat16>(),
+            post_mix.as<float>(), comb_mix.as<float>(), h_next.as<__nv_bfloat16>(),
+            nullptr, nullptr, pre_mix.as<float>(),
+            norm_w.as<__nv_bfloat16>(), nullptr, x_norm.as<__nv_bfloat16>(), 1, D, hc, 1e-20f, stream);
+        kernels::launch_hc_mixes_sinkhorn(h_next.as<__nv_bfloat16>(), st.hc_fn, st.hc_scale, st.hc_base,
+                                          pre_mix.as<float>(), post_mix.as<float>(), comb_mix.as<float>(),
+                                          1, D, hc, 20, 1e-20f, 1e-6f, stream);
+    });
+    time_cold("attn_qkv      ", 1, 24.928, 32, [&](int i) {
+        const auto& st = sets[i % kSets];
+        kernels::launch_linear(x_norm.as<__nv_bfloat16>(), st.wqa, qr.as<__nv_bfloat16>(), 1, q_lora, D, false, stream);
+        kernels::launch_linear(qr.as<__nv_bfloat16>(), st.wqb, q.as<__nv_bfloat16>(), 1, H_local * H_dim, q_lora, false, stream);
+        kernels::launch_linear(x_norm.as<__nv_bfloat16>(), st.wkv, kv.as<__nv_bfloat16>(), 1, H_dim, D, false, stream);
+    });
+    time_cold("attn_wo       ", 1, 28.339, 32, [&](int i) {
+        const auto& st = sets[i % kSets];
+        kernels::launch_grouped_wo_a_tensor(q.as<__nv_bfloat16>(), st.woa, wo_mid.as<__nv_bfloat16>(), 1, G_local, o_lora, grp_in, stream);
+        kernels::launch_linear(wo_mid.as<__nv_bfloat16>(), st.wob, sub_out.as<__nv_bfloat16>(), 1, D, G_local * o_lora, false, stream);
+    });
+    time_cold("gate + shared ", 1, 15.740, 32, [&](int i) {
+        const auto& st = sets[i % kSets];
+        kernels::launch_linear_f32_out(x_norm.as<__nv_bfloat16>(), st.gate, rlog.as<float>(), 1, 384, D, false, stream);
+        kernels::launch_shared_w13_swiglu(x_norm.as<__nv_bfloat16>(), st.sh1, st.sh3,
+                                          sh_g.as<__nv_bfloat16>(), sh_u.as<__nv_bfloat16>(),
+                                          sh_a.as<__nv_bfloat16>(), 1, I_local, D, 10.0f, stream);
+        kernels::launch_linear_f32_out(sh_a.as<__nv_bfloat16>(), st.sh2, sh_out.as<float>(), 1, D, I_local, false, stream);
+    });
+    time_cold("moe_routed M1 ", 1, 37.601, 32, [&](int i) {
+        kernels::launch_moe_decode_w13_swiglu_mxfp4(
+            x_norm.as<__nv_bfloat16>(), d_descs.as<kernels::ExpertWeightDesc>(),
+            eids_m1[i & 15].as<int32_t>(), ewts_m1[i & 15].as<float>(), inter_act.as<__nv_bfloat16>(),
+            0, n_pool_exp, topk, D, I_local, 10.0f, stream, 1);
+        kernels::launch_moe_decode_w2_reduce_mxfp4(
+            inter_act.as<__nv_bfloat16>(), d_descs.as<kernels::ExpertWeightDesc>(),
+            eids_m1[i & 15].as<int32_t>(), y_acc.as<float>(),
+            0, n_pool_exp, topk, D, I_local, stream, 1, true, sh_out.as<float>(), sub_out.as<__nv_bfloat16>());
+    });
+    time_cold("moe_routed M6 ", 6, 24.0 * 6.26688, 16, [&](int i) {
+        SPARK_CUDA_CHECK(cudaMemsetAsync(y_acc.data(), 0, 6ULL * D * 4, stream));
+        kernels::launch_moe_decode_w13_swiglu_mxfp4(
+            x_norm.as<__nv_bfloat16>(), d_descs.as<kernels::ExpertWeightDesc>(),
+            eids_m6[i & 3].as<int32_t>(), ewts_m6[i & 3].as<float>(), inter_act.as<__nv_bfloat16>(),
+            0, n_pool_exp, topk, D, I_local, 10.0f, stream, 6);
+        kernels::launch_moe_decode_w2_reduce_mxfp4(
+            inter_act.as<__nv_bfloat16>(), d_descs.as<kernels::ExpertWeightDesc>(),
+            eids_m6[i & 3].as<int32_t>(), y_acc.as<float>(),
+            0, n_pool_exp, topk, D, I_local, stream, 6, true, sh_out.as<float>(), sub_out.as<__nv_bfloat16>());
+    });
+
+    // Prefill M=2048, M=4096, M=8192 MXFP4 Grouped TC MoE (both 96E baseline & real 384E Binomial routing!) + mHC
+    for (int M_pf : {2048, 4096, 8192}) {
+        std::vector<int32_t> id(M_pf * topk), id384(M_pf * topk);
+        std::vector<float> wt(M_pf * topk, 1.0f / 6.0f);
+        uint64_t rstate = 0x9E3779B97F4A7C15ULL ^ static_cast<uint64_t>(M_pf);
+        for (int t = 0; t < M_pf; ++t) {
+            int picked[6];
+            for (int k = 0; k < topk; ++k) {
+                id[t * topk + k] = ((t * topk + k) * 73 + 19) % n_pool_exp;
+                int cand = 0;
+                bool dup = true;
+                while (dup) {
+                    rstate ^= rstate >> 12; rstate ^= rstate << 25; rstate ^= rstate >> 27;
+                    cand = static_cast<int>(((rstate * 2685821657736338717ULL) >> 32) % static_cast<uint64_t>(n_full_exp));
+                    dup = false;
+                    for (int pk = 0; pk < k; ++pk) if (picked[pk] == cand) dup = true;
+                }
+                picked[k] = cand;
+                id384[t * topk + k] = cand;
+            }
+        }
+        GpuBuffer d_id(id.size() * 4), d_id384(id384.size() * 4), d_wt(wt.size() * 4);
+        SPARK_CUDA_CHECK(cudaMemcpy(d_id.data(), id.data(), d_id.bytes(), cudaMemcpyHostToDevice));
+        SPARK_CUDA_CHECK(cudaMemcpy(d_id384.data(), id384.data(), d_id384.bytes(), cudaMemcpyHostToDevice));
+        SPARK_CUDA_CHECK(cudaMemcpy(d_wt.data(), wt.data(), d_wt.bytes(), cudaMemcpyHostToDevice));
+
+        if (M_pf <= 4096) {
+            time_cold("prefill_mhc_2x", M_pf, (M_pf * hc * D * 2 * 6.0) / 1e6, 8, [&](int i) {
+                const auto& st = sets[i % kSets];
+                kernels::launch_hc_post_bf16_pre_rmsnorm(
+                    sub_out.as<__nv_bfloat16>(), h_next.as<__nv_bfloat16>(),
+                    post_mix.as<float>(), comb_mix.as<float>(), h_stream.as<__nv_bfloat16>(),
+                    pre_mix.as<float>(), pre_mix.as<float>(), pre_mix.as<float>(),
+                    norm_w.as<__nv_bfloat16>(), nullptr, x_norm.as<__nv_bfloat16>(), M_pf, D, hc, 1e-20f, stream);
+                kernels::launch_hc_mixes_sinkhorn(h_stream.as<__nv_bfloat16>(), st.hc_fn, st.hc_scale, st.hc_base,
+                                                  pre_mix.as<float>(), post_mix.as<float>(), comb_mix.as<float>(),
+                                                  M_pf, D, hc, 20, 1e-20f, 1e-6f, stream);
+                kernels::launch_hc_post_bf16_pre_rmsnorm(
+                    sub_out.as<__nv_bfloat16>(), h_stream.as<__nv_bfloat16>(),
+                    post_mix.as<float>(), comb_mix.as<float>(), h_next.as<__nv_bfloat16>(),
+                    nullptr, nullptr, pre_mix.as<float>(),
+                    norm_w.as<__nv_bfloat16>(), nullptr, x_norm.as<__nv_bfloat16>(), M_pf, D, hc, 1e-20f, stream);
+                kernels::launch_hc_mixes_sinkhorn(h_next.as<__nv_bfloat16>(), st.hc_fn, st.hc_scale, st.hc_base,
+                                                  pre_mix.as<float>(), post_mix.as<float>(), comb_mix.as<float>(),
+                                                  M_pf, D, hc, 20, 1e-20f, 1e-6f, stream);
+            });
+            time_cold("prefill_moe96 ", M_pf, n_pool_exp * 6.26688, 8, [&](int) {
+                SPARK_CUDA_CHECK(cudaMemsetAsync(y_acc.data(), 0, static_cast<size_t>(M_pf) * D * 4, stream));
+                kernels::launch_moe_prefill_mxfp4_tc(
+                    x_norm.as<__nv_bfloat16>(), d_descs.as<kernels::ExpertWeightDesc>(),
+                    d_id.as<int32_t>(), d_wt.as<float>(), x2_fp8.as<uint8_t>(), x2_sc.as<uint8_t>(), y_acc.as<float>(),
+                    0, n_pool_exp, topk, D, I_local, 10.0f, M_pf, stream);
+            });
+        }
+        time_cold("prefill_moe384", M_pf, n_full_exp * 6.26688, 6, [&](int) {
+            SPARK_CUDA_CHECK(cudaMemsetAsync(y_acc.data(), 0, static_cast<size_t>(M_pf) * D * 4, stream));
+            kernels::launch_moe_prefill_mxfp4_tc(
+                x_norm.as<__nv_bfloat16>(), d_descs384.as<kernels::ExpertWeightDesc>(),
+                d_id384.as<int32_t>(), d_wt.as<float>(), x2_fp8.as<uint8_t>(), x2_sc.as<uint8_t>(), y_acc.as<float>(),
+                0, n_full_exp, topk, D, I_local, 10.0f, M_pf, stream);
+        });
+    }
+
+    kernels::release_stream_scratch(stream);
+    cudaStreamDestroy(stream);
+}
+
 }  // namespace
 
 int main() {
@@ -321,5 +637,6 @@ int main() {
     // Mode A: 3x DGX Spark (EP=3, 64 heads replicated, 8 groups, 2 local active experts @ Native MXFP4)
     bench_one_topology("3x-Spark Native-MXFP4", false, 425, 2, 64, 8, 40);
     bench_sm121a_tc_prefill_verify();
+    bench_tp3_bottleneck_roofline();
     return 0;
 }

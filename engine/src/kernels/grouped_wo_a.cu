@@ -400,7 +400,7 @@ void launch_grouped_wo_a_tensor(
         int total = n_local_groups * o_lora_rank;
         const bool aligned16 = ((reinterpret_cast<uintptr_t>(o) & 15u) == 0u) &&
                                ((reinterpret_cast<uintptr_t>(wo_a.data) & 15u) == 0u);
-        if (aligned16 && M >= 2 && M <= 8 && (o_lora_rank % 32 == 0) && (group_in_dim % 32 == 0)) {
+        if (aligned16 && M >= 1 && M <= 8 && (o_lora_rank % 32 == 0) && (group_in_dim % 32 == 0)) {
             auto run_woa_b = [&](auto m_tag, auto exact_tag) {
                 constexpr int MT = decltype(m_tag)::value;
                 constexpr bool EX = decltype(exact_tag)::value;
@@ -409,7 +409,8 @@ void launch_grouped_wo_a_tensor(
                     o, static_cast<const uint8_t*>(wo_a.data),
                     static_cast<const uint8_t*>(wo_a.scale), out, M, n_local_groups, o_lora_rank, group_in_dim);
             };
-            if (M == 2) run_woa_b(std::integral_constant<int, 2>{}, std::true_type{});
+            if (M == 1) run_woa_b(std::integral_constant<int, 1>{}, std::true_type{});
+            else if (M == 2) run_woa_b(std::integral_constant<int, 2>{}, std::true_type{});
             else if (M == 3) run_woa_b(std::integral_constant<int, 3>{}, std::true_type{});
             else if (M == 4) run_woa_b(std::integral_constant<int, 4>{}, std::true_type{});
             else if (M == 5) run_woa_b(std::integral_constant<int, 5>{}, std::true_type{});

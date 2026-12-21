@@ -5,11 +5,31 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <fstream>
 #include <iostream>
 #include <numeric>
 #include <stdexcept>
 
 namespace spark {
+
+namespace {
+
+// Read Linux /proc/meminfo MemAvailable in bytes (returns 0 on non-Linux hosts so callers degrade safely).
+size_t query_host_mem_available_bytes() noexcept {
+    std::ifstream f("/proc/meminfo");
+    if (!f) return 0;
+    std::string key, unit;
+    size_t val_kb = 0;
+    while (f >> key >> val_kb) {
+        std::getline(f, unit);
+        if (key == "MemAvailable:") {
+            return val_kb * 1024ULL;
+        }
+    }
+    return 0;
+}
+
+}  // namespace
 
 DeepSeekV41Model::DeepSeekV41Model(std::shared_ptr<WeightStore> weights,
                                    std::shared_ptr<Communicator> comm)
@@ -48,10 +68,19 @@ void DeepSeekV41Model::invalidate_decode_graphs() {
     reset_vec(seg_attn_pre_graphs_);
     reset_vec(seg_attn_post_graphs_);
     reset_vec(seg_ffn_graphs_);
+    reset_vec(dspark_attn_graphs_);
+    reset_vec(dspark_ffn_graphs_);
+    if (dspark_head_graph_ != nullptr) {
+        cudaGraphExecDestroy(dspark_head_graph_);
+        dspark_head_graph_ = nullptr;
+    }
     std::fill(decode_ffn_warmed_.begin(), decode_ffn_warmed_.end(), 0);
     std::fill(seg_attn_pre_warmed_.begin(), seg_attn_pre_warmed_.end(), 0);
     std::fill(seg_attn_post_warmed_.begin(), seg_attn_post_warmed_.end(), 0);
     std::fill(seg_ffn_warmed_.begin(), seg_ffn_warmed_.end(), 0);
+    std::fill(dspark_attn_warmed_.begin(), dspark_attn_warmed_.end(), 0);
+    std::fill(dspark_ffn_warmed_.begin(), dspark_ffn_warmed_.end(), 0);
+    dspark_head_warmed_ = 0;
 }
 
 void DeepSeekV41Model::destroy_decode_graphs() {
@@ -68,10 +97,19 @@ void DeepSeekV41Model::destroy_decode_graphs() {
     destroy_vec(seg_attn_pre_graphs_);
     destroy_vec(seg_attn_post_graphs_);
     destroy_vec(seg_ffn_graphs_);
+    destroy_vec(dspark_attn_graphs_);
+    destroy_vec(dspark_ffn_graphs_);
+    if (dspark_head_graph_ != nullptr) {
+        cudaGraphExecDestroy(dspark_head_graph_);
+        dspark_head_graph_ = nullptr;
+    }
     decode_ffn_warmed_.clear();
     seg_attn_pre_warmed_.clear();
     seg_attn_post_warmed_.clear();
     seg_ffn_warmed_.clear();
+    dspark_attn_warmed_.clear();
+    dspark_ffn_warmed_.clear();
+    dspark_head_warmed_ = 0;
 }
 
 void DeepSeekV41Model::set_expert_topp(float topp) {
@@ -148,6 +186,11 @@ DeepSeekV41Model::~DeepSeekV41Model() {
         batch_host_ring_ = nullptr;
         batch_host_cap_ = 0;
         batch_host_off_ = 0;
+    }
+    if (dspark_step_host_) {
+        cudaFreeHost(dspark_step_host_);
+        dspark_step_host_ = nullptr;
+        dspark_step_dev_ = nullptr;
     }
     if (stream_) {
         kernels::release_stream_scratch(stream_);
@@ -361,9 +404,35 @@ void DeepSeekV41Model::init_buffers() {
     // Preallocate reusable activation buffers & scratch arena (zero per-step cudaMalloc).
     // On single-node / replicated attention (64 local heads), cap prefill chunk at 2048 so
     // q + attn_o + h_next + idx_sc stay comfortably inside the 768 MiB ScratchArena & 112 GiB RSS budget.
-    int max_chunk = std::min(RuntimeConfig::global().prefill_chunk, max_seq);
+    // On 3x Native TP=3 (tp_attn_ && MoE is TP -> 384 local experts, <=24 local heads), promote default
+    // prefill chunk to 8192 whenever >=11 GiB unified RAM remains (cluster-lockstep across all ranks)
+    // so L=8192 prefill streams 96.26 GB of routed MoE weights ONCE instead of twice!
+    const auto& rcfg_init = RuntimeConfig::global();
+    int max_chunk = std::min(rcfg_init.prefill_chunk, max_seq);
+    if (!rcfg_init.prefill_chunk_explicit && tp_attn_ &&
+        !layer_moe_part_.empty() && layer_moe_part_[0].is_tp &&
+        cfg_.hidden_size > 1024 && max_seq > 4096) {
+        max_chunk = std::min(8192, max_seq);
+    }
     if (!tp_attn_ && cfg_.num_attention_heads >= 64) {
         max_chunk = std::min(max_chunk, 2048);
+    }
+    if (max_chunk > 4096 && cfg_.hidden_size > 1024) {
+        const size_t avail_b = query_host_mem_available_bytes();
+        // Require >= 11 GiB MemAvailable before allocating ~1.9 GiB (h_buf + scratch + main_hidden) + 2 GiB Radix
+        // so >= 7+ GiB OS safety margin (>= 6 GiB hard constraint) is strictly preserved.
+        if (avail_b > 0 && avail_b < (11ULL * 1024 * 1024 * 1024)) {
+            max_chunk = 4096;
+        }
+        if (comm_->world_size() > 1) {
+            int32_t local_mc = max_chunk;
+            std::vector<int32_t> all_mc(static_cast<size_t>(comm_->world_size()), local_mc);
+            comm_->all_gather_bytes_host(&local_mc, all_mc.data(), sizeof(int32_t));
+            max_chunk = *std::min_element(all_mc.begin(), all_mc.end());
+        }
+        if (comm_->rank() == 0) {
+            std::cout << "[spark-infer] Effective max_prefill_chunk: " << max_chunk << "\n";
+        }
     }
     max_prefill_chunk_ = max_chunk;
     h_buf_.allocate(static_cast<size_t>(max_chunk) * cfg_.hc_mult * cfg_.hidden_size * sizeof(__nv_bfloat16));
@@ -371,10 +440,14 @@ void DeepSeekV41Model::init_buffers() {
 
     int v_start = 0, v_count = 0;
     ModelConfig::shard_range(cfg_.vocab_size, comm_->rank(), comm_->world_size(), v_start, v_count);
-    // Size logits buffers for batched DSpark verification (up to dspark_block_size + 2 tokens at once)
-    int max_ver_toks = std::max(8, cfg_.dspark_block_size + 2);
-    logits_local_.allocate(static_cast<size_t>(max_ver_toks) * v_count * sizeof(float));
-    logits_full_.allocate(static_cast<size_t>(max_ver_toks) * cfg_.vocab_size * sizeof(float));
+    const auto* head_t = weights_->find("head.weight");
+    const size_t local_v_cap = head_t ? std::max<size_t>(v_count, static_cast<size_t>(head_t->shape[0]))
+                                      : static_cast<size_t>(v_count);
+    // Size logits buffers for batched DSpark verification & multi-slot draft (up to max_batch * block_size)
+    int max_ver_toks = std::max({8, cfg_.dspark_block_size + 2,
+                                 RuntimeConfig::global().max_batch * std::max(1, cfg_.dspark_block_size)});
+    logits_local_.allocate(static_cast<size_t>(max_ver_toks) * local_v_cap * sizeof(float));
+    logits_full_.allocate(static_cast<size_t>(std::max(8, cfg_.dspark_block_size + 2)) * cfg_.vocab_size * sizeof(float));
     argmax_vals_dev_.allocate(static_cast<size_t>(max_chunk) * sizeof(float));
     argmax_idxs_dev_.allocate(static_cast<size_t>(max_chunk) * sizeof(int32_t));
     pos_dev_.allocate(static_cast<size_t>(max_chunk) * sizeof(int32_t));
@@ -384,10 +457,12 @@ void DeepSeekV41Model::init_buffers() {
         last_mh_dev_.allocate(mh_stride * sizeof(__nv_bfloat16));
     }
 
-    // Scratch arena sized generously for chunked prefill (up to max_chunk=2048/4096) & decode
-    size_t scratch_bytes = (max_chunk > 2048 || (!tp_attn_ && cfg_.num_attention_heads >= 64 && max_chunk > 1024))
-                               ? (768ULL * 1024 * 1024)
-                               : (512ULL * 1024 * 1024);
+    // Scratch arena sized generously for chunked prefill (up to max_chunk=2048/4096/8192) & decode
+    size_t scratch_bytes = (max_chunk > 4096)
+                               ? (1280ULL * 1024 * 1024)
+                               : ((max_chunk > 2048 || (!tp_attn_ && cfg_.num_attention_heads >= 64 && max_chunk > 1024))
+                                      ? (768ULL * 1024 * 1024)
+                                      : (512ULL * 1024 * 1024));
     if (cfg_.hidden_size <= 1024) scratch_bytes = 32ULL * 1024 * 1024;
     scratch_.reserve(scratch_bytes);
 
@@ -429,6 +504,34 @@ void DeepSeekV41Model::init_buffers() {
     shared_out_f32_.allocate(sh_pre_m * D * sizeof(float));
     noise_emb_dev_.allocate(static_cast<size_t>(D) * sizeof(__nv_bfloat16));
     noise_emb_ready_ = false;
+    dspark_primary_kv0_ptr_ = (!mtp_window_kv_.empty()) ? mtp_window_kv_[0].data() : nullptr;
+    dspark_idxs_win_ready_ = false;
+    if (dspark_step_host_) {
+        cudaFreeHost(dspark_step_host_);
+        dspark_step_host_ = nullptr;
+        dspark_step_dev_ = nullptr;
+    }
+    if (has_dspark_) {
+        const size_t db = static_cast<size_t>(std::max(1, cfg_.dspark_block_size));
+        const size_t dwin = static_cast<size_t>(std::max(1, cfg_.sliding_window));
+        const size_t dmr = static_cast<size_t>(std::max(1, cfg_.dspark_markov_rank));
+        dspark_emb0_.allocate(static_cast<size_t>(D) * sizeof(__nv_bfloat16));
+        dspark_h_d_.allocate(db * hc * D * sizeof(__nv_bfloat16));
+        dspark_pre_d_.allocate(db * hc * sizeof(float));
+        dspark_dpos_.allocate(db * sizeof(int32_t));
+        dspark_idxs_win_.allocate(db * (dwin + db) * sizeof(int32_t));
+        dspark_kv_cat_.allocate((dwin + db) * cfg_.head_dim * sizeof(__nv_bfloat16));
+        dspark_mk_e_.allocate(dmr * sizeof(__nv_bfloat16));
+        SPARK_CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&dspark_step_host_),
+                                       sizeof(kernels::DSparkStepOut), cudaHostAllocMapped));
+        SPARK_CUDA_CHECK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&dspark_step_dev_), dspark_step_host_, 0));
+        dspark_attn_graphs_.assign(cfg_.num_nextn_predict_layers, nullptr);
+        dspark_ffn_graphs_.assign(cfg_.num_nextn_predict_layers, nullptr);
+        dspark_attn_warmed_.assign(cfg_.num_nextn_predict_layers, 0);
+        dspark_ffn_warmed_.assign(cfg_.num_nextn_predict_layers, 0);
+        dspark_head_graph_ = nullptr;
+        dspark_head_warmed_ = 0;
+    }
     if (batch_host_ring_) {
         cudaFreeHost(batch_host_ring_);
         batch_host_ring_ = nullptr;

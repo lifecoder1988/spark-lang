@@ -29,7 +29,8 @@ struct RuntimeConfig {
     size_t radix_cache_mb = 2048;        // SPARK_RADIX_CACHE_MB
     size_t engram_cache_mb = 512;        // SPARK_ENGRAM_CACHE_MB
     bool allow_synthetic_engram = false; // SPARK_ALLOW_SYNTHETIC_ENGRAM
-    int prefill_chunk = 4096;            // SPARK_PREFILL_CHUNK [64, 4096]
+    int prefill_chunk = 4096;            // SPARK_PREFILL_CHUNK [64, 8192]
+    bool prefill_chunk_explicit = false; // True when SPARK_PREFILL_CHUNK was explicitly set in env
     float expert_topp = 1.0f;            // SPARK_EXPERT_TOPP (0.0, 1.0]
     int exl3_tc_prefill_min_m = 192;     // SPARK_EXL3_TC_PREFILL_MIN_M
     int exl3_dequant_min_m = 4096;       // SPARK_EXL3_DEQUANT_MIN_M

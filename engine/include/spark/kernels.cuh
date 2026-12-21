@@ -135,6 +135,46 @@ void launch_hc_post_f32_update(
     int hc_mult,
     cudaStream_t stream);
 
+// Fused BF16 sublayer hc_post + optional pre_mix copy + register-direct hc_pre + RMSNorm:
+// Writes updated residual stream `out` [n_tokens, hc_mult, dim] AND normalized input `x_norm_out` [n_tokens, dim]
+// in a single pass with zero DRAM re-read of `out` or `x_col` (100% bit-exact with hc_post + hc_pre_rmsnorm!).
+void launch_hc_post_bf16_pre_rmsnorm(
+    const __nv_bfloat16* sub_bf16,
+    const __nv_bfloat16* res,
+    const float* post,
+    const float* comb,
+    __nv_bfloat16* out,
+    float* pre_mix_dst,
+    const float* pre_mix_src,
+    const float* norm_pre,
+    const __nv_bfloat16* norm_w_bf16,
+    const float* norm_w_f32,
+    __nv_bfloat16* x_norm_out,
+    int n_tokens,
+    int dim,
+    int hc_mult,
+    float eps,
+    cudaStream_t stream);
+
+// Fused FP32 sublayer -> BF16 rounding + hc_post + optional pre_mix copy + register-direct hc_pre + RMSNorm.
+void launch_hc_post_f32_pre_rmsnorm(
+    const float* sub_f32,
+    const __nv_bfloat16* res,
+    const float* post,
+    const float* comb,
+    __nv_bfloat16* out,
+    float* pre_mix_dst,
+    const float* pre_mix_src,
+    const float* norm_pre,
+    const __nv_bfloat16* norm_w_bf16,
+    const float* norm_w_f32,
+    __nv_bfloat16* x_norm_out,
+    int n_tokens,
+    int dim,
+    int hc_mult,
+    float eps,
+    cudaStream_t stream);
+
 // Zero-sync GPU ratio=2 CSA2 compressor softmax pooling using a 32-slot power-of-2 ring history.
 // Safe for seqlen <= 31 with zero rollback copy needed when DSpark / Copy-Drafter rejects drafts!
 void launch_compressor_pool_r2(
@@ -260,6 +300,21 @@ void launch_swiglu_clamped(
     __nv_bfloat16* out,
     int M,
     int inter_dim,
+    float swiglu_limit,
+    cudaStream_t stream);
+
+// Fused Shared-Expert w1 + w3 + Clamped SwiGLU (single-pass x read + 8-warp software-pipelined MXFP8 for M<=8,
+// falling back transparently to launch_linear + launch_swiglu_clamped for M>8 or non-MXFP8 dtypes).
+void launch_shared_w13_swiglu(
+    const __nv_bfloat16* x,
+    const MappedTensor& w1,
+    const MappedTensor& w3,
+    __nv_bfloat16* tmp_g,
+    __nv_bfloat16* tmp_u,
+    __nv_bfloat16* out_act,
+    int M,
+    int inter_dim,
+    int hidden_size,
     float swiglu_limit,
     cudaStream_t stream);
 
@@ -694,6 +749,57 @@ void launch_parallel_embedding(
     int dim,
     int vocab_start,
     int vocab_count,
+    cudaStream_t stream);
+
+struct DSparkStepOut {
+    float best_val;
+    int32_t best_idx;
+    float clogit;
+    int32_t pad;
+};
+
+// Zero-H2D single-token embedding lookup (passes token_id by value in kernel parameters).
+void launch_parallel_embedding_scalar(
+    int32_t token_id,
+    const __nv_bfloat16* embed_weight,
+    __nv_bfloat16* out,
+    int dim,
+    int vocab_start,
+    int vocab_count,
+    cudaStream_t stream);
+
+// Fused DSpark draft initial state builder: broadcasts emb0 (slot 0) and noise_emb (slots 1..B-1)
+// across hc_mult copies into h_out and initializes pre_mix_out to [1, 0, 0, 0] in a single launch.
+void launch_dspark_broadcast_hc_init(
+    const __nv_bfloat16* emb0,
+    const __nv_bfloat16* noise_emb,
+    __nv_bfloat16* h_out,
+    float* pre_mix_out,
+    int block_size,
+    int dim,
+    int hc_mult,
+    cudaStream_t stream);
+
+// Single-launch BF16 buffer concatenation out = [a (a_elems) | b (b_elems)] (CUDA-Graph-friendly).
+void launch_concat_bf16_rows(
+    const __nv_bfloat16* a,
+    int a_elems,
+    const __nv_bfloat16* b,
+    int b_elems,
+    __nv_bfloat16* out,
+    cudaStream_t stream);
+
+// Fused DSpark confidence-head projection (no cat_dev D2D copy!) + local vocab argmax into mapped pinned memory.
+void launch_dspark_conf_argmax_f32(
+    const float* logits_row,
+    int local_vocab,
+    int vocab_start,
+    const __nv_bfloat16* x_col_row,
+    const __nv_bfloat16* mk_e,
+    int dim,
+    int markov_rank,
+    const MappedTensor* conf_proj,
+    DSparkStepOut* out_dev,
     cudaStream_t stream);
 
 // ============================================================================

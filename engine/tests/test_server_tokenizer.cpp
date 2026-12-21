@@ -699,6 +699,26 @@ int test_runtime_config() {
         std::cerr << "FAIL: rdma_fp32 change did not change cluster_consistency_hash\n";
         return 1;
     }
+    // Valid 8192 prefill chunk must succeed; > 8192 must throw std::invalid_argument
+    ::setenv("SPARK_PREFILL_CHUNK", "8192", 1);
+    RuntimeConfig c8k = RuntimeConfig::from_env();
+    ::unsetenv("SPARK_PREFILL_CHUNK");
+    if (c8k.prefill_chunk != 8192) {
+        std::cerr << "FAIL: SPARK_PREFILL_CHUNK=8192 was not accepted\n";
+        return 1;
+    }
+    ::setenv("SPARK_PREFILL_CHUNK", "8193", 1);
+    bool caught_hi = false;
+    try {
+        (void)RuntimeConfig::from_env();
+    } catch (const std::invalid_argument&) {
+        caught_hi = true;
+    }
+    ::unsetenv("SPARK_PREFILL_CHUNK");
+    if (!caught_hi) {
+        std::cerr << "FAIL: SPARK_PREFILL_CHUNK=8193 above 8192 cap was not rejected\n";
+        return 1;
+    }
     // Invalid environment value must throw std::invalid_argument
     ::setenv("SPARK_PREFILL_CHUNK", "not_a_number", 1);
     bool caught = false;

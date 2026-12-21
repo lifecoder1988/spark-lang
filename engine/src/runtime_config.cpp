@@ -102,7 +102,10 @@ RuntimeConfig RuntimeConfig::from_env() {
     c.radix_cache_mb         = static_cast<size_t>(parse_long_env("SPARK_RADIX_CACHE_MB", 2048, 0, 32768));
     c.engram_cache_mb        = static_cast<size_t>(parse_long_env("SPARK_ENGRAM_CACHE_MB", 512, 1, 16384));
     c.allow_synthetic_engram = parse_bool_env("SPARK_ALLOW_SYNTHETIC_ENGRAM", false);
-    c.prefill_chunk          = static_cast<int>(parse_long_env("SPARK_PREFILL_CHUNK", 4096, 64, 4096));
+    if (const char* pc_env = std::getenv("SPARK_PREFILL_CHUNK"); pc_env && pc_env[0] != '\0') {
+        c.prefill_chunk_explicit = true;
+    }
+    c.prefill_chunk          = static_cast<int>(parse_long_env("SPARK_PREFILL_CHUNK", 4096, 64, 8192));
     c.expert_topp            = parse_float_env("SPARK_EXPERT_TOPP", 1.0f, 0.0f, 1.0f, true);
     c.exl3_tc_prefill_min_m  = static_cast<int>(parse_long_env("SPARK_EXL3_TC_PREFILL_MIN_M", 192, 1, 65536));
     c.exl3_dequant_min_m     = static_cast<int>(parse_long_env("SPARK_EXL3_DEQUANT_MIN_M", 4096, 1, 1000000));

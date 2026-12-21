@@ -1077,10 +1077,10 @@ void DeepSeekV41Model::run_moe(int layer_id,
         if (shared_out_f32_.bytes() < need_so) shared_out_f32_.allocate(need_so);
         SPARK_CUDA_CHECK(cudaEventRecord(ev_xnorm_ready_, stream_));
         SPARK_CUDA_CHECK(cudaStreamWaitEvent(shared_stream_, ev_xnorm_ready_, 0));
-        kernels::launch_linear(x_norm, sh_w1, shared_g_buf_.as<__nv_bfloat16>(), seqlen, sh_inter, cfg_.hidden_size, false, shared_stream_);
-        kernels::launch_linear(x_norm, sh_w3, shared_u_buf_.as<__nv_bfloat16>(), seqlen, sh_inter, cfg_.hidden_size, false, shared_stream_);
-        kernels::launch_swiglu_clamped(shared_g_buf_.as<__nv_bfloat16>(), shared_u_buf_.as<__nv_bfloat16>(),
-                                       nullptr, shared_act_buf_.as<__nv_bfloat16>(), seqlen, sh_inter, cfg_.swiglu_limit, shared_stream_);
+        kernels::launch_shared_w13_swiglu(x_norm, sh_w1, sh_w3,
+                                          shared_g_buf_.as<__nv_bfloat16>(), shared_u_buf_.as<__nv_bfloat16>(),
+                                          shared_act_buf_.as<__nv_bfloat16>(), seqlen, sh_inter, cfg_.hidden_size,
+                                          cfg_.swiglu_limit, shared_stream_);
         kernels::launch_linear_f32_out(shared_act_buf_.as<__nv_bfloat16>(), sh_w2, shared_out_f32_.as<float>(), seqlen, cfg_.hidden_size, sh_inter, false, shared_stream_);
         SPARK_CUDA_CHECK(cudaEventRecord(ev_shared_done_, shared_stream_));
         if (is_pure_mxfp4 && !(seqlen == 1 && topk <= 16)) {
@@ -1345,7 +1345,6 @@ void DeepSeekV41Model::run_decode_ffn_block(int layer_id,
         auto* ffn_pre  = decode_ffn_pre_.as<float>();
         auto* ffn_post = decode_ffn_post_.as<float>();
         auto* ffn_comb = decode_ffn_comb_.as<float>();
-        auto* x_col    = decode_x_col_.as<__nv_bfloat16>();
         auto* x_norm   = decode_x_norm_.as<__nv_bfloat16>();
         auto* moe_out  = decode_sub_out_.as<__nv_bfloat16>();
 
@@ -1356,12 +1355,12 @@ void DeepSeekV41Model::run_decode_ffn_block(int layer_id,
             static_cast<const float*>(weights_->get(lp + "hc_ffn_base").data),
             ffn_pre, ffn_post, ffn_comb, 1, D, hc, cfg_.hc_sinkhorn_iters, cfg_.rms_norm_eps, cfg_.hc_eps, stream_);
 
-        kernels::launch_hc_pre(h_next, attn_pre, x_col, 1, D, hc, stream_);
         const auto& fnw = weights_->get(lp + "ffn_norm.weight");
-        kernels::launch_rmsnorm(x_col,
-                                fnw.dtype == TensorDType::BF16 ? static_cast<const __nv_bfloat16*>(fnw.data) : nullptr,
-                                fnw.dtype == TensorDType::FP32 ? static_cast<const float*>(fnw.data) : nullptr,
-                                x_norm, 1, D, cfg_.rms_norm_eps, stream_);
+        kernels::launch_hc_pre_rmsnorm(
+            h_next, attn_pre,
+            fnw.dtype == TensorDType::BF16 ? static_cast<const __nv_bfloat16*>(fnw.data) : nullptr,
+            fnw.dtype == TensorDType::FP32 ? static_cast<const float*>(fnw.data) : nullptr,
+            x_norm, 1, D, hc, cfg_.rms_norm_eps, stream_);
 
         auto* router_logits = decode_router_logits_.as<float>();
         auto* topk_w = decode_topk_w_.as<float>();
@@ -1548,29 +1547,37 @@ bool DeepSeekV41Model::try_run_layer_segmented(int layer_id,
         SPARK_CUDA_CHECK(cudaGraphLaunch(gvec[gidx], stream_));
     };
 
-    // Segment A: [optional folded prev hc_post] + Attn mHC + hc_pre_rmsnorm + Q/KV + RoPE + KV FP8 quant!
+    // Segment A: [optional folded prev hc_post + register-direct hc_pre_rmsnorm] + Attn mHC + Q/KV + RoPE + KV FP8 quant!
     run_or_capture(seg_attn_pre_graphs_, seg_attn_pre_warmed_, [&]() {
+        const auto& anw = weights_->get(lp + "attn_norm.weight");
+        const auto* anw_bf16 = anw.dtype == TensorDType::BF16 ? static_cast<const __nv_bfloat16*>(anw.data) : nullptr;
+        const auto* anw_f32  = anw.dtype == TensorDType::FP32 ? static_cast<const float*>(anw.data) : nullptr;
         if (fold_prev_post) {
             if (use_bf16_rdma_) {
-                kernels::launch_hc_post_bf16_update(
-                    sub_out, h_next, ffn_post, ffn_comb, h_stream, pre_mix, ffn_pre, seqlen, D, hc, stream_);
+                kernels::launch_hc_post_bf16_pre_rmsnorm(
+                    sub_out, h_next, ffn_post, ffn_comb, h_stream, pre_mix, ffn_pre,
+                    ffn_pre, anw_bf16, anw_f32, x_norm, seqlen, D, hc, cfg_.rms_norm_eps, stream_);
             } else {
-                kernels::launch_hc_post_f32_update(
-                    y_acc_f32, h_next, ffn_post, ffn_comb, h_stream, pre_mix, ffn_pre, seqlen, D, hc, stream_);
+                kernels::launch_hc_post_f32_pre_rmsnorm(
+                    y_acc_f32, h_next, ffn_post, ffn_comb, h_stream, pre_mix, ffn_pre,
+                    ffn_pre, anw_bf16, anw_f32, x_norm, seqlen, D, hc, cfg_.rms_norm_eps, stream_);
             }
+            kernels::launch_hc_mixes_sinkhorn(
+                h_stream,
+                static_cast<const float*>(weights_->get(lp + "hc_attn_fn").data),
+                static_cast<const float*>(weights_->get(lp + "hc_attn_scale").data),
+                static_cast<const float*>(weights_->get(lp + "hc_attn_base").data),
+                attn_pre, attn_post, attn_comb, seqlen, D, hc, cfg_.hc_sinkhorn_iters, cfg_.rms_norm_eps, cfg_.hc_eps, stream_);
+        } else {
+            kernels::launch_hc_mixes_sinkhorn(
+                h_stream,
+                static_cast<const float*>(weights_->get(lp + "hc_attn_fn").data),
+                static_cast<const float*>(weights_->get(lp + "hc_attn_scale").data),
+                static_cast<const float*>(weights_->get(lp + "hc_attn_base").data),
+                attn_pre, attn_post, attn_comb, seqlen, D, hc, cfg_.hc_sinkhorn_iters, cfg_.rms_norm_eps, cfg_.hc_eps, stream_);
+            kernels::launch_hc_pre_rmsnorm(
+                h_stream, pre_mix, anw_bf16, anw_f32, x_norm, seqlen, D, hc, cfg_.rms_norm_eps, stream_);
         }
-        kernels::launch_hc_mixes_sinkhorn(
-            h_stream,
-            static_cast<const float*>(weights_->get(lp + "hc_attn_fn").data),
-            static_cast<const float*>(weights_->get(lp + "hc_attn_scale").data),
-            static_cast<const float*>(weights_->get(lp + "hc_attn_base").data),
-            attn_pre, attn_post, attn_comb, seqlen, D, hc, cfg_.hc_sinkhorn_iters, cfg_.rms_norm_eps, cfg_.hc_eps, stream_);
-        const auto& anw = weights_->get(lp + "attn_norm.weight");
-        kernels::launch_hc_pre_rmsnorm(
-            h_stream, pre_mix,
-            anw.dtype == TensorDType::BF16 ? static_cast<const __nv_bfloat16*>(anw.data) : nullptr,
-            anw.dtype == TensorDType::FP32 ? static_cast<const float*>(anw.data) : nullptr,
-            x_norm, seqlen, D, hc, cfg_.rms_norm_eps, stream_);
         kernels::launch_linear(x_norm, weights_->get(ap + "wq_a.weight"), seg_qr_.as<__nv_bfloat16>(),
                                seqlen, cfg_.q_lora_rank, D, false, stream_);
         const auto& qn_w = weights_->get(ap + "q_norm.weight");
@@ -1613,9 +1620,12 @@ bool DeepSeekV41Model::try_run_layer_segmented(int layer_id,
                                         use_bf16_rdma_ ? sub_out : nullptr);
     }
 
-    // Segment B: [optional folded !tp_attn inv-RoPE + wo_a + wo_b] + attn hc_post + FFN mHC +
-    //            hc_pre_rmsnorm + gate + concurrent shared_stream_ + EXL3/MXFP4 routed MoE!
+    // Segment B: [optional folded !tp_attn inv-RoPE + wo_a + wo_b] + fused attn hc_post_pre_rmsnorm +
+    //            FFN mHC + gate + concurrent shared_stream_ + EXL3/MXFP4 routed MoE!
     run_or_capture(seg_ffn_graphs_, seg_ffn_warmed_, [&]() {
+        const auto& fnw = weights_->get(lp + "ffn_norm.weight");
+        const auto* fnw_bf16 = fnw.dtype == TensorDType::BF16 ? static_cast<const __nv_bfloat16*>(fnw.data) : nullptr;
+        const auto* fnw_f32  = fnw.dtype == TensorDType::FP32 ? static_cast<const float*>(fnw.data) : nullptr;
         if (!tp_attn) {
             const int group_in_dim = (n_local_heads * cfg_.head_dim) / n_local_groups;
             const auto& wo_a = weights_->get(ap + "wo_a.weight");
@@ -1625,14 +1635,17 @@ bool DeepSeekV41Model::try_run_layer_segmented(int layer_id,
             kernels::launch_act_quant_fp8_inplace(attn_o, seqlen * n_local_heads, cfg_.head_dim, stream_);
             kernels::launch_grouped_wo_a_tensor(attn_o, wo_a, wo_mid, seqlen, n_local_groups, cfg_.o_lora_rank, group_in_dim, stream_);
             kernels::launch_linear(wo_mid, wo_b, sub_out, seqlen, D, n_local_groups * cfg_.o_lora_rank, false, stream_);
-            kernels::launch_hc_post_bf16_update(
-                sub_out, h_stream, attn_post, attn_comb, h_next, nullptr, nullptr, seqlen, D, hc, stream_);
+            kernels::launch_hc_post_bf16_pre_rmsnorm(
+                sub_out, h_stream, attn_post, attn_comb, h_next, nullptr, nullptr,
+                attn_pre, fnw_bf16, fnw_f32, x_norm, seqlen, D, hc, cfg_.rms_norm_eps, stream_);
         } else if (use_bf16_rdma_) {
-            kernels::launch_hc_post_bf16_update(
-                sub_out, h_stream, attn_post, attn_comb, h_next, nullptr, nullptr, seqlen, D, hc, stream_);
+            kernels::launch_hc_post_bf16_pre_rmsnorm(
+                sub_out, h_stream, attn_post, attn_comb, h_next, nullptr, nullptr,
+                attn_pre, fnw_bf16, fnw_f32, x_norm, seqlen, D, hc, cfg_.rms_norm_eps, stream_);
         } else {
-            kernels::launch_hc_post_f32_update(
-                y_acc_f32, h_stream, attn_post, attn_comb, h_next, nullptr, nullptr, seqlen, D, hc, stream_);
+            kernels::launch_hc_post_f32_pre_rmsnorm(
+                y_acc_f32, h_stream, attn_post, attn_comb, h_next, nullptr, nullptr,
+                attn_pre, fnw_bf16, fnw_f32, x_norm, seqlen, D, hc, cfg_.rms_norm_eps, stream_);
         }
         kernels::launch_hc_mixes_sinkhorn(
             h_next,
@@ -1640,12 +1653,6 @@ bool DeepSeekV41Model::try_run_layer_segmented(int layer_id,
             static_cast<const float*>(weights_->get(lp + "hc_ffn_scale").data),
             static_cast<const float*>(weights_->get(lp + "hc_ffn_base").data),
             ffn_pre, ffn_post, ffn_comb, seqlen, D, hc, cfg_.hc_sinkhorn_iters, cfg_.rms_norm_eps, cfg_.hc_eps, stream_);
-        const auto& fnw = weights_->get(lp + "ffn_norm.weight");
-        kernels::launch_hc_pre_rmsnorm(
-            h_next, attn_pre,
-            fnw.dtype == TensorDType::BF16 ? static_cast<const __nv_bfloat16*>(fnw.data) : nullptr,
-            fnw.dtype == TensorDType::FP32 ? static_cast<const float*>(fnw.data) : nullptr,
-            x_norm, seqlen, D, hc, cfg_.rms_norm_eps, stream_);
 
         const auto& sh_w1 = *sh_w1_chk;
         const auto& sh_w3 = weights_->get(ffx + "shared_experts.w3.weight");
@@ -1671,10 +1678,10 @@ bool DeepSeekV41Model::try_run_layer_segmented(int layer_id,
         if (overlap_shared) {
             SPARK_CUDA_CHECK(cudaEventRecord(ev_xnorm_ready_, stream_));
             SPARK_CUDA_CHECK(cudaStreamWaitEvent(shared_stream_, ev_xnorm_ready_, 0));
-            kernels::launch_linear(x_norm, sh_w1, decode_g_buf_.as<__nv_bfloat16>(), seqlen, sh_inter, D, false, shared_stream_);
-            kernels::launch_linear(x_norm, sh_w3, decode_u_buf_.as<__nv_bfloat16>(), seqlen, sh_inter, D, false, shared_stream_);
-            kernels::launch_swiglu_clamped(decode_g_buf_.as<__nv_bfloat16>(), decode_u_buf_.as<__nv_bfloat16>(),
-                                           nullptr, shared_act_buf_.as<__nv_bfloat16>(), seqlen, sh_inter, cfg_.swiglu_limit, shared_stream_);
+            kernels::launch_shared_w13_swiglu(x_norm, sh_w1, sh_w3,
+                                              decode_g_buf_.as<__nv_bfloat16>(), decode_u_buf_.as<__nv_bfloat16>(),
+                                              shared_act_buf_.as<__nv_bfloat16>(), seqlen, sh_inter, D,
+                                              cfg_.swiglu_limit, shared_stream_);
             if (overlap_shared_w2) {
                 kernels::launch_linear_f32_out(shared_act_buf_.as<__nv_bfloat16>(), sh_w2, shared_out_f32_.as<float>(), seqlen, D, sh_inter, false, shared_stream_);
             }
@@ -1774,8 +1781,17 @@ void DeepSeekV41Model::run_layer(int layer_id,
                                  int start_pos,
                                  const std::vector<int32_t>& token_history,
                                  std::vector<std::future<std::vector<uint16_t>>>* engram_prefetch,
-                                 const uint8_t* image_mask_dev) {
-    scratch_.reset();
+                                 const uint8_t* image_mask_dev,
+                                 __nv_bfloat16* shared_x_norm_buf,
+                                 bool* inout_x_norm_ready,
+                                 size_t scratch_base_mark) {
+    if (shared_x_norm_buf != nullptr) {
+        scratch_.restore(scratch_base_mark);
+    } else {
+        scratch_.reset();
+    }
+    const bool precomputed_attn_xnorm = (shared_x_norm_buf != nullptr && inout_x_norm_ready != nullptr && *inout_x_norm_ready);
+    if (inout_x_norm_ready != nullptr) *inout_x_norm_ready = false;
     const std::string lp = "layers." + std::to_string(layer_id) + ".";
     const int hc = cfg_.hc_mult;
     const int D = cfg_.hidden_size;
@@ -1854,11 +1870,15 @@ void DeepSeekV41Model::run_layer(int layer_id,
             static_cast<const __nv_bfloat16*>(weights_->get(lp + "engram.q_weight").data),
             static_cast<const __nv_bfloat16*>(weights_->get(lp + "engram.k_weight").data),
             seqlen, hc, D, cfg_.rms_norm_eps, stream_, image_mask_dev);
-        scratch_.reset();
+        if (shared_x_norm_buf != nullptr) {
+            scratch_.restore(scratch_base_mark);
+        } else {
+            scratch_.reset();
+        }
         prof_mark_l(prof_.engram_ms, tpl);
     }
 
-    if (!image_mask_dev && try_run_layer_segmented(layer_id, h_stream, pre_mix, seqlen, start_pos)) return;
+    if (!image_mask_dev && !precomputed_attn_xnorm && try_run_layer_segmented(layer_id, h_stream, pre_mix, seqlen, start_pos)) return;
 
     const bool can_graph_ffn = (!image_mask_dev && seqlen == 1 && use_decode_graph_ && comm_->world_size() == 1 &&
                                 layer_expert_descs_[layer_id].bytes() > 0 &&
@@ -1870,7 +1890,9 @@ void DeepSeekV41Model::run_layer(int layer_id,
                                    : scratch_.alloc<float>(static_cast<size_t>(seqlen) * hc);
     auto* attn_post = scratch_.alloc<float>(static_cast<size_t>(seqlen) * hc);
     auto* attn_comb = scratch_.alloc<float>(static_cast<size_t>(seqlen) * hc * hc);
-    auto* x_norm = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(seqlen) * D);
+    auto* x_norm = (shared_x_norm_buf != nullptr)
+                       ? shared_x_norm_buf
+                       : scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(seqlen) * D);
     auto* sub_out = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(seqlen) * D);
     auto* h_next = can_graph_ffn ? decode_h_next_.as<__nv_bfloat16>()
                                  : scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(seqlen) * hc * D);
@@ -1882,21 +1904,23 @@ void DeepSeekV41Model::run_layer(int layer_id,
         static_cast<const float*>(weights_->get(lp + "hc_attn_base").data),
         attn_pre, attn_post, attn_comb, seqlen, D, hc, cfg_.hc_sinkhorn_iters, cfg_.rms_norm_eps, cfg_.hc_eps, stream_);
 
-    const auto& anw = weights_->get(lp + "attn_norm.weight");
-    kernels::launch_hc_pre_rmsnorm(h_stream, pre_mix,
-                                   anw.dtype == TensorDType::BF16 ? static_cast<const __nv_bfloat16*>(anw.data) : nullptr,
-                                   anw.dtype == TensorDType::FP32 ? static_cast<const float*>(anw.data) : nullptr,
-                                   x_norm, seqlen, D, hc, cfg_.rms_norm_eps, stream_);
+    if (!precomputed_attn_xnorm) {
+        const auto& anw = weights_->get(lp + "attn_norm.weight");
+        kernels::launch_hc_pre_rmsnorm(h_stream, pre_mix,
+                                       anw.dtype == TensorDType::BF16 ? static_cast<const __nv_bfloat16*>(anw.data) : nullptr,
+                                       anw.dtype == TensorDType::FP32 ? static_cast<const float*>(anw.data) : nullptr,
+                                       x_norm, seqlen, D, hc, cfg_.rms_norm_eps, stream_);
+    }
     prof_mark_l(prof_.mhc_ms, tpl);
     const size_t attn_mark = scratch_.mark();
     run_attention(layer_id, x_norm, sub_out, seqlen, start_pos);
     scratch_.restore(attn_mark);
     if (profile_enabled_) tpl = std::chrono::steady_clock::now();
-    kernels::launch_hc_post(sub_out, h_stream, attn_post, attn_comb, h_next, seqlen, D, hc, stream_);
-    prof_mark_l(prof_.mhc_ms, tpl);
 
     // ---- MoE FFN Sub-block with Single-Pass Mega-mHC (CUDA-Graphed on M=1 Decode!) ----
     if (can_graph_ffn) {
+        kernels::launch_hc_post(sub_out, h_stream, attn_post, attn_comb, h_next, seqlen, D, hc, stream_);
+        prof_mark_l(prof_.mhc_ms, tpl);
         run_decode_ffn_block(layer_id, h_stream, pre_mix, h_next, attn_pre);
         return;
     }
@@ -1905,26 +1929,43 @@ void DeepSeekV41Model::run_layer(int layer_id,
     auto* ffn_post = scratch_.alloc<float>(static_cast<size_t>(seqlen) * hc);
     auto* ffn_comb = scratch_.alloc<float>(static_cast<size_t>(seqlen) * hc * hc);
 
+    const auto& fnw = weights_->get(lp + "ffn_norm.weight");
+    kernels::launch_hc_post_bf16_pre_rmsnorm(
+        sub_out, h_stream, attn_post, attn_comb, h_next, nullptr, nullptr,
+        attn_pre,
+        fnw.dtype == TensorDType::BF16 ? static_cast<const __nv_bfloat16*>(fnw.data) : nullptr,
+        fnw.dtype == TensorDType::FP32 ? static_cast<const float*>(fnw.data) : nullptr,
+        x_norm, seqlen, D, hc, cfg_.rms_norm_eps, stream_);
     kernels::launch_hc_mixes_sinkhorn(
         h_next,
         static_cast<const float*>(weights_->get(lp + "hc_ffn_fn").data),
         static_cast<const float*>(weights_->get(lp + "hc_ffn_scale").data),
         static_cast<const float*>(weights_->get(lp + "hc_ffn_base").data),
         ffn_pre, ffn_post, ffn_comb, seqlen, D, hc, cfg_.hc_sinkhorn_iters, cfg_.rms_norm_eps, cfg_.hc_eps, stream_);
-
-    const auto& fnw = weights_->get(lp + "ffn_norm.weight");
-    kernels::launch_hc_pre_rmsnorm(h_next, attn_pre,
-                                   fnw.dtype == TensorDType::BF16 ? static_cast<const __nv_bfloat16*>(fnw.data) : nullptr,
-                                   fnw.dtype == TensorDType::FP32 ? static_cast<const float*>(fnw.data) : nullptr,
-                                   x_norm, seqlen, D, hc, cfg_.rms_norm_eps, stream_);
     prof_mark_l(prof_.mhc_ms, tpl);
     const size_t ffn_mark = scratch_.mark();
     run_moe(layer_id, x_norm, sub_out, seqlen, false, 0, image_mask_dev);
     scratch_.restore(ffn_mark);
     if (profile_enabled_) tpl = std::chrono::steady_clock::now();
-    kernels::launch_hc_post(sub_out, h_next, ffn_post, ffn_comb, h_stream, seqlen, D, hc, stream_);
 
-    SPARK_CUDA_CHECK(cudaMemcpyAsync(pre_mix, ffn_pre, static_cast<size_t>(seqlen) * hc * sizeof(float), cudaMemcpyDeviceToDevice, stream_));
+    const bool fuse_next_attn_norm =
+        (shared_x_norm_buf != nullptr && inout_x_norm_ready != nullptr &&
+         layer_id + 1 < cfg_.num_hidden_layers &&
+         cfg_.engram_index_for_layer(layer_id + 1) < 0 &&
+         (seqlen > kMaxGraphM || !use_decode_graph_ || profile_enabled_ || image_mask_dev != nullptr));
+    if (fuse_next_attn_norm) {
+        const auto& next_anw = weights_->get("layers." + std::to_string(layer_id + 1) + ".attn_norm.weight");
+        kernels::launch_hc_post_bf16_pre_rmsnorm(
+            sub_out, h_next, ffn_post, ffn_comb, h_stream, pre_mix, ffn_pre,
+            ffn_pre,
+            next_anw.dtype == TensorDType::BF16 ? static_cast<const __nv_bfloat16*>(next_anw.data) : nullptr,
+            next_anw.dtype == TensorDType::FP32 ? static_cast<const float*>(next_anw.data) : nullptr,
+            shared_x_norm_buf, seqlen, D, hc, cfg_.rms_norm_eps, stream_);
+        *inout_x_norm_ready = true;
+    } else {
+        kernels::launch_hc_post_bf16_update(
+            sub_out, h_next, ffn_post, ffn_comb, h_stream, pre_mix, ffn_pre, seqlen, D, hc, stream_);
+    }
     prof_mark_l(prof_.mhc_ms, tpl);
 }
 
@@ -2316,6 +2357,16 @@ std::vector<float> DeepSeekV41Model::forward_internal(const std::vector<int32_t>
         SPARK_CUDA_CHECK(cudaMemcpyAsync(pos_dev_.data(), pos_h.data(), static_cast<size_t>(seqlen) * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
     }
     // 2. Run all 40 CED Transformer layers (GPU-only target layer hc-mean capture — ZERO host sync!)
+    const bool use_prefill_xnorm_pipe =
+        (seqlen > kMaxGraphM || !use_decode_graph_ || profile_enabled_ || active_img_mask_dev != nullptr);
+    __nv_bfloat16* shared_x_norm = nullptr;
+    size_t layer_base_mark = 0;
+    bool x_norm_ready = false;
+    if (use_prefill_xnorm_pipe) {
+        scratch_.reset();
+        shared_x_norm = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(seqlen) * D);
+        layer_base_mark = scratch_.mark();
+    }
     for (int l = 0; l < cfg_.num_hidden_layers; ++l) {
         if (capture_main) {
             for (int ti = 0; ti < n_targets; ++ti) {
@@ -2327,27 +2378,28 @@ std::vector<float> DeepSeekV41Model::forward_internal(const std::vector<int32_t>
             }
         }
         run_layer(l, h_buf_.as<__nv_bfloat16>(), pre_mix_buf_.as<float>(), seqlen, start_pos, token_history_,
-                  engram_prefetch.empty() ? nullptr : &engram_prefetch, active_img_mask_dev);
+                  engram_prefetch.empty() ? nullptr : &engram_prefetch, active_img_mask_dev,
+                  shared_x_norm, use_prefill_xnorm_pipe ? &x_norm_ready : nullptr, layer_base_mark);
     }
 
     // 3. Final hc_pre collapse -> RMSNorm -> Parallel LM Head
     auto tf_lm = profile_enabled_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     scratch_.reset();
-    auto* final_h = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(seqlen) * D);
-    kernels::launch_hc_pre(h_buf_.as<__nv_bfloat16>(), pre_mix_buf_.as<float>(), final_h, seqlen, D, hc, stream_);
-
+    auto* normed = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(all_logits ? seqlen : 1) * D);
     const int n_out = all_logits ? seqlen : 1;
-    const __nv_bfloat16* norm_in = all_logits ? final_h : (final_h + static_cast<size_t>(seqlen - 1) * D);
-    auto* normed = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(n_out) * D);
     const auto& fn = weights_->get("norm.weight");
-    kernels::launch_rmsnorm(norm_in,
-                            fn.dtype == TensorDType::BF16 ? static_cast<const __nv_bfloat16*>(fn.data) : nullptr,
-                            fn.dtype == TensorDType::FP32 ? static_cast<const float*>(fn.data) : nullptr,
-                            normed, n_out, D, cfg_.rms_norm_eps, stream_);
+    const size_t last_off = all_logits ? 0ULL : static_cast<size_t>(seqlen - 1);
+    kernels::launch_hc_pre_rmsnorm(
+        h_buf_.as<__nv_bfloat16>() + last_off * hc * D,
+        pre_mix_buf_.as<float>() + last_off * hc,
+        fn.dtype == TensorDType::BF16 ? static_cast<const __nv_bfloat16*>(fn.data) : nullptr,
+        fn.dtype == TensorDType::FP32 ? static_cast<const float*>(fn.data) : nullptr,
+        normed, n_out, D, hc, cfg_.rms_norm_eps, stream_);
 
     const auto& head_w = weights_->get("head.weight");
     int local_v = static_cast<int>(head_w.shape[0]);
     if (logits_local_.bytes() < static_cast<size_t>(n_out) * local_v * sizeof(float)) {
+        invalidate_decode_graphs();
         logits_local_.allocate(static_cast<size_t>(n_out) * local_v * sizeof(float));
     }
     kernels::launch_linear_f32_out(normed, head_w, logits_local_.as<float>(), n_out, local_v, D, false, stream_);

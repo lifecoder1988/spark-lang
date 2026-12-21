@@ -75,7 +75,7 @@ __device__ __forceinline__ float warp_mxfp4_row(
     return moe_warp_sum(acc);
 }
 
-// Single-pass fused w1 + w3 MXFP4 matvec (reads activation x ONCE for both w1 and w3!).
+// Single-pass fused w1 + w3 MXFP4 matvec (reads activation x ONCE for both w1 and w3 + 1-step register prefetch!).
 __device__ __forceinline__ void warp_mxfp4_row_w13(
     const __nv_bfloat16* __restrict__ x,
     const uint8_t* __restrict__ w1p,
@@ -98,22 +98,39 @@ __device__ __forceinline__ void warp_mxfp4_row_w13(
 
     float g_acc = 0.0f;
     float u_acc = 0.0f;
-    for (int kb = lane; kb < k_blocks; kb += 32) {
-        uint4 xv[4];
-        #pragma unroll
-        for (int g = 0; g < 4; ++g) xv[g] = __ldg(xm8 + kb * 4 + g);
-        uint4 pk1 = moe_ld_cs_u4(w1n16 + kb);
-        float sc1 = moe_ue8m0_decode(__ldg(s1row + kb));
-        uint4 pk3 = moe_ld_cs_u4(w3n16 + kb);
-        float sc3 = moe_ue8m0_decode(__ldg(s3row + kb));
-        g_acc += mxfp4_dot_block32(xv, pk1, sc1);
-        u_acc += mxfp4_dot_block32(xv, pk3, sc3);
+    if (lane < k_blocks) {
+        uint4 pk1 = moe_ld_cs_u4(w1n16 + lane);
+        uint8_t s1_b = __ldg(s1row + lane);
+        uint4 pk3 = moe_ld_cs_u4(w3n16 + lane);
+        uint8_t s3_b = __ldg(s3row + lane);
+        for (int kb = lane; kb < k_blocks; kb += 32) {
+            const int nkb = kb + 32;
+            uint4 pk1_n = make_uint4(0, 0, 0, 0);
+            uint4 pk3_n = make_uint4(0, 0, 0, 0);
+            uint8_t s1_n = 255u;
+            uint8_t s3_n = 255u;
+            if (nkb < k_blocks) {
+                pk1_n = moe_ld_cs_u4(w1n16 + nkb);
+                s1_n  = __ldg(s1row + nkb);
+                pk3_n = moe_ld_cs_u4(w3n16 + nkb);
+                s3_n  = __ldg(s3row + nkb);
+            }
+            uint4 xv[4];
+            #pragma unroll
+            for (int g = 0; g < 4; ++g) xv[g] = __ldg(xm8 + kb * 4 + g);
+            g_acc += mxfp4_dot_block32(xv, pk1, moe_ue8m0_decode(s1_b));
+            u_acc += mxfp4_dot_block32(xv, pk3, moe_ue8m0_decode(s3_b));
+            pk1 = pk1_n;
+            s1_b = s1_n;
+            pk3 = pk3_n;
+            s3_b = s3_n;
+        }
     }
     out_g = moe_warp_sum(g_acc);
     out_u = moe_warp_sum(u_acc);
 }
 
-// Specialized zero-spill register-only grouped MXFP4 matvec (exact G_EXACT tokens, STRIDE = 16 or 32 lanes/row).
+// Specialized zero-spill register-only grouped MXFP4 matvec (exact G_EXACT tokens, STRIDE = 8, 16, or 32 lanes/row).
 template <int G_EXACT, int STRIDE>
 __device__ __forceinline__ void mxfp4_row_grouped_exact(
     const __nv_bfloat16* __restrict__ x,
@@ -127,7 +144,7 @@ __device__ __forceinline__ void mxfp4_row_grouped_exact(
     const int k_blocks = K >> 5;
     const uint4* wn16 = reinterpret_cast<const uint4*>(wp + static_cast<size_t>(row_n) * (K >> 1));
     const uint8_t* srow = ws + static_cast<size_t>(row_n) * k_blocks;
-    const int lane_in = (STRIDE == 16) ? (lane & 15) : lane;
+    const int lane_in = (STRIDE == 8) ? (lane & 7) : ((STRIDE == 16) ? (lane & 15) : lane);
 
     const uint4* xm[G_EXACT];
     float acc[G_EXACT];
@@ -137,45 +154,58 @@ __device__ __forceinline__ void mxfp4_row_grouped_exact(
         acc[j] = 0.0f;
     }
 
-    for (int kb = lane_in; kb < k_blocks; kb += STRIDE) {
-        uint4 pk = moe_ld_cs_u4(wn16 + kb);
-        float sc = moe_ue8m0_decode(__ldg(srow + kb));
-        const uint8_t* pb = reinterpret_cast<const uint8_t*>(&pk);
-        float b_acc[G_EXACT];
-        #pragma unroll
-        for (int j = 0; j < G_EXACT; ++j) b_acc[j] = 0.0f;
-        #pragma unroll
-        for (int g = 0; g < 4; ++g) {
-            float2 wf0 = hw_e2m1x2_to_f32x2(pb[g * 4 + 0]);
-            float2 wf1 = hw_e2m1x2_to_f32x2(pb[g * 4 + 1]);
-            float2 wf2 = hw_e2m1x2_to_f32x2(pb[g * 4 + 2]);
-            float2 wf3 = hw_e2m1x2_to_f32x2(pb[g * 4 + 3]);
-            #pragma unroll
-            for (int j = 0; j < G_EXACT; ++j) {
-                uint4 xv = __ldg(xm[j] + kb * 4 + g);
-                const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
-                float2 xf0 = __bfloat1622float2(x2[0]);
-                float2 xf1 = __bfloat1622float2(x2[1]);
-                float2 xf2 = __bfloat1622float2(x2[2]);
-                float2 xf3 = __bfloat1622float2(x2[3]);
-                float s = b_acc[j];
-                s = fmaf(xf0.x, wf0.x, s); s = fmaf(xf0.y, wf0.y, s);
-                s = fmaf(xf1.x, wf1.x, s); s = fmaf(xf1.y, wf1.y, s);
-                s = fmaf(xf2.x, wf2.x, s); s = fmaf(xf2.y, wf2.y, s);
-                s = fmaf(xf3.x, wf3.x, s); s = fmaf(xf3.y, wf3.y, s);
-                b_acc[j] = s;
+    if (lane_in < k_blocks) {
+        uint4 pk = moe_ld_cs_u4(wn16 + lane_in);
+        uint8_t sc_b = __ldg(srow + lane_in);
+        for (int kb = lane_in; kb < k_blocks; kb += STRIDE) {
+            const int nkb = kb + STRIDE;
+            uint4 pk_n = make_uint4(0, 0, 0, 0);
+            uint8_t sc_n = 255u;
+            if (nkb < k_blocks) {
+                pk_n = moe_ld_cs_u4(wn16 + nkb);
+                sc_n = __ldg(srow + nkb);
             }
+            float sc = moe_ue8m0_decode(sc_b);
+            const uint8_t* pb = reinterpret_cast<const uint8_t*>(&pk);
+            float b_acc[G_EXACT];
+            #pragma unroll
+            for (int j = 0; j < G_EXACT; ++j) b_acc[j] = 0.0f;
+            #pragma unroll
+            for (int g = 0; g < 4; ++g) {
+                float2 wf0 = hw_e2m1x2_to_f32x2(pb[g * 4 + 0]);
+                float2 wf1 = hw_e2m1x2_to_f32x2(pb[g * 4 + 1]);
+                float2 wf2 = hw_e2m1x2_to_f32x2(pb[g * 4 + 2]);
+                float2 wf3 = hw_e2m1x2_to_f32x2(pb[g * 4 + 3]);
+                #pragma unroll
+                for (int j = 0; j < G_EXACT; ++j) {
+                    uint4 xv = __ldg(xm[j] + kb * 4 + g);
+                    const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
+                    float2 xf0 = __bfloat1622float2(x2[0]);
+                    float2 xf1 = __bfloat1622float2(x2[1]);
+                    float2 xf2 = __bfloat1622float2(x2[2]);
+                    float2 xf3 = __bfloat1622float2(x2[3]);
+                    float s = b_acc[j];
+                    s = fmaf(xf0.x, wf0.x, s); s = fmaf(xf0.y, wf0.y, s);
+                    s = fmaf(xf1.x, wf1.x, s); s = fmaf(xf1.y, wf1.y, s);
+                    s = fmaf(xf2.x, wf2.x, s); s = fmaf(xf2.y, wf2.y, s);
+                    s = fmaf(xf3.x, wf3.x, s); s = fmaf(xf3.y, wf3.y, s);
+                    b_acc[j] = s;
+                }
+            }
+            #pragma unroll
+            for (int j = 0; j < G_EXACT; ++j) acc[j] = fmaf(b_acc[j], sc, acc[j]);
+            pk = pk_n;
+            sc_b = sc_n;
         }
-        #pragma unroll
-        for (int j = 0; j < G_EXACT; ++j) acc[j] = fmaf(b_acc[j], sc, acc[j]);
     }
     #pragma unroll
     for (int j = 0; j < G_EXACT; ++j) {
-        out[j] = (STRIDE == 16) ? half_warp_sum(acc[j], lane) : moe_warp_sum(acc[j]);
+        out[j] = (STRIDE == 8) ? quarter_warp_sum(acc[j])
+                               : ((STRIDE == 16) ? half_warp_sum(acc[j], lane) : moe_warp_sum(acc[j]));
     }
 }
 
-// Single-pass fused w1 + w3 grouped MXFP4 matvec (reads each token's x ONCE for both w1 and w3!).
+// Single-pass fused w1 + w3 grouped MXFP4 matvec (reads each token's x ONCE for both w1 and w3 + 1-step prefetch!).
 template <int G_EXACT>
 __device__ __forceinline__ void warp_mxfp4_row_w13_grouped_exact(
     const __nv_bfloat16* __restrict__ x,
@@ -206,52 +236,69 @@ __device__ __forceinline__ void warp_mxfp4_row_w13_grouped_exact(
         u_acc[j] = 0.0f;
     }
 
-    for (int kb = lane; kb < k_blocks; kb += 32) {
-        uint4 pk1 = moe_ld_cs_u4(w1n16 + kb);
-        float sc1 = moe_ue8m0_decode(__ldg(s1row + kb));
-        uint4 pk3 = moe_ld_cs_u4(w3n16 + kb);
-        float sc3 = moe_ue8m0_decode(__ldg(s3row + kb));
-        const uint8_t* p1 = reinterpret_cast<const uint8_t*>(&pk1);
-        const uint8_t* p3 = reinterpret_cast<const uint8_t*>(&pk3);
+    if (lane < k_blocks) {
+        uint4 pk1 = moe_ld_cs_u4(w1n16 + lane);
+        uint8_t s1_b = __ldg(s1row + lane);
+        uint4 pk3 = moe_ld_cs_u4(w3n16 + lane);
+        uint8_t s3_b = __ldg(s3row + lane);
+        for (int kb = lane; kb < k_blocks; kb += 32) {
+            const int nkb = kb + 32;
+            uint4 pk1_n = make_uint4(0, 0, 0, 0);
+            uint4 pk3_n = make_uint4(0, 0, 0, 0);
+            uint8_t s1_n = 255u;
+            uint8_t s3_n = 255u;
+            if (nkb < k_blocks) {
+                pk1_n = moe_ld_cs_u4(w1n16 + nkb);
+                s1_n  = __ldg(s1row + nkb);
+                pk3_n = moe_ld_cs_u4(w3n16 + nkb);
+                s3_n  = __ldg(s3row + nkb);
+            }
+            float sc1 = moe_ue8m0_decode(s1_b);
+            float sc3 = moe_ue8m0_decode(s3_b);
+            const uint8_t* p1 = reinterpret_cast<const uint8_t*>(&pk1);
+            const uint8_t* p3 = reinterpret_cast<const uint8_t*>(&pk3);
 
-        float bg[G_EXACT], bu[G_EXACT];
-        #pragma unroll
-        for (int j = 0; j < G_EXACT; ++j) { bg[j] = 0.0f; bu[j] = 0.0f; }
+            float bg[G_EXACT], bu[G_EXACT];
+            #pragma unroll
+            for (int j = 0; j < G_EXACT; ++j) { bg[j] = 0.0f; bu[j] = 0.0f; }
 
-        #pragma unroll
-        for (int g = 0; g < 4; ++g) {
-            float2 w1_0 = hw_e2m1x2_to_f32x2(p1[g * 4 + 0]);
-            float2 w1_1 = hw_e2m1x2_to_f32x2(p1[g * 4 + 1]);
-            float2 w1_2 = hw_e2m1x2_to_f32x2(p1[g * 4 + 2]);
-            float2 w1_3 = hw_e2m1x2_to_f32x2(p1[g * 4 + 3]);
-            float2 w3_0 = hw_e2m1x2_to_f32x2(p3[g * 4 + 0]);
-            float2 w3_1 = hw_e2m1x2_to_f32x2(p3[g * 4 + 1]);
-            float2 w3_2 = hw_e2m1x2_to_f32x2(p3[g * 4 + 2]);
-            float2 w3_3 = hw_e2m1x2_to_f32x2(p3[g * 4 + 3]);
+            #pragma unroll
+            for (int g = 0; g < 4; ++g) {
+                float2 w1_0 = hw_e2m1x2_to_f32x2(p1[g * 4 + 0]);
+                float2 w1_1 = hw_e2m1x2_to_f32x2(p1[g * 4 + 1]);
+                float2 w1_2 = hw_e2m1x2_to_f32x2(p1[g * 4 + 2]);
+                float2 w1_3 = hw_e2m1x2_to_f32x2(p1[g * 4 + 3]);
+                float2 w3_0 = hw_e2m1x2_to_f32x2(p3[g * 4 + 0]);
+                float2 w3_1 = hw_e2m1x2_to_f32x2(p3[g * 4 + 1]);
+                float2 w3_2 = hw_e2m1x2_to_f32x2(p3[g * 4 + 2]);
+                float2 w3_3 = hw_e2m1x2_to_f32x2(p3[g * 4 + 3]);
+                #pragma unroll
+                for (int j = 0; j < G_EXACT; ++j) {
+                    uint4 xv = __ldg(xm[j] + kb * 4 + g);
+                    const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
+                    float2 xf0 = __bfloat1622float2(x2[0]);
+                    float2 xf1 = __bfloat1622float2(x2[1]);
+                    float2 xf2 = __bfloat1622float2(x2[2]);
+                    float2 xf3 = __bfloat1622float2(x2[3]);
+                    float sg = bg[j], su = bu[j];
+                    sg = fmaf(xf0.x, w1_0.x, sg); sg = fmaf(xf0.y, w1_0.y, sg);
+                    sg = fmaf(xf1.x, w1_1.x, sg); sg = fmaf(xf1.y, w1_1.y, sg);
+                    sg = fmaf(xf2.x, w1_2.x, sg); sg = fmaf(xf2.y, w1_2.y, sg);
+                    sg = fmaf(xf3.x, w1_3.x, sg); sg = fmaf(xf3.y, w1_3.y, sg);
+                    su = fmaf(xf0.x, w3_0.x, su); su = fmaf(xf0.y, w3_0.y, su);
+                    su = fmaf(xf1.x, w3_1.x, su); su = fmaf(xf1.y, w3_1.y, su);
+                    su = fmaf(xf2.x, w3_2.x, su); su = fmaf(xf2.y, w3_2.y, su);
+                    su = fmaf(xf3.x, w3_3.x, su); su = fmaf(xf3.y, w3_3.y, su);
+                    bg[j] = sg; bu[j] = su;
+                }
+            }
             #pragma unroll
             for (int j = 0; j < G_EXACT; ++j) {
-                uint4 xv = __ldg(xm[j] + kb * 4 + g);
-                const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
-                float2 xf0 = __bfloat1622float2(x2[0]);
-                float2 xf1 = __bfloat1622float2(x2[1]);
-                float2 xf2 = __bfloat1622float2(x2[2]);
-                float2 xf3 = __bfloat1622float2(x2[3]);
-                float sg = bg[j], su = bu[j];
-                sg = fmaf(xf0.x, w1_0.x, sg); sg = fmaf(xf0.y, w1_0.y, sg);
-                sg = fmaf(xf1.x, w1_1.x, sg); sg = fmaf(xf1.y, w1_1.y, sg);
-                sg = fmaf(xf2.x, w1_2.x, sg); sg = fmaf(xf2.y, w1_2.y, sg);
-                sg = fmaf(xf3.x, w1_3.x, sg); sg = fmaf(xf3.y, w1_3.y, sg);
-                su = fmaf(xf0.x, w3_0.x, su); su = fmaf(xf0.y, w3_0.y, su);
-                su = fmaf(xf1.x, w3_1.x, su); su = fmaf(xf1.y, w3_1.y, su);
-                su = fmaf(xf2.x, w3_2.x, su); su = fmaf(xf2.y, w3_2.y, su);
-                su = fmaf(xf3.x, w3_3.x, su); su = fmaf(xf3.y, w3_3.y, su);
-                bg[j] = sg; bu[j] = su;
+                g_acc[j] = fmaf(bg[j], sc1, g_acc[j]);
+                u_acc[j] = fmaf(bu[j], sc3, u_acc[j]);
             }
-        }
-        #pragma unroll
-        for (int j = 0; j < G_EXACT; ++j) {
-            g_acc[j] = fmaf(bg[j], sc1, g_acc[j]);
-            u_acc[j] = fmaf(bu[j], sc3, u_acc[j]);
+            pk1 = pk1_n; s1_b = s1_n;
+            pk3 = pk3_n; s3_b = s3_n;
         }
     }
     #pragma unroll
@@ -279,7 +326,7 @@ __device__ __forceinline__ void warp_mxfp4_row_grouped(
     const uint4* wn16 = reinterpret_cast<const uint4*>(wp + static_cast<size_t>(row_n) * (K >> 1));
     const int k_blocks = K >> 5;
     const uint8_t* srow = ws + static_cast<size_t>(row_n) * k_blocks;
-    const int lane_in = (STRIDE == 16) ? (lane & 15) : lane;
+    const int lane_in = (STRIDE == 8) ? (lane & 7) : ((STRIDE == 16) ? (lane & 15) : lane);
 
     float acc[MAX_G];
     #pragma unroll
@@ -317,7 +364,8 @@ __device__ __forceinline__ void warp_mxfp4_row_grouped(
         for (int j = 0; j < cnt; ++j) acc[j] = fmaf(b_acc[j], sc, acc[j]);
     }
     for (int j = 0; j < cnt; ++j) {
-        out[j] = (STRIDE == 16) ? half_warp_sum(acc[j], lane) : moe_warp_sum(acc[j]);
+        out[j] = (STRIDE == 8) ? quarter_warp_sum(acc[j])
+                               : ((STRIDE == 16) ? half_warp_sum(acc[j], lane) : moe_warp_sum(acc[j]));
     }
 }
 
