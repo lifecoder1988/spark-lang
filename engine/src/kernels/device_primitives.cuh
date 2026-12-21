@@ -15,7 +15,7 @@ __device__ static const float kFP4Table[16] = {
 };
 
 // Blackwell sm_121a single-cycle hardware FP4 E2M1x2 -> FP32x2 decode (ZERO L1D LUT loads!).
-__device__ __forceinline__ float2 hw_e2m1x2_to_f32x2(uint8_t pk) {
+static __device__ __forceinline__ float2 hw_e2m1x2_to_f32x2(uint8_t pk) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
     uint32_t h2;
     uint16_t in16 = static_cast<uint16_t>(pk);
@@ -31,40 +31,40 @@ __device__ __forceinline__ float2 hw_e2m1x2_to_f32x2(uint8_t pk) {
 }
 
 // Streaming cache-bypassing 128-bit global load (for weight matrices that should not evict activations from L2).
-__device__ __forceinline__ uint4 ld_cs_u4(const uint4* p) {
+static __device__ __forceinline__ uint4 ld_cs_u4(const uint4* p) {
     uint4 v;
     asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
                  : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
     return v;
 }
 
-__device__ __forceinline__ float ue8m0_decode(uint8_t u) {
+static __device__ __forceinline__ float ue8m0_decode(uint8_t u) {
     if (u == 255) return 0.0f;
     if (u == 0) return __uint_as_float(0x00400000u);
     return __uint_as_float(static_cast<uint32_t>(u) << 23);
 }
 
-__device__ __forceinline__ float warp_sum(float v) {
+static __device__ __forceinline__ float warp_sum(float v) {
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffff, v, off);
     return v;
 }
 
-__device__ __forceinline__ float half_warp_sum(float v, int lane) {
+static __device__ __forceinline__ float half_warp_sum(float v, int lane) {
     const uint32_t mask = (lane & 16) ? 0xFFFF0000u : 0x0000FFFFu;
     #pragma unroll
     for (int off = 8; off > 0; off >>= 1) v += __shfl_down_sync(mask, v, off);
     return v;
 }
 
-__device__ __forceinline__ float quarter_warp_sum(float v) {
+static __device__ __forceinline__ float quarter_warp_sum(float v) {
     v += __shfl_xor_sync(0xffffffff, v, 4);
     v += __shfl_xor_sync(0xffffffff, v, 2);
     v += __shfl_xor_sync(0xffffffff, v, 1);
     return v;
 }
 
-__device__ __forceinline__ float fwht16_exact(float v, int lane16) {
+static __device__ __forceinline__ float fwht16_exact(float v, int lane16) {
     const uint32_t hw_mask = (threadIdx.x & 16) ? 0xFFFF0000u : 0x0000FFFFu;
     #pragma unroll
     for (int stride = 1; stride < 16; stride <<= 1) {
@@ -74,7 +74,7 @@ __device__ __forceinline__ float fwht16_exact(float v, int lane16) {
     return v * 0.25f;
 }
 
-__device__ __forceinline__ void extract_smem_u32x2(
+static __device__ __forceinline__ void extract_smem_u32x2(
     const uint32_t* st, int n_words, int bit_off, uint32_t& lo, uint32_t& hi) {
     int wi = bit_off >> 5;
     int br = bit_off & 31;
@@ -85,7 +85,7 @@ __device__ __forceinline__ void extract_smem_u32x2(
     hi = __funnelshift_r(w1, w2, br);
 }
 
-__device__ __forceinline__ uint64_t extract_smem_u64(const uint32_t* st, int n_words, int bit_off) {
+static __device__ __forceinline__ uint64_t extract_smem_u64(const uint32_t* st, int n_words, int bit_off) {
     uint32_t lo, hi;
     extract_smem_u32x2(st, n_words, bit_off, lo, hi);
     return static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32);

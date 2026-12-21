@@ -11,16 +11,29 @@
 #include <atomic>
 #include <mutex>
 #include <stdexcept>
+#include <type_traits>
 
 namespace spark {
 namespace kernels {
 
+void launch_exl3_trellis_gemm(
+    const __nv_bfloat16* x,
+    const uint8_t* tiles_packed,
+    const __half* tile_scales,
+    const int8_t* su_signs,
+    const int8_t* sv_signs,
+    __nv_bfloat16* y,
+    int M, int N, int K,
+    int bpw_x100,
+    bool accumulate,
+    cudaStream_t stream);
+
 namespace detail {
 
-__device__ __forceinline__ uint4 qg_ld_cs_u4(const uint4* p) { return ld_cs_u4(p); }
+static __device__ __forceinline__ uint4 qg_ld_cs_u4(const uint4* p) { return ld_cs_u4(p); }
 
 // Blackwell sm_121a single-cycle hardware PTX FP8 E4M3x2 -> FP32x2 decode (200+ GB/s, zero LUT!)
-__device__ __forceinline__ float2 hw_e4m3x2_to_f32x2(uint16_t raw2) {
+static __device__ __forceinline__ float2 hw_e4m3x2_to_f32x2(uint16_t raw2) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
     uint32_t h2;
     asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2) : "h"(raw2));
@@ -33,14 +46,88 @@ __device__ __forceinline__ float2 hw_e4m3x2_to_f32x2(uint16_t raw2) {
 #endif
 }
 
+static __device__ __forceinline__ void qg_cp_async16(void* smem_ptr, const void* gmem_ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(addr), "l"(gmem_ptr));
+#else
+    *reinterpret_cast<uint4*>(smem_ptr) = *reinterpret_cast<const uint4*>(gmem_ptr);
+#endif
+}
+
+static __device__ __forceinline__ void qg_cp_async_commit() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+#endif
+}
+
+template <int N_WAIT>
+static __device__ __forceinline__ void qg_cp_async_wait() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.wait_group %0;\n" :: "n"(N_WAIT) : "memory");
+#endif
+}
+
+template <typename OutT>
+static __device__ __forceinline__ void gemm_store_idx(
+    OutT* __restrict__ y, size_t idx, float val, bool accumulate) {
+    if constexpr (std::is_same_v<OutT, float>) {
+        y[idx] = accumulate ? (y[idx] + val) : val;
+    } else {
+        float prev = accumulate ? __bfloat162float(y[idx]) : 0.0f;
+        y[idx] = __float2bfloat16(prev + val);
+    }
+}
+
+template <typename OutT>
+static __device__ __forceinline__ void tc_store_out_elem(
+    OutT* __restrict__ y, int gm, int gn, int M, int N, float val, bool accumulate) {
+    if (gm < M && gn < N) {
+        gemm_store_idx(y, static_cast<size_t>(gm) * N + gn, val, accumulate);
+    }
+}
+
+static __device__ __forceinline__ void mxfp8_decode_u4(uint4 wv, float2 (&wf)[8]) {
+    const uint16_t* p = reinterpret_cast<const uint16_t*>(&wv);
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) wf[j] = hw_e4m3x2_to_f32x2(p[j]);
+}
+
+static __device__ __forceinline__ float mxfp8_dot16_bf16(uint4 xv0, uint4 xv1, const float2 (&wf)[8]) {
+    const __nv_bfloat162* x2a = reinterpret_cast<const __nv_bfloat162*>(&xv0);
+    const __nv_bfloat162* x2b = reinterpret_cast<const __nv_bfloat162*>(&xv1);
+    float blk = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        float2 xa = __bfloat1622float2(x2a[j]);
+        blk = fmaf(xa.x, wf[j].x, blk);
+        blk = fmaf(xa.y, wf[j].y, blk);
+    }
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        float2 xb = __bfloat1622float2(x2b[j]);
+        blk = fmaf(xb.x, wf[4 + j].x, blk);
+        blk = fmaf(xb.y, wf[4 + j].y, blk);
+    }
+    return blk;
+}
+
+static __device__ __forceinline__ float bf16_dot8_u4(uint4 xv, const float2 (&wf)[4], float acc) {
+    const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        float2 xf = __bfloat1622float2(x2[j]);
+        acc = fmaf(xf.x, wf[j].x, acc);
+        acc = fmaf(xf.y, wf[j].y, acc);
+    }
+    return acc;
+}
 
 // ============================================================================
 // S2: Blackwell sm_121a Tensor Core Batched GEMM (mma.sync.aligned.m16n8k16)
 // for DSpark Multi-Token Speculative Verify (M=4..8) & Prefill (M=16..512)!
-// Loads weights ONCE per 16 tokens (6x less BW on DSpark verify, 16x less on Prefill!)
-// Grid: (ceil(N / 32), ceil(M / 16)), Block: 128 threads (4 warps, 8 rows/warp = 32 rows/block)
 // ============================================================================
-__device__ __forceinline__ void mma_m16n8k16_bf16(
+static __device__ __forceinline__ void mma_m16n8k16_bf16(
     float& d0, float& d1, float& d2, float& d3,
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
     uint32_t b0, uint32_t b1) {
@@ -56,12 +143,12 @@ __device__ __forceinline__ void mma_m16n8k16_bf16(
 #endif
 }
 
-__device__ __forceinline__ uint32_t pack_f32x2_to_bf16x2(float x, float y) {
+static __device__ __forceinline__ uint32_t pack_f32x2_to_bf16x2(float x, float y) {
     __nv_bfloat162 b2 = __floats2bfloat162_rn(x, y);
     return *reinterpret_cast<const uint32_t*>(&b2);
 }
 
-__device__ __forceinline__ uint16_t f32x2_to_e4m3x2(float a, float b) {
+static __device__ __forceinline__ uint16_t f32x2_to_e4m3x2(float a, float b) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
     uint16_t out;
     // PTX cvt.e4m3x2.f32 packs operand 1 into high byte [15:8] and operand 2 into low byte [7:0]
@@ -74,7 +161,7 @@ __device__ __forceinline__ uint16_t f32x2_to_e4m3x2(float a, float b) {
 }
 
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 1200
-__device__ __forceinline__ float dot_e4m3x4_sw(uint32_t x, uint32_t y) {
+static __device__ __forceinline__ float dot_e4m3x4_sw(uint32_t x, uint32_t y) {
     float s = 0.0f;
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
@@ -86,7 +173,7 @@ __device__ __forceinline__ float dot_e4m3x4_sw(uint32_t x, uint32_t y) {
     return s;
 }
 
-__device__ __forceinline__ void mma_m16n8k32_e4m3(
+static __device__ __forceinline__ void mma_m16n8k32_e4m3(
     float& d0, float& d1, float& d2, float& d3,
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
     uint32_t b0, uint32_t b1) {
@@ -125,7 +212,7 @@ __device__ __forceinline__ void mma_m16n8k32_e4m3(
 }
 #endif
 
-__device__ __forceinline__ uint8_t qg_ue8m0_ceil(float x) {
+static __device__ __forceinline__ uint8_t qg_ue8m0_ceil(float x) {
     uint32_t bits = __float_as_uint(x);
     int exp = static_cast<int>((bits >> 23) & 0xFFu);
     if (bits & ((1u << 23) - 1u)) exp += 1;
@@ -133,7 +220,7 @@ __device__ __forceinline__ uint8_t qg_ue8m0_ceil(float x) {
     return static_cast<uint8_t>(exp);
 }
 
-__device__ __forceinline__ void mma_mxf8_m16n8k32(
+static __device__ __forceinline__ void mma_mxf8_m16n8k32(
     float& d0, float& d1, float& d2, float& d3,
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
     uint32_t b0, uint32_t b1,
@@ -166,12 +253,15 @@ __device__ __forceinline__ void mma_mxf8_m16n8k32(
 #endif
 }
 
-
-// Internal Tensor Core GEMM launchers implemented in tc_gemm.cu
+// Internal Tensor Core & MXFP4 GEMV launchers implemented in tc_gemm.cu / tc_gemm_mxfp4.cu
 void launch_tc_batched_gemm_bf16(const __nv_bfloat16* x, const void* w, const uint8_t* ws,
                                  __nv_bfloat16* y, int M, int N, int K, int mode, bool accumulate, cudaStream_t stream);
 void launch_tc_batched_gemm_f32(const __nv_bfloat16* x, const void* w, const uint8_t* ws,
                                 float* y, int M, int N, int K, int mode, bool accumulate, cudaStream_t stream);
+void launch_mxfp4_gemv_bf16(const __nv_bfloat16* x, const uint8_t* w_packed, const uint8_t* w_scale,
+                            __nv_bfloat16* y, int M, int N, int K, bool accumulate, cudaStream_t stream);
+void launch_mxfp4_gemv_f32(const __nv_bfloat16* x, const uint8_t* w_packed, const uint8_t* w_scale,
+                           float* y, int M, int N, int K, bool accumulate, cudaStream_t stream);
 void launch_mxfp8_tc_gemm_bf16(const __nv_bfloat16* x, const uint8_t* wd, const uint8_t* ws,
                                __nv_bfloat16* y, int M, int N, int K, bool accumulate, cudaStream_t stream);
 void launch_mxfp8_tc_gemm_f32(const __nv_bfloat16* x, const uint8_t* wd, const uint8_t* ws,

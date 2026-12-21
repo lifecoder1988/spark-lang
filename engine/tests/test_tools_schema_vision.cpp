@@ -1154,7 +1154,8 @@ int test_32layer_vision_and_http_e2e(const std::string& tok_path) {
         std::string body = R"({
             "enable_thinking": false,
             "temperature": 0.5,
-            "max_tokens": 96,
+            "seed": 42,
+            "max_tokens": 192,
             "messages": [{"role":"user","content":"json"}],
             "response_format": {
                 "type": "json_schema",

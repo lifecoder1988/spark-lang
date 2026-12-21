@@ -14,7 +14,6 @@ namespace spark {
 
 namespace {
 
-// Read Linux /proc/meminfo MemAvailable in bytes (returns 0 on non-Linux hosts so callers degrade safely).
 size_t query_host_mem_available_bytes() noexcept {
     std::ifstream f("/proc/meminfo");
     if (!f) return 0;
@@ -22,11 +21,19 @@ size_t query_host_mem_available_bytes() noexcept {
     size_t val_kb = 0;
     while (f >> key >> val_kb) {
         std::getline(f, unit);
-        if (key == "MemAvailable:") {
-            return val_kb * 1024ULL;
-        }
+        if (key == "MemAvailable:") return val_kb * 1024ULL;
     }
     return 0;
+}
+
+void release_graph_vec(std::vector<cudaGraphExec_t>& v, bool clear_vec) {
+    for (auto& g : v) {
+        if (g != nullptr) {
+            cudaGraphExecDestroy(g);
+            g = nullptr;
+        }
+    }
+    if (clear_vec) v.clear();
 }
 
 }  // namespace
@@ -56,20 +63,12 @@ DeepSeekV41Model::DeepSeekV41Model(std::shared_ptr<WeightStore> weights,
 void DeepSeekV41Model::invalidate_decode_graphs() {
     if (shared_stream_) SPARK_CUDA_CHECK(cudaStreamSynchronize(shared_stream_));
     if (stream_) SPARK_CUDA_CHECK(cudaStreamSynchronize(stream_));
-    auto reset_vec = [](std::vector<cudaGraphExec_t>& v) {
-        for (auto& g : v) {
-            if (g != nullptr) {
-                cudaGraphExecDestroy(g);
-                g = nullptr;
-            }
-        }
-    };
-    reset_vec(decode_ffn_graphs_);
-    reset_vec(seg_attn_pre_graphs_);
-    reset_vec(seg_attn_post_graphs_);
-    reset_vec(seg_ffn_graphs_);
-    reset_vec(dspark_attn_graphs_);
-    reset_vec(dspark_ffn_graphs_);
+    release_graph_vec(decode_ffn_graphs_, false);
+    release_graph_vec(seg_attn_pre_graphs_, false);
+    release_graph_vec(seg_attn_post_graphs_, false);
+    release_graph_vec(seg_ffn_graphs_, false);
+    release_graph_vec(dspark_attn_graphs_, false);
+    release_graph_vec(dspark_ffn_graphs_, false);
     if (dspark_head_graph_ != nullptr) {
         cudaGraphExecDestroy(dspark_head_graph_);
         dspark_head_graph_ = nullptr;
@@ -84,21 +83,12 @@ void DeepSeekV41Model::invalidate_decode_graphs() {
 }
 
 void DeepSeekV41Model::destroy_decode_graphs() {
-    auto destroy_vec = [](std::vector<cudaGraphExec_t>& v) {
-        for (auto& g : v) {
-            if (g != nullptr) {
-                cudaGraphExecDestroy(g);
-                g = nullptr;
-            }
-        }
-        v.clear();
-    };
-    destroy_vec(decode_ffn_graphs_);
-    destroy_vec(seg_attn_pre_graphs_);
-    destroy_vec(seg_attn_post_graphs_);
-    destroy_vec(seg_ffn_graphs_);
-    destroy_vec(dspark_attn_graphs_);
-    destroy_vec(dspark_ffn_graphs_);
+    release_graph_vec(decode_ffn_graphs_, true);
+    release_graph_vec(seg_attn_pre_graphs_, true);
+    release_graph_vec(seg_attn_post_graphs_, true);
+    release_graph_vec(seg_ffn_graphs_, true);
+    release_graph_vec(dspark_attn_graphs_, true);
+    release_graph_vec(dspark_ffn_graphs_, true);
     if (dspark_head_graph_ != nullptr) {
         cudaGraphExecDestroy(dspark_head_graph_);
         dspark_head_graph_ = nullptr;
@@ -136,9 +126,7 @@ uint64_t DeepSeekV41Model::runtime_feature_hash() const {
             h *= 1099511628211ULL;
         }
     };
-    auto mix_pod = [&](const auto& v) {
-        mix_bytes(&v, sizeof(v));
-    };
+    auto mix_pod = [&](const auto& v) { mix_bytes(&v, sizeof(v)); };
     const uint8_t vis = has_vision() ? 1u : 0u;
     const uint64_t n_eng = static_cast<uint64_t>(engram_tables_.size());
     const uint64_t n_sharded = static_cast<uint64_t>(engram_wkv_sharded_.size());
@@ -150,9 +138,7 @@ uint64_t DeepSeekV41Model::runtime_feature_hash() const {
     mix_pod(vis);
     mix_pod(n_eng);
     mix_pod(n_sharded);
-    if (!engram_wkv_sharded_.empty()) {
-        mix_bytes(engram_wkv_sharded_.data(), engram_wkv_sharded_.size());
-    }
+    if (!engram_wkv_sharded_.empty()) mix_bytes(engram_wkv_sharded_.data(), engram_wkv_sharded_.size());
     mix_pod(max_seq);
     mix_pod(pmode);
     mix_pod(n_tens);
@@ -161,95 +147,42 @@ uint64_t DeepSeekV41Model::runtime_feature_hash() const {
 }
 
 DeepSeekV41Model::~DeepSeekV41Model() {
-    if (shared_stream_) {
-        cudaStreamSynchronize(shared_stream_);
-    }
-    if (stream_) {
-        cudaStreamSynchronize(stream_);
-    }
+    if (shared_stream_) cudaStreamSynchronize(shared_stream_);
+    if (stream_) cudaStreamSynchronize(stream_);
     destroy_decode_graphs();
-    if (shared_stream_) {
-        kernels::release_stream_scratch(shared_stream_);
-        cudaStreamDestroy(shared_stream_);
-        shared_stream_ = nullptr;
-    }
-    if (ev_xnorm_ready_) {
-        cudaEventDestroy(ev_xnorm_ready_);
-        ev_xnorm_ready_ = nullptr;
-    }
-    if (ev_shared_done_) {
-        cudaEventDestroy(ev_shared_done_);
-        ev_shared_done_ = nullptr;
-    }
-    if (batch_host_ring_) {
-        cudaFreeHost(batch_host_ring_);
-        batch_host_ring_ = nullptr;
-        batch_host_cap_ = 0;
-        batch_host_off_ = 0;
-    }
-    if (dspark_step_host_) {
-        cudaFreeHost(dspark_step_host_);
-        dspark_step_host_ = nullptr;
-        dspark_step_dev_ = nullptr;
-    }
-    if (stream_) {
-        kernels::release_stream_scratch(stream_);
-        cudaStreamDestroy(stream_);
-        stream_ = nullptr;
-    }
+    if (shared_stream_) { kernels::release_stream_scratch(shared_stream_); cudaStreamDestroy(shared_stream_); shared_stream_ = nullptr; }
+    if (ev_xnorm_ready_) { cudaEventDestroy(ev_xnorm_ready_); ev_xnorm_ready_ = nullptr; }
+    if (ev_shared_done_) { cudaEventDestroy(ev_shared_done_); ev_shared_done_ = nullptr; }
+    if (batch_host_ring_) { cudaFreeHost(batch_host_ring_); batch_host_ring_ = nullptr; batch_host_cap_ = 0; batch_host_off_ = 0; }
+    if (dspark_step_host_) { cudaFreeHost(dspark_step_host_); dspark_step_host_ = nullptr; dspark_step_dev_ = nullptr; }
+    if (stream_) { kernels::release_stream_scratch(stream_); cudaStreamDestroy(stream_); stream_ = nullptr; }
 }
 
-uint8_t* DeepSeekV41Model::alloc_batch_host_staging(size_t bytes) {
-    size_t aligned = (bytes + 63ULL) & ~63ULL;
-    if (aligned == 0) aligned = 64ULL;
-    if (!batch_host_ring_ || aligned > batch_host_cap_) {
-        if (stream_) SPARK_CUDA_CHECK(cudaStreamSynchronize(stream_));
-        if (batch_host_ring_) {
-            cudaFreeHost(batch_host_ring_);
-            batch_host_ring_ = nullptr;
-        }
-        batch_host_cap_ = std::max(aligned * 2, static_cast<size_t>(512ULL * 1024));
-        SPARK_CUDA_CHECK(cudaMallocHost(reinterpret_cast<void**>(&batch_host_ring_), batch_host_cap_));
-        batch_host_off_ = 0;
-    } else if (batch_host_off_ + aligned > batch_host_cap_) {
-        if (stream_) SPARK_CUDA_CHECK(cudaStreamSynchronize(stream_));
-        batch_host_off_ = 0;
-    }
-    uint8_t* ptr = batch_host_ring_ + batch_host_off_;
-    batch_host_off_ += aligned;
-    return ptr;
-}
-
-void DeepSeekV41Model::init_buffers() {
+void DeepSeekV41Model::init_rope_and_kv_caches() {
     const int max_seq = cfg_.runtime_max_seq_len;
     rope_len_ = max_seq + std::max(32, cfg_.dspark_block_size + 8);
     const int rope_len = rope_len_;
     const int rope_half = cfg_.qk_rope_head_dim / 2;
 
     expert_topp_dev_.allocate(sizeof(float));
-    {
-        const float cur_topp = expert_topp();
-        SPARK_CUDA_CHECK(cudaMemcpyAsync(expert_topp_dev_.data(), &cur_topp, sizeof(float),
-                                         cudaMemcpyHostToDevice, stream_));
-    }
+    const float cur_topp = expert_topp();
+    SPARK_CUDA_CHECK(cudaMemcpyAsync(expert_topp_dev_.data(), &cur_topp, sizeof(float),
+                                     cudaMemcpyHostToDevice, stream_));
 
     rope_cos_sw_.allocate(static_cast<size_t>(rope_len) * rope_half * sizeof(float));
     rope_sin_sw_.allocate(static_cast<size_t>(rope_len) * rope_half * sizeof(float));
     rope_cos_comp_.allocate(static_cast<size_t>(rope_len) * rope_half * sizeof(float));
     rope_sin_comp_.allocate(static_cast<size_t>(rope_len) * rope_half * sizeof(float));
 
-    // SW-only layers use base rope_theta without YaRN; compressed layers use compress_rope_theta + YaRN
     kernels::launch_precompute_rope(
         rope_cos_sw_.as<float>(), rope_sin_sw_.as<float>(),
         rope_len, cfg_.qk_rope_head_dim, 0, cfg_.rope_theta,
         cfg_.rope_factor, cfg_.rope_beta_fast, cfg_.rope_beta_slow, stream_);
-
     kernels::launch_precompute_rope(
         rope_cos_comp_.as<float>(), rope_sin_comp_.as<float>(),
         rope_len, cfg_.qk_rope_head_dim, cfg_.original_max_position_embeddings,
         cfg_.compress_rope_theta, cfg_.rope_factor, cfg_.rope_beta_fast, cfg_.rope_beta_slow, stream_);
 
-    // Per-layer CSA2 KV caches (compact FP4 E4M3 compressed KV = ~288 B/tok per source layer!)
     const int win_cap = window_ring_cap();
     kv_caches_.resize(cfg_.num_hidden_layers);
     for (int l = 0; l < cfg_.num_hidden_layers; ++l) {
@@ -257,8 +190,8 @@ void DeepSeekV41Model::init_buffers() {
         kc.window_kv.allocate(static_cast<size_t>(win_cap) * cfg_.head_dim * sizeof(__nv_bfloat16));
         kc.window_kv.zero(stream_);
         if (cfg_.is_kv_source(l)) {
-            int ratio = std::max(1, cfg_.compress_ratio(l));
-            int comp_slots = std::max(1, (rope_len_ + ratio - 1) / ratio);
+            const int ratio = std::max(1, cfg_.compress_ratio(l));
+            const int comp_slots = std::max(1, (rope_len_ + ratio - 1) / ratio);
             kc.comp_kv_fp4.allocate(static_cast<size_t>(comp_slots) * (cfg_.head_dim / 2));
             kc.comp_kv_scale.allocate(static_cast<size_t>(comp_slots) * (cfg_.head_dim / 16));
             kc.index_k.allocate(static_cast<size_t>(comp_slots) * cfg_.index_head_dim * sizeof(__nv_bfloat16));
@@ -275,7 +208,6 @@ void DeepSeekV41Model::init_buffers() {
         }
     }
 
-    // DSpark 3-layer MTP speculative draft KV caches (auto-detected from checkpoint)
     has_dspark_ = (cfg_.num_nextn_predict_layers > 0 && cfg_.dspark_block_size > 0 &&
                    weights_->has("mtp.0.main_proj.weight"));
     if (has_dspark_) {
@@ -285,82 +217,87 @@ void DeepSeekV41Model::init_buffers() {
             mtp_window_kv_[m].zero(stream_);
         }
     }
+}
 
-    // Pre-build GPU-resident ExpertWeightDesc tables & auto-detect EP vs TP routed MoE!
-    auto build_expert_table = [&](const std::string& pfx, int total_experts, GpuBuffer& dst_buf,
-                                  MoEPartition& out_part, int* out_uniform_bpw = nullptr) {
-        int est = 0, ecnt = 0;
-        int inter = cfg_.moe_intermediate_size;
-        bool is_tp = false;
-        const auto* e0 = weights_->find(pfx + "experts.0.w1.weight");
-        const auto* e_last = weights_->find(pfx + "experts." + std::to_string(total_experts - 1) + ".w1.weight");
-        if (comm_->world_size() > 1 && e0 && e_last &&
-            static_cast<int>(e0->shape[0]) > 0 && static_cast<int>(e0->shape[0]) < cfg_.moe_intermediate_size) {
-            est = 0;
-            ecnt = total_experts;
-            inter = static_cast<int>(e0->shape[0]);
-            is_tp = true;
+void DeepSeekV41Model::build_moe_expert_table(const std::string& pfx,
+                                              int total_experts,
+                                              GpuBuffer& dst_buf,
+                                              MoEPartition& out_part,
+                                              int* out_uniform_bpw) {
+    int est = 0, ecnt = 0;
+    int inter = cfg_.moe_intermediate_size;
+    bool is_tp = false;
+    const auto* e0 = weights_->find(pfx + "experts.0.w1.weight");
+    const auto* e_last = weights_->find(pfx + "experts." + std::to_string(total_experts - 1) + ".w1.weight");
+    if (comm_->world_size() > 1 && e0 && e_last &&
+        static_cast<int>(e0->shape[0]) > 0 && static_cast<int>(e0->shape[0]) < cfg_.moe_intermediate_size) {
+        est = 0;
+        ecnt = total_experts;
+        inter = static_cast<int>(e0->shape[0]);
+        is_tp = true;
+    } else {
+        ModelConfig::shard_range(total_experts, comm_->rank(), comm_->world_size(), est, ecnt);
+    }
+    out_part = MoEPartition{est, ecnt, inter, is_tp};
+
+    std::vector<kernels::ExpertWeightDesc> descs(ecnt);
+    bool all_supported = true;
+    int uniform_bpw = -1;
+    for (int le = 0; le < ecnt; ++le) {
+        const int eid = est + le;
+        const std::string ep = pfx + "experts." + std::to_string(eid) + ".";
+        const auto* w1 = weights_->find(ep + "w1.weight");
+        const auto* w3 = weights_->find(ep + "w3.weight");
+        const auto* w2 = weights_->find(ep + "w2.weight");
+        if (!w1 || !w3 || !w2 ||
+            (w1->dtype != TensorDType::EXL3_TRELLIS && w1->dtype != TensorDType::MXFP4_UE8M0) ||
+            w3->dtype != w1->dtype || w2->dtype != w1->dtype ||
+            w3->bpw_x100 != w1->bpw_x100 || w2->bpw_x100 != w1->bpw_x100 ||
+            w3->flags != w1->flags || w2->flags != w1->flags) {
+            all_supported = false;
+            break;
+        }
+        const bool aligned16 = (((reinterpret_cast<uintptr_t>(w1->data) & 15u) == 0) &&
+                                ((reinterpret_cast<uintptr_t>(w3->data) & 15u) == 0) &&
+                                ((reinterpret_cast<uintptr_t>(w2->data) & 15u) == 0));
+        if (w1->dtype == TensorDType::EXL3_TRELLIS && aligned16) {
+            const int b = static_cast<int>(w1->bpw_x100);
+            if (uniform_bpw == -1) uniform_bpw = b;
+            else if (uniform_bpw != b) uniform_bpw = 0;
         } else {
-            ModelConfig::shard_range(total_experts, comm_->rank(), comm_->world_size(), est, ecnt);
+            uniform_bpw = 0;
         }
-        out_part = MoEPartition{est, ecnt, inter, is_tp};
-        std::vector<kernels::ExpertWeightDesc> descs(ecnt);
-        bool all_supported = true;
-        int uniform_bpw = -1;
-        for (int le = 0; le < ecnt; ++le) {
-            int eid = est + le;
-            std::string ep = pfx + "experts." + std::to_string(eid) + ".";
-            const auto* w1 = weights_->find(ep + "w1.weight");
-            const auto* w3 = weights_->find(ep + "w3.weight");
-            const auto* w2 = weights_->find(ep + "w2.weight");
-            if (!w1 || !w3 || !w2 ||
-                (w1->dtype != TensorDType::EXL3_TRELLIS && w1->dtype != TensorDType::MXFP4_UE8M0) ||
-                w3->dtype != w1->dtype || w2->dtype != w1->dtype ||
-                w3->bpw_x100 != w1->bpw_x100 || w2->bpw_x100 != w1->bpw_x100 ||
-                w3->flags != w1->flags || w2->flags != w1->flags) {
-                all_supported = false;
-                break;
-            }
-            bool aligned16 = (((reinterpret_cast<uintptr_t>(w1->data) & 15u) == 0) &&
-                              ((reinterpret_cast<uintptr_t>(w3->data) & 15u) == 0) &&
-                              ((reinterpret_cast<uintptr_t>(w2->data) & 15u) == 0));
-            if (w1->dtype == TensorDType::EXL3_TRELLIS && aligned16) {
-                int b = static_cast<int>(w1->bpw_x100);
-                if (uniform_bpw == -1) uniform_bpw = b;
-                else if (uniform_bpw != b) uniform_bpw = 0;
-            } else {
-                uniform_bpw = 0;
-            }
-            descs[le] = kernels::ExpertWeightDesc{
-                eid, static_cast<uint32_t>(w1->dtype), w1->bpw_x100, w1->flags,
-                w1->data, w1->scale, w1->aux,
-                w3->data, w3->scale, w3->aux,
-                w2->data, w2->scale, w2->aux
-            };
-        }
-        if (all_supported && ecnt > 0) {
-            dst_buf.allocate(descs.size() * sizeof(kernels::ExpertWeightDesc));
-            SPARK_CUDA_CHECK(cudaMemcpyAsync(dst_buf.data(), descs.data(),
-                                             descs.size() * sizeof(kernels::ExpertWeightDesc),
-                                             cudaMemcpyHostToDevice, stream_));
-            if (out_uniform_bpw) *out_uniform_bpw = (uniform_bpw > 0) ? uniform_bpw : 0;
-        } else if (out_uniform_bpw) {
-            *out_uniform_bpw = 0;
-        }
-    };
+        descs[le] = kernels::ExpertWeightDesc{
+            eid, static_cast<uint32_t>(w1->dtype), w1->bpw_x100, w1->flags,
+            w1->data, w1->scale, w1->aux,
+            w3->data, w3->scale, w3->aux,
+            w2->data, w2->scale, w2->aux};
+    }
+    if (all_supported && ecnt > 0) {
+        dst_buf.allocate(descs.size() * sizeof(kernels::ExpertWeightDesc));
+        SPARK_CUDA_CHECK(cudaMemcpyAsync(dst_buf.data(), descs.data(),
+                                         descs.size() * sizeof(kernels::ExpertWeightDesc),
+                                         cudaMemcpyHostToDevice, stream_));
+        if (out_uniform_bpw) *out_uniform_bpw = (uniform_bpw > 0) ? uniform_bpw : 0;
+    } else if (out_uniform_bpw) {
+        *out_uniform_bpw = 0;
+    }
+}
+
+void DeepSeekV41Model::init_moe_and_attn_sharding() {
     layer_expert_descs_.resize(cfg_.num_hidden_layers);
     layer_uniform_exl3_bpw_.assign(cfg_.num_hidden_layers, 0);
     layer_moe_part_.resize(cfg_.num_hidden_layers);
     for (int l = 0; l < cfg_.num_hidden_layers; ++l) {
-        build_expert_table("layers." + std::to_string(l) + ".ffn.", cfg_.n_routed_experts,
-                           layer_expert_descs_[l], layer_moe_part_[l], &layer_uniform_exl3_bpw_[l]);
+        build_moe_expert_table("layers." + std::to_string(l) + ".ffn.", cfg_.n_routed_experts,
+                               layer_expert_descs_[l], layer_moe_part_[l], &layer_uniform_exl3_bpw_[l]);
     }
     if (has_dspark_) {
         mtp_expert_descs_.resize(cfg_.num_nextn_predict_layers);
         mtp_moe_part_.resize(cfg_.num_nextn_predict_layers);
         for (int m = 0; m < cfg_.num_nextn_predict_layers; ++m) {
-            build_expert_table("mtp." + std::to_string(m) + ".ffn.", cfg_.dspark_n_routed_experts,
-                               mtp_expert_descs_[m], mtp_moe_part_[m]);
+            build_moe_expert_table("mtp." + std::to_string(m) + ".ffn.", cfg_.dspark_n_routed_experts,
+                                   mtp_expert_descs_[m], mtp_moe_part_[m]);
         }
     }
     if (comm_->rank() == 0 && !layer_moe_part_.empty() && comm_->world_size() > 1) {
@@ -369,7 +306,6 @@ void DeepSeekV41Model::init_buffers() {
                   << " (local_experts=" << mp.exp_count << ", local_inter=" << mp.inter_dim << ")\n";
     }
 
-    // Auto-detect Attention sharding (supports TP=2 4/4 groups, uneven TP=3 3/3/2 groups, or replicated!)
     n_local_heads_ = cfg_.num_attention_heads;
     n_local_groups_ = cfg_.o_groups;
     tp_attn_ = false;
@@ -377,10 +313,9 @@ void DeepSeekV41Model::init_buffers() {
         const auto* wqb0 = weights_->find("layers.0.attn.wq_b.weight");
         const auto* woa0 = weights_->find("layers.0.attn.wo_a.weight");
         if (wqb0 && woa0 && cfg_.head_dim > 0 && cfg_.o_lora_rank > 0 &&
-            (wqb0->shape[0] % cfg_.head_dim) == 0 &&
-            (woa0->shape[0] % cfg_.o_lora_rank) == 0) {
-            int lh = static_cast<int>(wqb0->shape[0] / cfg_.head_dim);
-            int lg = static_cast<int>(woa0->shape[0] / cfg_.o_lora_rank);
+            (wqb0->shape[0] % cfg_.head_dim) == 0 && (woa0->shape[0] % cfg_.o_lora_rank) == 0) {
+            const int lh = static_cast<int>(wqb0->shape[0] / cfg_.head_dim);
+            const int lg = static_cast<int>(woa0->shape[0] / cfg_.o_lora_rank);
             if (lh > 0 && lh < cfg_.num_attention_heads && lg > 0 && lg < cfg_.o_groups) {
                 n_local_heads_ = lh;
                 n_local_groups_ = lg;
@@ -400,13 +335,10 @@ void DeepSeekV41Model::init_buffers() {
                       << ", local_groups=" << n_local_groups_ << "/" << cfg_.o_groups << ")\n";
         }
     }
+}
 
-    // Preallocate reusable activation buffers & scratch arena (zero per-step cudaMalloc).
-    // On single-node / replicated attention (64 local heads), cap prefill chunk at 2048 so
-    // q + attn_o + h_next + idx_sc stay comfortably inside the 768 MiB ScratchArena & 112 GiB RSS budget.
-    // On 3x Native TP=3 (tp_attn_ && MoE is TP -> 384 local experts, <=24 local heads), promote default
-    // prefill chunk to 8192 whenever >=11 GiB unified RAM remains (cluster-lockstep across all ranks)
-    // so L=8192 prefill streams 96.26 GB of routed MoE weights ONCE instead of twice!
+void DeepSeekV41Model::init_activation_and_scratch_buffers() {
+    const int max_seq = cfg_.runtime_max_seq_len;
     const auto& rcfg_init = RuntimeConfig::global();
     int max_chunk = std::min(rcfg_init.prefill_chunk, max_seq);
     if (!rcfg_init.prefill_chunk_explicit && tp_attn_ &&
@@ -419,11 +351,7 @@ void DeepSeekV41Model::init_buffers() {
     }
     if (max_chunk > 4096 && cfg_.hidden_size > 1024) {
         const size_t avail_b = query_host_mem_available_bytes();
-        // Require >= 11 GiB MemAvailable before allocating ~1.9 GiB (h_buf + scratch + main_hidden) + 2 GiB Radix
-        // so >= 7+ GiB OS safety margin (>= 6 GiB hard constraint) is strictly preserved.
-        if (avail_b > 0 && avail_b < (11ULL * 1024 * 1024 * 1024)) {
-            max_chunk = 4096;
-        }
+        if (avail_b > 0 && avail_b < (11ULL * 1024 * 1024 * 1024)) max_chunk = 4096;
         if (comm_->world_size() > 1) {
             int32_t local_mc = max_chunk;
             std::vector<int32_t> all_mc(static_cast<size_t>(comm_->world_size()), local_mc);
@@ -443,21 +371,19 @@ void DeepSeekV41Model::init_buffers() {
     const auto* head_t = weights_->find("head.weight");
     const size_t local_v_cap = head_t ? std::max<size_t>(v_count, static_cast<size_t>(head_t->shape[0]))
                                       : static_cast<size_t>(v_count);
-    // Size logits buffers for batched DSpark verification & multi-slot draft (up to max_batch * block_size)
-    int max_ver_toks = std::max({8, cfg_.dspark_block_size + 2,
-                                 RuntimeConfig::global().max_batch * std::max(1, cfg_.dspark_block_size)});
+    const int max_ver_toks = std::max({8, cfg_.dspark_block_size + 2,
+                                       rcfg_init.max_batch * std::max(1, cfg_.dspark_block_size)});
     logits_local_.allocate(static_cast<size_t>(max_ver_toks) * local_v_cap * sizeof(float));
     logits_full_.allocate(static_cast<size_t>(std::max(8, cfg_.dspark_block_size + 2)) * cfg_.vocab_size * sizeof(float));
     argmax_vals_dev_.allocate(static_cast<size_t>(max_chunk) * sizeof(float));
     argmax_idxs_dev_.allocate(static_cast<size_t>(max_chunk) * sizeof(int32_t));
     pos_dev_.allocate(static_cast<size_t>(max_chunk) * sizeof(int32_t));
     if (has_dspark_ && !cfg_.dspark_target_layer_ids.empty()) {
-        size_t mh_stride = cfg_.dspark_target_layer_ids.size() * static_cast<size_t>(cfg_.hidden_size);
+        const size_t mh_stride = cfg_.dspark_target_layer_ids.size() * static_cast<size_t>(cfg_.hidden_size);
         main_hidden_dev_.allocate(static_cast<size_t>(max_chunk) * mh_stride * sizeof(__nv_bfloat16));
         last_mh_dev_.allocate(mh_stride * sizeof(__nv_bfloat16));
     }
 
-    // Scratch arena sized generously for chunked prefill (up to max_chunk=2048/4096/8192) & decode
     size_t scratch_bytes = (max_chunk > 4096)
                                ? (1280ULL * 1024 * 1024)
                                : ((max_chunk > 2048 || (!tp_attn_ && cfg_.num_attention_heads >= 64 && max_chunk > 1024))
@@ -465,10 +391,10 @@ void DeepSeekV41Model::init_buffers() {
                                       : (512ULL * 1024 * 1024));
     if (cfg_.hidden_size <= 1024) scratch_bytes = 32ULL * 1024 * 1024;
     scratch_.reserve(scratch_bytes);
-
     shared_topk_idxs_dev_.allocate(static_cast<size_t>(max_chunk) * (cfg_.sliding_window + cfg_.index_topk) * sizeof(int32_t));
+}
 
-    // Fixed buffers sized for kMaxGraphM (single-rank M=1 & multi-rank segmented M=1..6 CUDA Graphs!)
+void DeepSeekV41Model::init_decode_graph_and_aux_buffers() {
     const int D = cfg_.hidden_size;
     const int hc = cfg_.hc_mult;
     const int inter = cfg_.moe_intermediate_size;
@@ -547,46 +473,52 @@ void DeepSeekV41Model::init_buffers() {
     seg_attn_pre_warmed_.assign(static_cast<size_t>(cfg_.num_hidden_layers) * kMaxGraphM, 0);
     seg_attn_post_warmed_.assign(static_cast<size_t>(cfg_.num_hidden_layers) * kMaxGraphM, 0);
     seg_ffn_warmed_.assign(static_cast<size_t>(cfg_.num_hidden_layers) * kMaxGraphM, 0);
+}
 
-    // S5 RadixAttention Prefix KV Cache aligned to lcm of CSA2 compression ratios
+void DeepSeekV41Model::init_radix_and_vision() {
+    const int D = cfg_.hidden_size;
     int block_toks = 1;
     for (int r : cfg_.compress_ratios) {
         if (r > 1) block_toks = std::lcm(block_toks, r);
     }
     block_toks = std::max(2, block_toks);
-    const size_t cache_mb = RuntimeConfig::global().radix_cache_mb;
-    radix_cache_ = std::make_unique<RadixPrefixCache>(block_toks, cache_mb * 1024ULL * 1024ULL);
+    radix_cache_ = std::make_unique<RadixPrefixCache>(
+        block_toks, RuntimeConfig::global().radix_cache_mb * 1024ULL * 1024ULL);
 
-    // 32-layer Vision Encoder + 3x3 Aligner (auto-detected from checkpoint)
     vision_encoder_ = std::make_unique<VisionEncoder>(*weights_, cfg_);
-    if (vision_encoder_->is_available()) {
-        const size_t max_llm_toks = static_cast<size_t>(std::max(64, cfg_.vision_max_n_token));
-        const size_t vr = static_cast<size_t>(std::max(1, cfg_.vision_downsample_ratio));
-        const size_t max_vit_n = std::min<size_t>(512ULL * 512ULL, max_llm_toks * vr * vr);
-        const size_t vdim = static_cast<size_t>(std::max(64, cfg_.vision_dim));
-        const size_t vh = static_cast<size_t>(std::max(1, cfg_.vision_n_heads));
-        const size_t vhead_dim = std::max<size_t>(1, vdim / vh);
-        const size_t vinter = static_cast<size_t>(std::max<size_t>(vdim, cfg_.vision_inter_dim));
-        const size_t vp = static_cast<size_t>(std::max(1, cfg_.vision_patch_size));
-        const size_t emb_bytes = static_cast<size_t>(max_chunk) * (static_cast<size_t>(D) * 2 + 4);
-        const size_t aligner_out_bytes = max_llm_toks * static_cast<size_t>(D) * 2;
-        const size_t x_persist_bytes = max_vit_n * vdim * 4;  // x + x_norm BF16
-        const size_t patch_tmp = max_vit_n * 3 * vp * vp * 2;
-        const size_t attn_tmp = max_vit_n * (vhead_dim * 4 + vdim * 16);
-        const size_t mlp_tmp = max_vit_n * (vhead_dim * 4 + vdim * 2 + vinter * 6);
-        const size_t aligner_tmp = max_llm_toks * (vdim * vr * vr + static_cast<size_t>(D)) * 2;
-        const size_t vis_need = emb_bytes + aligner_out_bytes + x_persist_bytes +
-                                std::max({patch_tmp, attn_tmp, mlp_tmp, aligner_tmp}) + (16ULL * 1024 * 1024);
-        if (scratch_.capacity() < vis_need) {
-            scratch_.reserve(vis_need);
-        }
-        if (comm_->rank() == 0) {
-            std::cout << "[spark-infer] Vision Encoder ENABLED (layers=" << vision_encoder_->num_layers()
-                      << ", dim=" << cfg_.vision_dim << ", heads=" << cfg_.vision_n_heads
-                      << ", patch=" << cfg_.vision_patch_size << ", r=" << cfg_.vision_downsample_ratio << ")\n";
-        }
-    }
+    if (!vision_encoder_->is_available()) return;
 
+    const size_t max_llm_toks = static_cast<size_t>(std::max(64, cfg_.vision_max_n_token));
+    const size_t vr = static_cast<size_t>(std::max(1, cfg_.vision_downsample_ratio));
+    const size_t max_vit_n = std::min<size_t>(512ULL * 512ULL, max_llm_toks * vr * vr);
+    const size_t vdim = static_cast<size_t>(std::max(64, cfg_.vision_dim));
+    const size_t vh = static_cast<size_t>(std::max(1, cfg_.vision_n_heads));
+    const size_t vhead_dim = std::max<size_t>(1, vdim / vh);
+    const size_t vinter = static_cast<size_t>(std::max<size_t>(vdim, cfg_.vision_inter_dim));
+    const size_t vp = static_cast<size_t>(std::max(1, cfg_.vision_patch_size));
+    const size_t emb_bytes = static_cast<size_t>(max_prefill_chunk_) * (static_cast<size_t>(D) * 2 + 4);
+    const size_t aligner_out_bytes = max_llm_toks * static_cast<size_t>(D) * 2;
+    const size_t x_persist_bytes = max_vit_n * vdim * 4;
+    const size_t patch_tmp = max_vit_n * 3 * vp * vp * 2;
+    const size_t attn_tmp = max_vit_n * (vhead_dim * 4 + vdim * 16);
+    const size_t mlp_tmp = max_vit_n * (vhead_dim * 4 + vdim * 2 + vinter * 6);
+    const size_t aligner_tmp = max_llm_toks * (vdim * vr * vr + static_cast<size_t>(D)) * 2;
+    const size_t vis_need = emb_bytes + aligner_out_bytes + x_persist_bytes +
+                            std::max({patch_tmp, attn_tmp, mlp_tmp, aligner_tmp}) + (16ULL * 1024 * 1024);
+    if (scratch_.capacity() < vis_need) scratch_.reserve(vis_need);
+    if (comm_->rank() == 0) {
+        std::cout << "[spark-infer] Vision Encoder ENABLED (layers=" << vision_encoder_->num_layers()
+                  << ", dim=" << cfg_.vision_dim << ", heads=" << cfg_.vision_n_heads
+                  << ", patch=" << cfg_.vision_patch_size << ", r=" << cfg_.vision_downsample_ratio << ")\n";
+    }
+}
+
+void DeepSeekV41Model::init_buffers() {
+    init_rope_and_kv_caches();
+    init_moe_and_attn_sharding();
+    init_activation_and_scratch_buffers();
+    init_decode_graph_and_aux_buffers();
+    init_radix_and_vision();
     SPARK_CUDA_CHECK(cudaStreamSynchronize(stream_));
 }
 
@@ -594,10 +526,9 @@ void DeepSeekV41Model::attach_engram_tables(const std::vector<std::string>& spke
                                             const std::string& engram_meta_path) {
     engram_tables_.clear();
     engram_wkv_sharded_.assign(spke_paths.size(), 0);
-    // Auto-discover official engram_meta.bin next to the first .spke if not explicitly supplied
     std::string meta_p = engram_meta_path;
     if (meta_p.empty() && !spke_paths.empty()) {
-        auto slash = spke_paths[0].rfind('/');
+        const auto slash = spke_paths[0].rfind('/');
         meta_p = (slash == std::string::npos) ? "engram_meta.bin" : (spke_paths[0].substr(0, slash + 1) + "engram_meta.bin");
     }
     if (!meta_p.empty() && engram_hasher_.load_meta_bin(cfg_, meta_p)) {
@@ -619,8 +550,7 @@ void DeepSeekV41Model::attach_engram_tables(const std::vector<std::string>& spke
     size_t engram_max_rows = 262144;
     if (cfg_.hidden_size > 1024) {
         const size_t cache_mb = RuntimeConfig::global().engram_cache_mb;
-        // Account for slab (head_dim+8) + cache_keys (8) + cache_ref (1) + unordered_map node/bucket (~56B)
-        size_t per_row_bytes = static_cast<size_t>(cfg_.engram_head_dim) + 8u + 65u;
+        const size_t per_row_bytes = static_cast<size_t>(cfg_.engram_head_dim) + 8u + 65u;
         engram_max_rows = std::max<size_t>(1024u, (cache_mb * 1024ULL * 1024ULL) / per_row_bytes);
         if (comm_->rank() == 0 && !spke_paths.empty()) {
             std::cout << "[spark-infer] Engram Clock cache: " << cache_mb
@@ -633,7 +563,7 @@ void DeepSeekV41Model::attach_engram_tables(const std::vector<std::string>& spke
         engram_tables_.push_back(std::move(tbl));
         if (i < cfg_.engram_layer_ids.size() && comm_->world_size() >= 2 &&
             (full_cols % comm_->world_size()) == 0) {
-            std::string nm = "layers." + std::to_string(cfg_.engram_layer_ids[i]) + ".engram.wkv.weight";
+            const std::string nm = "layers." + std::to_string(cfg_.engram_layer_ids[i]) + ".engram.wkv.weight";
             const auto* wkv = weights_->find(nm);
             if (wkv && static_cast<int>(wkv->shape[1]) == full_in / comm_->world_size()) {
                 engram_wkv_sharded_[i] = 1;
@@ -678,25 +608,21 @@ RadixCacheStats DeepSeekV41Model::radix_cache_stats() const {
 
 void DeepSeekV41Model::print_profile(const char* label) const {
     if (!profile_enabled_ || prof_.calls <= 0) return;
-    double n = static_cast<double>(prof_.calls);
-    double sum = prof_.embed_ms + prof_.engram_ms + prof_.mhc_ms + prof_.attn_qkv_ms +
-                 prof_.attn_comp_idx_ms + prof_.attn_csa2_ms + prof_.attn_wo_ms +
-                 prof_.attn_rdma_ms + prof_.moe_gate_ms + prof_.moe_routed_ms +
-                 prof_.moe_shared_rdma_ms + prof_.lm_head_ms + prof_.dspark_draft_ms;
+    const double n = static_cast<double>(prof_.calls);
+    const double sum = prof_.embed_ms + prof_.engram_ms + prof_.mhc_ms + prof_.attn_qkv_ms +
+                       prof_.attn_comp_idx_ms + prof_.attn_csa2_ms + prof_.attn_wo_ms +
+                       prof_.attn_rdma_ms + prof_.moe_gate_ms + prof_.moe_routed_ms +
+                       prof_.moe_shared_rdma_ms + prof_.lm_head_ms + prof_.dspark_draft_ms;
     std::cout << "[PROFILE " << label << " | calls=" << prof_.calls << " | total=" << (sum / n) << " ms/call]\n"
-              << "  embed=" << (prof_.embed_ms / n) << " ms"
-              << "  engram=" << (prof_.engram_ms / n) << " ms"
-              << "  mhc=" << (prof_.mhc_ms / n) << " ms\n"
-              << "  attn_qkv=" << (prof_.attn_qkv_ms / n) << " ms"
-              << "  attn_comp_idx=" << (prof_.attn_comp_idx_ms / n) << " ms"
-              << "  attn_csa2=" << (prof_.attn_csa2_ms / n) << " ms\n"
-              << "  attn_wo=" << (prof_.attn_wo_ms / n) << " ms"
-              << "  attn_rdma=" << (prof_.attn_rdma_ms / n) << " ms\n"
-              << "  moe_gate=" << (prof_.moe_gate_ms / n) << " ms"
-              << "  moe_routed=" << (prof_.moe_routed_ms / n) << " ms"
-              << "  moe_shared_rdma=" << (prof_.moe_shared_rdma_ms / n) << " ms\n"
-              << "  lm_head=" << (prof_.lm_head_ms / n) << " ms"
-              << "  dspark_draft=" << (prof_.dspark_draft_ms / n) << " ms\n" << std::flush;
+              << "  embed=" << (prof_.embed_ms / n) << " ms  engram=" << (prof_.engram_ms / n)
+              << " ms  mhc=" << (prof_.mhc_ms / n) << " ms\n"
+              << "  attn_qkv=" << (prof_.attn_qkv_ms / n) << " ms  attn_comp_idx=" << (prof_.attn_comp_idx_ms / n)
+              << " ms  attn_csa2=" << (prof_.attn_csa2_ms / n) << " ms\n"
+              << "  attn_wo=" << (prof_.attn_wo_ms / n) << " ms  attn_rdma=" << (prof_.attn_rdma_ms / n) << " ms\n"
+              << "  moe_gate=" << (prof_.moe_gate_ms / n) << " ms  moe_routed=" << (prof_.moe_routed_ms / n)
+              << " ms  moe_shared_rdma=" << (prof_.moe_shared_rdma_ms / n) << " ms\n"
+              << "  lm_head=" << (prof_.lm_head_ms / n) << " ms  dspark_draft=" << (prof_.dspark_draft_ms / n)
+              << " ms\n" << std::flush;
 }
 
 RadixKVSnapshot DeepSeekV41Model::capture_kv_snapshot(int prefix_len,
@@ -719,19 +645,17 @@ RadixKVSnapshot DeepSeekV41Model::capture_kv_snapshot(int prefix_len,
         dst.window_rows = win_rows;
         dst.window_kv_bytes.resize(static_cast<size_t>(win_rows) * row_bytes);
         if (win_rows > 0) {
-            // Store the live [prefix_len - win_rows .. prefix_len - 1] window chronologically.
-            int h_start = (prefix_len - win_rows) % win_cap;
-            int first_chunk = std::min(win_rows, win_cap - h_start);
+            const int h_start = (prefix_len - win_rows) % win_cap;
+            const int first_chunk = std::min(win_rows, win_cap - h_start);
             SPARK_CUDA_CHECK(cudaMemcpy(
                 dst.window_kv_bytes.data(),
                 kc.window_kv.as<__nv_bfloat16>() + static_cast<size_t>(h_start) * cfg_.head_dim,
                 static_cast<size_t>(first_chunk) * row_bytes, cudaMemcpyDeviceToHost));
-            int rem = win_rows - first_chunk;
+            const int rem = win_rows - first_chunk;
             if (rem > 0) {
                 SPARK_CUDA_CHECK(cudaMemcpy(
                     dst.window_kv_bytes.data() + static_cast<size_t>(first_chunk) * row_bytes,
-                    kc.window_kv.data(),
-                    static_cast<size_t>(rem) * row_bytes, cudaMemcpyDeviceToHost));
+                    kc.window_kv.data(), static_cast<size_t>(rem) * row_bytes, cudaMemcpyDeviceToHost));
             }
         }
         if (cfg_.is_kv_source(l) && kc.comp_len > 0) {
@@ -758,9 +682,7 @@ RadixKVSnapshot DeepSeekV41Model::capture_kv_snapshot(int prefix_len,
             }
         }
     }
-    if (last_main_hidden) {
-        snap.last_main_hidden_bf16 = *last_main_hidden;
-    }
+    if (last_main_hidden) snap.last_main_hidden_bf16 = *last_main_hidden;
     return snap;
 }
 
@@ -780,18 +702,17 @@ void DeepSeekV41Model::restore_kv_snapshot(const RadixKVSnapshot& snap,
         auto& kc = kv_caches_[l];
         const auto& src = snap.layers[l];
         if (!src.window_kv_bytes.empty() && src.window_rows > 0) {
-            int win_rows = src.window_rows;
-            int h_start = (snap.prefix_len - win_rows) % win_cap;
-            int first_chunk = std::min(win_rows, win_cap - h_start);
+            const int win_rows = src.window_rows;
+            const int h_start = (snap.prefix_len - win_rows) % win_cap;
+            const int first_chunk = std::min(win_rows, win_cap - h_start);
             SPARK_CUDA_CHECK(cudaMemcpyAsync(
                 kc.window_kv.as<__nv_bfloat16>() + static_cast<size_t>(h_start) * cfg_.head_dim,
-                src.window_kv_bytes.data(),
-                static_cast<size_t>(first_chunk) * row_bytes, cudaMemcpyHostToDevice, stream_));
-            int rem = win_rows - first_chunk;
+                src.window_kv_bytes.data(), static_cast<size_t>(first_chunk) * row_bytes,
+                cudaMemcpyHostToDevice, stream_));
+            const int rem = win_rows - first_chunk;
             if (rem > 0) {
                 SPARK_CUDA_CHECK(cudaMemcpyAsync(
-                    kc.window_kv.data(),
-                    src.window_kv_bytes.data() + static_cast<size_t>(first_chunk) * row_bytes,
+                    kc.window_kv.data(), src.window_kv_bytes.data() + static_cast<size_t>(first_chunk) * row_bytes,
                     static_cast<size_t>(rem) * row_bytes, cudaMemcpyHostToDevice, stream_));
             }
         }
@@ -841,26 +762,21 @@ void DeepSeekV41Model::rollback_compressor_after_verify(const std::vector<Compre
     const int new_end_pos = verify_start_pos + accepted_tokens;
     for (int l = 0; l < cfg_.num_hidden_layers; ++l) {
         if (!cfg_.is_kv_source(l)) continue;
-        int ratio = std::max(1, cfg_.compress_ratio(l));
+        const int ratio = std::max(1, cfg_.compress_ratio(l));
         kv_caches_[l].comp_len = new_end_pos / ratio;
-        // Restore pre-verify partial slots [0 .. verify_start_pos % ratio - 1] if we stayed in the
-        // same partial group and rejected drafts could have wrapped modulo `ratio` over them.
         if (ratio > 1 && l < static_cast<int>(saved.size()) &&
             !saved[l].comp_kv_state.empty() &&
             (new_end_pos / ratio) == (verify_start_pos / ratio)) {
-            int pre_slots = verify_start_pos % ratio;
+            const int pre_slots = verify_start_pos % ratio;
             if (pre_slots > 0) {
-                size_t elems = static_cast<size_t>(pre_slots) * cfg_.head_dim;
+                const size_t elems = static_cast<size_t>(pre_slots) * cfg_.head_dim;
                 std::memcpy(kv_caches_[l].comp_kv_state.data(),
-                            saved[l].comp_kv_state.data(),
-                            elems * sizeof(float));
+                            saved[l].comp_kv_state.data(), elems * sizeof(float));
                 std::memcpy(kv_caches_[l].comp_score_state.data(),
-                            saved[l].comp_score_state.data(),
-                            elems * sizeof(float));
+                            saved[l].comp_score_state.data(), elems * sizeof(float));
             }
         }
     }
 }
-
 
 }  // namespace spark

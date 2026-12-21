@@ -86,8 +86,11 @@ add_library(spark_base STATIC
     src/engram/engram.cpp
     src/model/radix_cache.cpp
     src/server/tokenizer.cpp
+    src/server/tokenizer_chat.cpp
     src/server/tool_parser.cpp
     src/server/constrained_decoder.cpp
+    src/server/constrained_decoder_compile.cpp
+    src/server/constrained_decoder_pda.cpp
 )
 target_link_libraries(spark_base PUBLIC spark_build_opts)
 
@@ -111,6 +114,7 @@ if(NOT SPARK_PURE_CPU_ONLY)
 # Layer 2a: Zero-copy .spkw / .spko weight store (CUDA unified memory mapping)
 add_library(spark_storage STATIC
     src/spkw_format.cpp
+    src/spkw_overlay.cpp
 )
 target_include_directories(spark_storage PUBLIC ${CUDAToolkit_INCLUDE_DIRS})
 target_link_libraries(spark_storage PUBLIC spark_base CUDA::cudart)
@@ -127,6 +131,8 @@ add_library(spark_comm STATIC
     src/comm/comm_factory.cpp
     src/comm/tcp_comm.cpp
     src/comm/rdma_comm.cpp
+    src/comm/rdma_control.cpp
+    src/comm/rdma_collectives.cpp
 )
 target_include_directories(spark_comm PUBLIC ${CUDAToolkit_INCLUDE_DIRS})
 target_link_libraries(spark_comm PUBLIC spark_base CUDA::cudart)
@@ -141,14 +147,21 @@ endif()
 add_library(spark_kernels STATIC
     src/kernels/norm_rope.cu
     src/kernels/mhc_kernels.cu
+    src/kernels/mhc_fused_kernels.cu
     src/kernels/quant_gemv.cu
+    src/kernels/quant_gemv_exl3.cu
     src/kernels/tc_gemm.cu
+    src/kernels/tc_gemm_mxfp4.cu
     src/kernels/grouped_wo_a.cu
     src/kernels/moe_router.cu
     src/kernels/moe_decode_exl3.cu
+    src/kernels/moe_decode_exl3_multi.cu
     src/kernels/moe_prefill_tc.cu
+    src/kernels/moe_prefill_exl3_tc.cu
     src/kernels/moe_mxfp4.cu
     src/kernels/csa2_attn.cu
+    src/kernels/csa2_prefill_tc.cu
+    src/kernels/csa2_indexer.cu
     src/kernels/vision_kernels.cu
 )
 target_include_directories(spark_kernels PUBLIC ${CUDAToolkit_INCLUDE_DIRS})
@@ -161,11 +174,18 @@ target_link_libraries(spark_kernels PUBLIC
 
 # Layer 3: DeepSeek-V4.1-Flash-1214 model & Vision encoder runtime
 add_library(spark_model STATIC
+    src/model/vision_image_io.cpp
+    src/model/vision_preprocess.cpp
     src/model/vision_encoder.cpp
     src/model/model_init.cpp
+    src/model/model_forward.cpp
     src/model/model_layers.cpp
+    src/model/model_attention.cpp
+    src/model/model_moe.cpp
     src/model/model_dspark.cpp
+    src/model/model_dspark_batch.cpp
     src/model/model_generate.cpp
+    src/model/model_batch_forward.cpp
     src/model/model_batch.cpp
 )
 target_link_libraries(spark_model PUBLIC
@@ -184,6 +204,7 @@ add_library(spark_server STATIC
     src/server/http_codec.cpp
     src/server/cluster_control.cpp
     src/server/http_server.cpp
+    src/server/http_server_routes.cpp
 )
 target_link_libraries(spark_server PUBLIC
     spark_model

@@ -139,6 +139,57 @@ size_t partial_suffix_match(std::string_view buf, std::string_view needle) {
     return 0;
 }
 
+// Returns false if caller should wait for more input bytes (or buf became empty after stripping).
+bool strip_thinking_phase_lead(std::string& buf, bool& stripped, bool final_flush) {
+    constexpr std::string_view kOpenSv(kThinkOpen);
+    constexpr std::string_view kOpenNlSv("<think>\n");
+    if (stripped) return true;
+    if (buf.rfind(kOpenNlSv, 0) == 0) {
+        buf.erase(0, kOpenNlSv.size());
+        stripped = true;
+        return !buf.empty();
+    }
+    if (buf.rfind(kOpenSv, 0) == 0) {
+        if (buf.size() > kOpenSv.size() || final_flush) {
+            buf.erase(0, kOpenSv.size());
+            stripped = true;
+            return !buf.empty();
+        }
+        return false;  // Wait for next byte to check for optional '\n' after '<think>'
+    }
+    if (!final_flush && buf.size() < kOpenSv.size() && kOpenSv.substr(0, buf.size()) == buf) {
+        return false;  // Hold partial prefix of "<think>"
+    }
+    stripped = true;
+    return true;
+}
+
+// Returns: 0 = stay in Content, 1 = switch to Thinking and continue loop, -1 = wait for more bytes.
+int check_unexpected_content_think_lead(std::string& buf, bool& stripped, bool final_flush) {
+    constexpr std::string_view kOpenSv(kThinkOpen);
+    constexpr std::string_view kOpenNlSv("<think>\n");
+    if (buf.rfind(kOpenNlSv, 0) == 0) {
+        buf.erase(0, kOpenNlSv.size());
+        stripped = true;
+        return 1;
+    }
+    if (buf.rfind(kOpenSv, 0) == 0) {
+        if (buf.size() > kOpenSv.size()) {
+            buf.erase(0, kOpenSv.size());
+            stripped = true;
+            return 1;
+        }
+        if (!final_flush) return -1;  // Wait 1 byte to check for optional '\n' after '<think>'
+        stripped = true;
+        return 0;
+    }
+    if (!final_flush && buf.size() < kOpenSv.size() && kOpenSv.substr(0, buf.size()) == buf) {
+        return -1;  // Hold partial prefix of "<think>"
+    }
+    stripped = true;
+    return 0;
+}
+
 }  // namespace
 
 std::string render_dsml_tool_calls(const std::vector<ToolCall>& calls) {
@@ -356,36 +407,15 @@ void ToolStreamParser::parse_completed_invokes(std::vector<Delta>& out, bool fin
 }
 
 void ToolStreamParser::flush_safe_prefix(std::vector<Delta>& out, bool final_flush) {
-    constexpr std::string_view kOpenSv(kThinkOpen);
-    constexpr std::string_view kOpenNlSv("<think>\n");
-
     while (!buf_.empty()) {
         if (phase_ == Phase::Done) {
             buf_.clear();
             return;
         }
         if (phase_ == Phase::Thinking) {
-            if (!stripped_leading_think_) {
-                if (buf_.rfind(kOpenNlSv, 0) == 0) {
-                    buf_.erase(0, kOpenNlSv.size());
-                    stripped_leading_think_ = true;
-                    if (buf_.empty()) return;
-                } else if (buf_.rfind(kOpenSv, 0) == 0) {
-                    if (buf_.size() > kOpenSv.size() || final_flush) {
-                        buf_.erase(0, kOpenSv.size());
-                        stripped_leading_think_ = true;
-                        if (buf_.empty()) return;
-                    } else {
-                        return;  // Wait for next byte to check for optional '\n' after '<think>'
-                    }
-                } else if (!final_flush && buf_.size() < kOpenSv.size() &&
-                           kOpenSv.substr(0, buf_.size()) == buf_) {
-                    return;  // Hold partial prefix of "<think>"
-                } else {
-                    stripped_leading_think_ = true;
-                }
+            if (!strip_thinking_phase_lead(buf_, stripped_leading_think_, final_flush)) {
+                return;
             }
-
             size_t pos = buf_.find(kThinkClose);
             if (pos != std::string::npos) {
                 if (pos > 0) {
@@ -415,46 +445,23 @@ void ToolStreamParser::flush_safe_prefix(std::vector<Delta>& out, bool final_flu
         if (phase_ == Phase::Content) {
             // Gracefully handle unexpected leading <think>...</think> even when thinking_enabled_ == false!
             if (!thinking_enabled_ && !stripped_leading_think_) {
-                if (buf_.rfind(kOpenNlSv, 0) == 0) {
-                    buf_.erase(0, kOpenNlSv.size());
-                    stripped_leading_think_ = true;
+                int lead_rc = check_unexpected_content_think_lead(buf_, stripped_leading_think_, final_flush);
+                if (lead_rc < 0) return;
+                if (lead_rc > 0) {
                     phase_ = Phase::Thinking;
                     continue;
-                } else if (buf_.rfind(kOpenSv, 0) == 0) {
-                    if (buf_.size() > kOpenSv.size()) {
-                        buf_.erase(0, kOpenSv.size());
-                        stripped_leading_think_ = true;
-                        phase_ = Phase::Thinking;
-                        continue;
-                    } else if (!final_flush) {
-                        return;  // Wait 1 byte to check for optional '\n' after '<think>'
-                    } else {
-                        stripped_leading_think_ = true;
-                    }
-                } else if (!final_flush && buf_.size() < kOpenSv.size() &&
-                           kOpenSv.substr(0, buf_.size()) == buf_) {
-                    return;  // Hold partial prefix of "<think>"
-                } else {
-                    stripped_leading_think_ = true;
                 }
             }
-
-            if (strip_post_think_newline_) {
-                if (!buf_.empty()) {
-                    if (buf_[0] == '\n') {
-                        buf_.erase(0, 1);
-                    }
-                    strip_post_think_newline_ = false;
-                    if (buf_.empty()) return;
-                }
+            if (strip_post_think_newline_ && !buf_.empty()) {
+                if (buf_[0] == '\n') buf_.erase(0, 1);
+                strip_post_think_newline_ = false;
+                if (buf_.empty()) return;
             }
-
             if (!has_tools_) {
                 out.push_back(Delta{DeltaKind::Content, std::move(buf_), -1, {}});
                 buf_.clear();
                 return;
             }
-
             size_t pos = buf_.find(kCallsOpen);
             if (pos != std::string::npos) {
                 std::string pre = buf_.substr(0, pos);
@@ -477,8 +484,7 @@ void ToolStreamParser::flush_safe_prefix(std::vector<Delta>& out, bool final_flu
             // Hold back potential "\n\n<｜DSML｜ calls>" or "<｜DSML｜ calls>" prefix
             size_t h1 = partial_suffix_match(buf_, kCallsOpen);
             std::string nl_calls = std::string("\n\n") + kCallsOpen;
-            size_t h2 = partial_suffix_match(buf_, nl_calls);
-            size_t hold = std::max(h1, h2);
+            size_t hold = std::max(h1, partial_suffix_match(buf_, nl_calls));
             if (buf_.size() > hold) {
                 size_t emit_len = buf_.size() - hold;
                 out.push_back(Delta{DeltaKind::Content, buf_.substr(0, emit_len), -1, {}});

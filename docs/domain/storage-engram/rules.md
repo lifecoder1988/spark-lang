@@ -9,6 +9,8 @@ applies_to:
   - engine/include/spark/spkw_format.hpp
   - engine/include/spark/engram.hpp
   - engine/src/spkw_format.cpp
+  - engine/src/spkw_overlay.cpp
+  - engine/src/spkw_internal.hpp
   - engine/src/engram/**
   - tools/common/**
 ---

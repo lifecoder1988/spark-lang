@@ -6,6 +6,7 @@
 #include "spark/memory.hpp"
 #include "spark/pdl.cuh"
 
+#include <cuda_fp8.h>
 #include <cuda_fp16.h>
 #include <algorithm>
 #include <atomic>
@@ -21,20 +22,172 @@ namespace kernels {
 namespace detail {
 
 // Thin aliases onto shared device_primitives.cuh (preserves existing MoE kernel call sites).
-__device__ __forceinline__ float moe_ue8m0_decode(uint8_t u) { return ue8m0_decode(u); }
-__device__ __forceinline__ float moe_warp_sum(float v) { return warp_sum(v); }
-__device__ __forceinline__ float moe_fwht16(float v, int lane16) { return fwht16_exact(v, lane16); }
-__device__ __forceinline__ uint4 moe_ld_cs_u4(const uint4* p) { return ld_cs_u4(p); }
-__device__ __forceinline__ void moe_extract_smem_u32x2(
+static __device__ __forceinline__ float moe_ue8m0_decode(uint8_t u) { return ue8m0_decode(u); }
+static __device__ __forceinline__ float moe_warp_sum(float v) { return warp_sum(v); }
+static __device__ __forceinline__ float moe_fwht16(float v, int lane16) { return fwht16_exact(v, lane16); }
+static __device__ __forceinline__ uint4 moe_ld_cs_u4(const uint4* p) { return ld_cs_u4(p); }
+static __device__ __forceinline__ void moe_extract_smem_u32x2(
     const uint32_t* st, int n_words, int bit_off, uint32_t& lo, uint32_t& hi) {
     extract_smem_u32x2(st, n_words, bit_off, lo, hi);
 }
-__device__ __forceinline__ uint64_t moe_extract_smem_u64(const uint32_t* st, int n_words, int bit_off) {
+static __device__ __forceinline__ uint64_t moe_extract_smem_u64(const uint32_t* st, int n_words, int bit_off) {
     return extract_smem_u64(st, n_words, bit_off);
 }
 
+static __device__ __forceinline__ uint8_t moe_ue8m0_ceil(float x) {
+    uint32_t bits = __float_as_uint(x);
+    int exp = static_cast<int>((bits >> 23) & 0xFFu);
+    if (bits & ((1u << 23) - 1u)) exp += 1;
+    exp = min(max(exp, 0), 254);
+    return static_cast<uint8_t>(exp);
+}
+
+static __device__ __forceinline__ uint16_t moe_f32x2_to_e4m3x2(float a, float b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    uint16_t out;
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(out) : "f"(b), "f"(a));
+    return out;
+#else
+    __nv_fp8_e4m3 qa(a), qb(b);
+    return static_cast<uint16_t>(qa.__x) | (static_cast<uint16_t>(qb.__x) << 8);
+#endif
+}
+
+static __device__ __forceinline__ uint4 moe_ld_cs_u4_safe(const void* ptr) {
+    if ((reinterpret_cast<uintptr_t>(ptr) & 15u) == 0u) {
+        return moe_ld_cs_u4(static_cast<const uint4*>(ptr));
+    }
+    const uint8_t* b = static_cast<const uint8_t*>(ptr);
+    auto rd32 = [&](int off) -> uint32_t {
+        if ((reinterpret_cast<uintptr_t>(b + off) & 3u) == 0u) {
+            return __ldcs(reinterpret_cast<const uint32_t*>(b + off));
+        }
+        return static_cast<uint32_t>(__ldg(b + off + 0)) |
+               (static_cast<uint32_t>(__ldg(b + off + 1)) << 8) |
+               (static_cast<uint32_t>(__ldg(b + off + 2)) << 16) |
+               (static_cast<uint32_t>(__ldg(b + off + 3)) << 24);
+    };
+    return make_uint4(rd32(0), rd32(4), rd32(8), rd32(12));
+}
+
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 1200
+static __device__ __forceinline__ float moe_dot_e4m3x4_sw(uint32_t x, uint32_t y) {
+    float s = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        __nv_fp8_e4m3 fx, fy;
+        fx.__x = static_cast<uint8_t>((x >> (i * 8)) & 0xFFu);
+        fy.__x = static_cast<uint8_t>((y >> (i * 8)) & 0xFFu);
+        s = fmaf(static_cast<float>(fx), static_cast<float>(fy), s);
+    }
+    return s;
+}
+
+static __device__ __forceinline__ void moe_mma_m16n8k32_e4m3(
+    float& d0, float& d1, float& d2, float& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#elif defined(__CUDA_ARCH__)
+    const int lane = threadIdx.x & 31;
+    const int group = lane >> 2;
+    const int tid4 = lane & 3;
+    #pragma unroll
+    for (int tt = 0; tt < 4; ++tt) {
+        const int la = (group << 2) | tt;
+        const int lb0 = (tid4 << 3) | tt;
+        const int lb1 = lb0 + 4;
+        const uint32_t qa0 = __shfl_sync(0xffffffff, a0, la);
+        const uint32_t qa1 = __shfl_sync(0xffffffff, a1, la);
+        const uint32_t qa2 = __shfl_sync(0xffffffff, a2, la);
+        const uint32_t qa3 = __shfl_sync(0xffffffff, a3, la);
+        const uint32_t qb0_c0 = __shfl_sync(0xffffffff, b0, lb0);
+        const uint32_t qb1_c0 = __shfl_sync(0xffffffff, b1, lb0);
+        const uint32_t qb0_c1 = __shfl_sync(0xffffffff, b0, lb1);
+        const uint32_t qb1_c1 = __shfl_sync(0xffffffff, b1, lb1);
+        d0 += moe_dot_e4m3x4_sw(qa0, qb0_c0) + moe_dot_e4m3x4_sw(qa2, qb1_c0);
+        d1 += moe_dot_e4m3x4_sw(qa0, qb0_c1) + moe_dot_e4m3x4_sw(qa2, qb1_c1);
+        d2 += moe_dot_e4m3x4_sw(qa1, qb0_c0) + moe_dot_e4m3x4_sw(qa3, qb1_c0);
+        d3 += moe_dot_e4m3x4_sw(qa1, qb0_c1) + moe_dot_e4m3x4_sw(qa3, qb1_c1);
+    }
+#else
+    (void)d0; (void)d1; (void)d2; (void)d3;
+    (void)a0; (void)a1; (void)a2; (void)a3; (void)b0; (void)b1;
+#endif
+}
+#endif
+
+static __device__ __forceinline__ void moe_mma_mxf8_m16n8k32(
+    float& d0, float& d1, float& d2, float& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1,
+    uint32_t sfa, uint32_t sfb) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    asm volatile(
+        "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, {%13}, {%14,%15};\n"
+        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1),
+          "r"(sfa), "h"(static_cast<uint16_t>(0)), "h"(static_cast<uint16_t>(0)),
+          "r"(sfb), "h"(static_cast<uint16_t>(0)), "h"(static_cast<uint16_t>(0)));
+#elif defined(__CUDA_ARCH__)
+    float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f, t3 = 0.0f;
+    moe_mma_m16n8k32_e4m3(t0, t1, t2, t3, a0, a1, a2, a3, b0, b1);
+    const int lane = threadIdx.x & 31;
+    const int tid4 = lane & 3;
+    const float sfa_row0 = moe_ue8m0_decode(static_cast<uint8_t>(__shfl_sync(0xffffffff, sfa, lane & ~1)));
+    const float sfa_row8 = moe_ue8m0_decode(static_cast<uint8_t>(__shfl_sync(0xffffffff, sfa, (lane & ~1) | 1)));
+    const float sfb_c0   = moe_ue8m0_decode(static_cast<uint8_t>(__shfl_sync(0xffffffff, sfb, (tid4 * 2) << 2)));
+    const float sfb_c1   = moe_ue8m0_decode(static_cast<uint8_t>(__shfl_sync(0xffffffff, sfb, (tid4 * 2 + 1) << 2)));
+    d0 = fmaf(t0, sfa_row0 * sfb_c0, d0);
+    d1 = fmaf(t1, sfa_row0 * sfb_c1, d1);
+    d2 = fmaf(t2, sfa_row8 * sfb_c0, d2);
+    d3 = fmaf(t3, sfa_row8 * sfb_c1, d3);
+#else
+    (void)d0; (void)d1; (void)d2; (void)d3;
+    (void)a0; (void)a1; (void)a2; (void)a3;
+    (void)b0; (void)b1; (void)sfa; (void)sfb;
+#endif
+}
+
+static __device__ __forceinline__ void moe_cp_async8(void* smem_ptr, const void* gmem_ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" :: "r"(addr), "l"(gmem_ptr));
+#else
+    *reinterpret_cast<uint2*>(smem_ptr) = *reinterpret_cast<const uint2*>(gmem_ptr);
+#endif
+}
+
+static __device__ __forceinline__ void moe_cp_async16(void* smem_ptr, const void* gmem_ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(addr), "l"(gmem_ptr));
+#else
+    *reinterpret_cast<uint4*>(smem_ptr) = *reinterpret_cast<const uint4*>(gmem_ptr);
+#endif
+}
+
+static __device__ __forceinline__ void moe_cp_async_commit() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+#endif
+}
+
+template <int N_WAIT>
+static __device__ __forceinline__ void moe_cp_async_wait() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.wait_group %0;\n" :: "n"(N_WAIT) : "memory");
+#endif
+}
+
 // High-bandwidth 128-bit vectorized MXFP4 matvec (Blackwell hardware FP4 decode + streaming loads).
-__device__ __forceinline__ float mxfp4_dot_block32(const uint4 (&xv)[4], uint4 pk, float sc) {
+static __device__ __forceinline__ float mxfp4_dot_block32(const uint4 (&xv)[4], uint4 pk, float sc) {
     const uint8_t* pb = reinterpret_cast<const uint8_t*>(&pk);
     float blk_acc = 0.0f;
     #pragma unroll
@@ -51,7 +204,7 @@ __device__ __forceinline__ float mxfp4_dot_block32(const uint4 (&xv)[4], uint4 p
     return blk_acc * sc;
 }
 
-__device__ __forceinline__ float warp_mxfp4_row(
+static __device__ __forceinline__ float warp_mxfp4_row(
     const __nv_bfloat16* __restrict__ x,
     const uint8_t* __restrict__ wp,
     const uint8_t* __restrict__ ws,
@@ -76,7 +229,7 @@ __device__ __forceinline__ float warp_mxfp4_row(
 }
 
 // Single-pass fused w1 + w3 MXFP4 matvec (reads activation x ONCE for both w1 and w3 + 1-step register prefetch!).
-__device__ __forceinline__ void warp_mxfp4_row_w13(
+static __device__ __forceinline__ void warp_mxfp4_row_w13(
     const __nv_bfloat16* __restrict__ x,
     const uint8_t* __restrict__ w1p,
     const uint8_t* __restrict__ w1s,
@@ -120,10 +273,8 @@ __device__ __forceinline__ void warp_mxfp4_row_w13(
             for (int g = 0; g < 4; ++g) xv[g] = __ldg(xm8 + kb * 4 + g);
             g_acc += mxfp4_dot_block32(xv, pk1, moe_ue8m0_decode(s1_b));
             u_acc += mxfp4_dot_block32(xv, pk3, moe_ue8m0_decode(s3_b));
-            pk1 = pk1_n;
-            s1_b = s1_n;
-            pk3 = pk3_n;
-            s3_b = s3_n;
+            pk1 = pk1_n; s1_b = s1_n;
+            pk3 = pk3_n; s3_b = s3_n;
         }
     }
     out_g = moe_warp_sum(g_acc);
@@ -132,7 +283,7 @@ __device__ __forceinline__ void warp_mxfp4_row_w13(
 
 // Specialized zero-spill register-only grouped MXFP4 matvec (exact G_EXACT tokens, STRIDE = 8, 16, or 32 lanes/row).
 template <int G_EXACT, int STRIDE>
-__device__ __forceinline__ void mxfp4_row_grouped_exact(
+static __device__ __forceinline__ void mxfp4_row_grouped_exact(
     const __nv_bfloat16* __restrict__ x,
     const int32_t* __restrict__ row_ids,
     const uint8_t* __restrict__ wp,
@@ -207,7 +358,7 @@ __device__ __forceinline__ void mxfp4_row_grouped_exact(
 
 // Single-pass fused w1 + w3 grouped MXFP4 matvec (reads each token's x ONCE for both w1 and w3 + 1-step prefetch!).
 template <int G_EXACT>
-__device__ __forceinline__ void warp_mxfp4_row_w13_grouped_exact(
+static __device__ __forceinline__ void warp_mxfp4_row_w13_grouped_exact(
     const __nv_bfloat16* __restrict__ x,
     const int32_t* __restrict__ row_ids,
     const uint8_t* __restrict__ w1p,
@@ -309,7 +460,7 @@ __device__ __forceinline__ void warp_mxfp4_row_w13_grouped_exact(
 }
 
 template <int MAX_G, int STRIDE = 32>
-__device__ __forceinline__ void warp_mxfp4_row_grouped(
+static __device__ __forceinline__ void warp_mxfp4_row_grouped(
     const __nv_bfloat16* __restrict__ x,
     const int32_t* __restrict__ row_ids,
     int cnt,
@@ -371,7 +522,7 @@ __device__ __forceinline__ void warp_mxfp4_row_grouped(
 
 // 4-Warp Split-K Coalesced Row-Trellis EXL3 + 16-pt RHT evaluator for 16 output rows (nt) per block!
 template <int ROW_BITS_T>
-__device__ __forceinline__ float block_exl3_tile16(
+static __device__ __forceinline__ float block_exl3_tile16(
     const __nv_bfloat16* __restrict__ x,
     const void* w_data,
     const void* w_scale,
@@ -464,20 +615,17 @@ __device__ __forceinline__ float block_exl3_tile16(
 }
 
 // ============================================================================
-// High-Bandwidth 228+ GB/s Double-Buffered 128-bit Coalesced EXL3 MoE Engine (256 threads/block)
-// + Singleton (cnt=1, REG:40) vs Grouped (cnt=2..4, ~48 regs) Zero-Sync GPU Split!
+// High-Bandwidth 228+ GB/s Double-Buffered 128-bit Coalesced EXL3 MoE Engine
 // ============================================================================
 struct MoeGroupScratch {
-    static constexpr int MAX_SLOTS = 4096;     // Covers up to M=682, topk=6 for grouped g2/g4 prefill!
-    static constexpr int MAX_DET_SLOTS = 256;  // Deterministic per-slot w2 scratch (<= 5.2 MB @ D=5120, zero atomicAdd!)
+    static constexpr int MAX_SLOTS = 4096;
+    static constexpr int MAX_DET_SLOTS = 256;
     static constexpr int MAX_G = 4;
-    // Generic/MXFP4 grouped slots
     int32_t* d_n_groups = nullptr;
     int32_t* d_group_local_e = nullptr;
     int32_t* d_group_cnt = nullptr;
     int32_t* d_group_slots = nullptr;
     int32_t* d_group_toks = nullptr;
-    // EXL3 3-way split: singletons (cnt==1), pairs (cnt==2), wide groups (cnt=3..4)
     int32_t* d_n_s1 = nullptr;
     int32_t* d_s1_local_e = nullptr;
     int32_t* d_s1_slot = nullptr;
@@ -492,14 +640,11 @@ struct MoeGroupScratch {
     int32_t* d_g4_slots = nullptr;
     int32_t* d_g4_toks = nullptr;
 
-    // Persistent immutable base deterministic per-slot w2 output buffer [MAX_DET_SLOTS, 5120] FP32
-    // (allocated ONCE and never freed/resized so captured decode/verify CUDA Graphs stay valid!)
     static constexpr size_t kBaseSlotYFloats = static_cast<size_t>(MAX_DET_SLOTS) * 5120ULL;
     float* d_slot_y_base = nullptr;
     float* d_slot_y_large = nullptr;
     size_t slot_y_large_cap = 0;
 
-    // Persistent zero-sync GPU counting-sort + tile descriptors for EXL3 FP8 TC Prefill (< 256 KB @ M=4096)
     int32_t* d_tc_counts = nullptr;
     int32_t* d_tc_offsets = nullptr;
     int32_t* d_tc_cursor = nullptr;
@@ -517,7 +662,6 @@ struct MoeGroupScratch {
     int tc_slot_cap = 0;
     int tc_tile_cap = 0;
 
-    // Persistent non-blocking fork-join streams/events for concurrent s1/g2/g4 EXL3 execution (CUDA Graph safe!)
     cudaStream_t s_g2 = nullptr;
     cudaStream_t s_g4 = nullptr;
     cudaEvent_t ev_split = nullptr;
@@ -722,16 +866,25 @@ struct MoeGroupScratch {
         base_slot_y_ready.store(false, std::memory_order_release);
         inited.store(false, std::memory_order_release);
     }
-    // Intentionally omit CUDA teardown in static destructor to avoid cudaErrorCudartUnloading UB at exit.
 };
 
-__host__ __device__ __forceinline__ constexpr bool is_supported_exl3_bpw(int bpw_x100) {
+static __host__ __device__ __forceinline__ constexpr bool is_supported_exl3_bpw(int bpw_x100) {
     return bpw_x100 == 200 || bpw_x100 == 225 || bpw_x100 == 250 ||
            bpw_x100 == 275 || bpw_x100 == 300 || bpw_x100 == 350 ||
            bpw_x100 == 400;
 }
 
 MoeGroupScratch& moe_group_scratch(cudaStream_t stream);
+void launch_moe_tc_bucket_and_scatter(
+    int bm,
+    const int32_t* topk_indices,
+    const float* topk_weights,
+    int exp_start,
+    int n_local_experts,
+    int topk,
+    int n_slots,
+    MoeGroupScratch& sc,
+    cudaStream_t stream);
 void release_moe_group_scratch(cudaStream_t stream);
 void release_hc_scratch(cudaStream_t stream);
 void release_gemv_splitk_scratch(cudaStream_t stream);

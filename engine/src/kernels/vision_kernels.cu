@@ -66,6 +66,108 @@ __device__ __forceinline__ uint32_t pack_f32x2_to_bf162(float a, float b) {
     return out;
 }
 
+template <int D_STR>
+static __device__ __forceinline__ void vision_sdpa_fa2_kv_tile(
+    const uint32_t q_reg[4][4],
+    const __nv_bfloat16* __restrict__ s_k,
+    const __nv_bfloat16* __restrict__ s_v,
+    int k_base,
+    int n_tokens,
+    float scale,
+    int lane,
+    int t4,
+    float (&o_acc)[8][4],
+    float& m0,
+    float& m1,
+    float& l0,
+    float& l1) {
+    // 2a. Q @ K^T -> s_reg[8][4] directly in registers
+    float s_reg[8][4];
+    #pragma unroll
+    for (int ni = 0; ni < 8; ++ni) {
+        float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+        const int k_row_off = ni * 8 + (lane & 7);
+        const int k_sub_d = ((lane >> 3) & 1) * 8;
+        #pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+            uint32_t b0, b1;
+            vis_ldmatrix_x2(b0, b1, s_k + k_row_off * D_STR + ks * 16 + k_sub_d);
+            vis_mma_m16n8k16_bf16(d0, d1, d2, d3,
+                                  q_reg[ks][0], q_reg[ks][1], q_reg[ks][2], q_reg[ks][3],
+                                  b0, b1);
+        }
+        const int c0 = k_base + ni * 8 + t4 * 2;
+        const int c1 = c0 + 1;
+        s_reg[ni][0] = (c0 < n_tokens) ? (d0 * scale) : -1e30f;
+        s_reg[ni][1] = (c1 < n_tokens) ? (d1 * scale) : -1e30f;
+        s_reg[ni][2] = (c0 < n_tokens) ? (d2 * scale) : -1e30f;
+        s_reg[ni][3] = (c1 < n_tokens) ? (d3 * scale) : -1e30f;
+    }
+
+    // 2b. Exact register-only online softmax across 64 K columns (4-lane xor-shuffle!)
+    float tm0 = -1e30f, tm1 = -1e30f;
+    #pragma unroll
+    for (int ni = 0; ni < 8; ++ni) {
+        tm0 = fmaxf(tm0, fmaxf(s_reg[ni][0], s_reg[ni][1]));
+        tm1 = fmaxf(tm1, fmaxf(s_reg[ni][2], s_reg[ni][3]));
+    }
+    tm0 = fmaxf(tm0, __shfl_xor_sync(0xffffffff, tm0, 1));
+    tm0 = fmaxf(tm0, __shfl_xor_sync(0xffffffff, tm0, 2));
+    tm1 = fmaxf(tm1, __shfl_xor_sync(0xffffffff, tm1, 1));
+    tm1 = fmaxf(tm1, __shfl_xor_sync(0xffffffff, tm1, 2));
+
+    const float new_m0 = fmaxf(m0, tm0);
+    const float new_m1 = fmaxf(m1, tm1);
+    const float alpha0 = (m0 > -1e29f) ? __expf(m0 - new_m0) : 0.0f;
+    const float alpha1 = (m1 > -1e29f) ? __expf(m1 - new_m1) : 0.0f;
+
+    #pragma unroll
+    for (int dn = 0; dn < 8; ++dn) {
+        o_acc[dn][0] *= alpha0; o_acc[dn][1] *= alpha0;
+        o_acc[dn][2] *= alpha1; o_acc[dn][3] *= alpha1;
+    }
+
+    float tl0 = 0.0f, tl1 = 0.0f;
+    #pragma unroll
+    for (int ni = 0; ni < 8; ++ni) {
+        const int c0 = k_base + ni * 8 + t4 * 2;
+        const int c1 = c0 + 1;
+        const float p0 = (c0 < n_tokens) ? __expf(s_reg[ni][0] - new_m0) : 0.0f;
+        const float p1 = (c1 < n_tokens) ? __expf(s_reg[ni][1] - new_m0) : 0.0f;
+        const float p2 = (c0 < n_tokens) ? __expf(s_reg[ni][2] - new_m1) : 0.0f;
+        const float p3 = (c1 < n_tokens) ? __expf(s_reg[ni][3] - new_m1) : 0.0f;
+        s_reg[ni][0] = p0; s_reg[ni][1] = p1;
+        s_reg[ni][2] = p2; s_reg[ni][3] = p3;
+        tl0 += p0 + p1;
+        tl1 += p2 + p3;
+    }
+    tl0 += __shfl_xor_sync(0xffffffff, tl0, 1);
+    tl0 += __shfl_xor_sync(0xffffffff, tl0, 2);
+    tl1 += __shfl_xor_sync(0xffffffff, tl1, 1);
+    tl1 += __shfl_xor_sync(0xffffffff, tl1, 2);
+    l0 = l0 * alpha0 + tl0;
+    l1 = l1 * alpha1 + tl1;
+    m0 = new_m0;
+    m1 = new_m1;
+
+    // 2c. P @ V -> o_acc[8][4] directly from P registers via mma.m16n8k16 + ldmatrix.x2.trans!
+    #pragma unroll
+    for (int kv_s = 0; kv_s < 4; ++kv_s) {
+        const uint32_t pa0 = pack_f32x2_to_bf162(s_reg[kv_s * 2][0],     s_reg[kv_s * 2][1]);
+        const uint32_t pa1 = pack_f32x2_to_bf162(s_reg[kv_s * 2][2],     s_reg[kv_s * 2][3]);
+        const uint32_t pa2 = pack_f32x2_to_bf162(s_reg[kv_s * 2 + 1][0], s_reg[kv_s * 2 + 1][1]);
+        const uint32_t pa3 = pack_f32x2_to_bf162(s_reg[kv_s * 2 + 1][2], s_reg[kv_s * 2 + 1][3]);
+        const __nv_bfloat16* v_base = s_v + (kv_s * 16 + (lane & 15)) * D_STR;
+        #pragma unroll
+        for (int dn = 0; dn < 8; ++dn) {
+            uint32_t v0, v1;
+            vis_ldmatrix_x2_trans(v0, v1, v_base + dn * 8);
+            vis_mma_m16n8k16_bf16(o_acc[dn][0], o_acc[dn][1], o_acc[dn][2], o_acc[dn][3],
+                                  pa0, pa1, pa2, pa3, v0, v1);
+        }
+    }
+}
+
 // FlashAttention-2 BF16 Tensor Core bidirectional SDPA for Vision Encoder (HEAD_DIM=64, BQ=64, BKV=64).
 // 4 warps (128 threads), 18 KiB SMEM/block (Q stays in registers; S & P stay 100% in registers!).
 // Zero SMEM round-trips for S/P, zero bank conflicts (+8 BF16 padding), 64x less K/V DRAM traffic.
@@ -145,91 +247,7 @@ __global__ void vision_sdpa_fa2_tc64_kernel(
         }
         __syncthreads();
 
-        // 2a. Q @ K^T -> s_reg[8][4] directly in registers
-        float s_reg[8][4];
-        #pragma unroll
-        for (int ni = 0; ni < 8; ++ni) {
-            float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
-            const int k_row_off = ni * 8 + (lane & 7);
-            const int k_sub_d = ((lane >> 3) & 1) * 8;
-            #pragma unroll
-            for (int ks = 0; ks < 4; ++ks) {
-                uint32_t b0, b1;
-                vis_ldmatrix_x2(b0, b1, s_k + k_row_off * D_STR + ks * 16 + k_sub_d);
-                vis_mma_m16n8k16_bf16(d0, d1, d2, d3,
-                                      q_reg[ks][0], q_reg[ks][1], q_reg[ks][2], q_reg[ks][3],
-                                      b0, b1);
-            }
-            const int c0 = k_base + ni * 8 + t4 * 2;
-            const int c1 = c0 + 1;
-            s_reg[ni][0] = (c0 < n_tokens) ? (d0 * scale) : -1e30f;
-            s_reg[ni][1] = (c1 < n_tokens) ? (d1 * scale) : -1e30f;
-            s_reg[ni][2] = (c0 < n_tokens) ? (d2 * scale) : -1e30f;
-            s_reg[ni][3] = (c1 < n_tokens) ? (d3 * scale) : -1e30f;
-        }
-
-        // 2b. Exact register-only online softmax across 64 K columns (4-lane xor-shuffle!)
-        float tm0 = -1e30f, tm1 = -1e30f;
-        #pragma unroll
-        for (int ni = 0; ni < 8; ++ni) {
-            tm0 = fmaxf(tm0, fmaxf(s_reg[ni][0], s_reg[ni][1]));
-            tm1 = fmaxf(tm1, fmaxf(s_reg[ni][2], s_reg[ni][3]));
-        }
-        tm0 = fmaxf(tm0, __shfl_xor_sync(0xffffffff, tm0, 1));
-        tm0 = fmaxf(tm0, __shfl_xor_sync(0xffffffff, tm0, 2));
-        tm1 = fmaxf(tm1, __shfl_xor_sync(0xffffffff, tm1, 1));
-        tm1 = fmaxf(tm1, __shfl_xor_sync(0xffffffff, tm1, 2));
-
-        const float new_m0 = fmaxf(m0, tm0);
-        const float new_m1 = fmaxf(m1, tm1);
-        const float alpha0 = (m0 > -1e29f) ? __expf(m0 - new_m0) : 0.0f;
-        const float alpha1 = (m1 > -1e29f) ? __expf(m1 - new_m1) : 0.0f;
-
-        #pragma unroll
-        for (int dn = 0; dn < 8; ++dn) {
-            o_acc[dn][0] *= alpha0; o_acc[dn][1] *= alpha0;
-            o_acc[dn][2] *= alpha1; o_acc[dn][3] *= alpha1;
-        }
-
-        float tl0 = 0.0f, tl1 = 0.0f;
-        #pragma unroll
-        for (int ni = 0; ni < 8; ++ni) {
-            const int c0 = k_base + ni * 8 + t4 * 2;
-            const int c1 = c0 + 1;
-            const float p0 = (c0 < n_tokens) ? __expf(s_reg[ni][0] - new_m0) : 0.0f;
-            const float p1 = (c1 < n_tokens) ? __expf(s_reg[ni][1] - new_m0) : 0.0f;
-            const float p2 = (c0 < n_tokens) ? __expf(s_reg[ni][2] - new_m1) : 0.0f;
-            const float p3 = (c1 < n_tokens) ? __expf(s_reg[ni][3] - new_m1) : 0.0f;
-            s_reg[ni][0] = p0; s_reg[ni][1] = p1;
-            s_reg[ni][2] = p2; s_reg[ni][3] = p3;
-            tl0 += p0 + p1;
-            tl1 += p2 + p3;
-        }
-        tl0 += __shfl_xor_sync(0xffffffff, tl0, 1);
-        tl0 += __shfl_xor_sync(0xffffffff, tl0, 2);
-        tl1 += __shfl_xor_sync(0xffffffff, tl1, 1);
-        tl1 += __shfl_xor_sync(0xffffffff, tl1, 2);
-        l0 = l0 * alpha0 + tl0;
-        l1 = l1 * alpha1 + tl1;
-        m0 = new_m0;
-        m1 = new_m1;
-
-        // 2c. P @ V -> o_acc[8][4] directly from P registers via mma.m16n8k16 + ldmatrix.x2.trans!
-        #pragma unroll
-        for (int kv_s = 0; kv_s < 4; ++kv_s) {
-            const uint32_t pa0 = pack_f32x2_to_bf162(s_reg[kv_s * 2][0],     s_reg[kv_s * 2][1]);
-            const uint32_t pa1 = pack_f32x2_to_bf162(s_reg[kv_s * 2][2],     s_reg[kv_s * 2][3]);
-            const uint32_t pa2 = pack_f32x2_to_bf162(s_reg[kv_s * 2 + 1][0], s_reg[kv_s * 2 + 1][1]);
-            const uint32_t pa3 = pack_f32x2_to_bf162(s_reg[kv_s * 2 + 1][2], s_reg[kv_s * 2 + 1][3]);
-            const __nv_bfloat16* v_base = s_v + (kv_s * 16 + (lane & 15)) * D_STR;
-            #pragma unroll
-            for (int dn = 0; dn < 8; ++dn) {
-                uint32_t v0, v1;
-                vis_ldmatrix_x2_trans(v0, v1, v_base + dn * 8);
-                vis_mma_m16n8k16_bf16(o_acc[dn][0], o_acc[dn][1], o_acc[dn][2], o_acc[dn][3],
-                                      pa0, pa1, pa2, pa3, v0, v1);
-            }
-        }
+        vision_sdpa_fa2_kv_tile<D_STR>(q_reg, s_k, s_v, k_base, n_tokens, scale, lane, t4, o_acc, m0, m1, l0, l1);
         __syncthreads();
     }
 

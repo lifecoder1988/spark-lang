@@ -1,0 +1,243 @@
+#pragma once
+
+#include "comm_internal.hpp"
+#include "spark/comm.hpp"
+#include "spark/memory.hpp"
+#include "spark/runtime_config.hpp"
+
+#ifdef SPARK_HAS_IBVERBS
+#include <infiniband/verbs.h>
+#include <netinet/in.h>
+#include <unistd.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <string>
+#include <vector>
+
+namespace spark {
+namespace rdma_internal {
+
+constexpr size_t RDMA_STAGE_BYTES = 8 * 1024 * 1024;  // 8 MiB persistent MR per peer per rail
+constexpr int MAX_RDMA_RAILS = 4;                     // Up to 4 ConnectX-7 HCAs per DGX Spark (2x dual-rail per edge in 3-node mesh)
+constexpr int MAX_PEER_RAILS = 2;                     // Up to 2 parallel rails per peer edge (400GbE)
+
+inline size_t dual_rail_threshold_bytes() {
+    return RuntimeConfig::global().rdma_dual_kb * 1024ULL;
+}
+
+#pragma pack(push, 1)
+struct RdmaHandshake {
+    uint32_t qpn;
+    uint32_t psn;
+    uint16_t lid;
+    uint16_t gid_index;
+    uint8_t  gid[16];
+    uint32_t rkey;
+    uint64_t recv_vaddr;
+    uint32_t active_mtu;
+};
+
+struct RailListMsg {
+    uint32_t n_rails;
+    uint8_t  gids[MAX_RDMA_RAILS][16];
+};
+
+struct RailPairWire {
+    uint8_t peer_rail;
+    uint8_t local_rail;
+};
+
+struct RailPlanMsg {
+    uint32_t n_pairs;
+    RailPairWire pairs[MAX_PEER_RAILS];
+};
+#pragma pack(pop)
+
+struct UniqueFd {
+    int fd = -1;
+    UniqueFd() = default;
+    explicit UniqueFd(int f) : fd(f) {}
+    UniqueFd(const UniqueFd&) = delete;
+    UniqueFd& operator=(const UniqueFd&) = delete;
+    UniqueFd(UniqueFd&& o) noexcept : fd(o.fd) { o.fd = -1; }
+    UniqueFd& operator=(UniqueFd&& o) noexcept {
+        if (this != &o) {
+            reset();
+            fd = o.fd;
+            o.fd = -1;
+        }
+        return *this;
+    }
+    ~UniqueFd() { reset(); }
+    void reset(int nfd = -1) noexcept {
+        if (fd >= 0) ::close(fd);
+        fd = nfd;
+    }
+    int release() noexcept {
+        int t = fd;
+        fd = -1;
+        return t;
+    }
+};
+
+inline float bf16_to_f32(uint16_t b) {
+    uint32_t u = static_cast<uint32_t>(b) << 16;
+    float f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+
+inline uint16_t f32_to_bf16(float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    if ((u & 0x7fffffffu) > 0x7f800000u) {
+        return static_cast<uint16_t>((u >> 16) | 0x0040u);  // preserve quiet NaN without wraparound
+    }
+    uint32_t lsb = (u >> 16) & 1;
+    return static_cast<uint16_t>((u + 0x7fffu + lsb) >> 16);
+}
+
+struct RdmaRail {
+    std::string hca_name;
+    ibv_context* ctx = nullptr;
+    ibv_pd* pd = nullptr;
+    int gid_idx = -1;
+    uint16_t local_lid = 0;
+    ibv_mtu active_mtu = IBV_MTU_1024;
+    ibv_gid local_gid{};
+};
+
+struct PeerRailQp {
+    ibv_qp* qp = nullptr;
+    ibv_cq* send_cq = nullptr;
+    ibv_cq* recv_cq = nullptr;
+    ibv_mr* send_mr = nullptr;
+    ibv_mr* recv_mr = nullptr;
+    ibv_mr* shared_lo_send_mr = nullptr;  // 3-node triangle: q_lo.send_buf registered on q_hi.qp->pd for zero-memcpy TX
+    uint8_t* send_buf = nullptr;
+    uint8_t* recv_buf = nullptr;  // 2 * RDMA_STAGE_BYTES ping-pong buffer for safe async GPU reduction
+    void* recv_dev = nullptr;     // Mapped GPU device pointer to recv_buf (cudaHostGetDevicePointer)
+    uint32_t recv_slot = 0;
+    bool cuda_pinned = false;
+    uint32_t max_inline_data = 0;
+    uint32_t remote_rkey = 0;
+    uint64_t remote_vaddr = 0;
+    cudaEvent_t recv_slot_ev[2] = {nullptr, nullptr};
+    bool recv_slot_busy[2] = {false, false};
+    cudaEvent_t send_h2d_ev = nullptr;
+    bool send_h2d_busy = false;
+};
+
+struct PeerConn {
+    int ctrl_fd = -1;
+    int n_rails = 0;
+    PeerRailQp rails[MAX_PEER_RAILS];
+};
+
+void resolve_ipv4_endpoint(const std::string& host, int port, sockaddr_in& out_addr);
+void set_ctrl_sock_opts(int fd);
+bool is_ipv4_mapped_gid(const uint8_t gid[16]);
+bool is_nonzero_gid(const uint8_t gid[16]);
+void send_exact(int fd, const void* p, size_t n);
+void recv_exact(int fd, void* p, size_t n);
+void recv_ctrl_blocking(int fd, void* p, size_t n);
+void parse_hp(const std::string& addr, std::string& host, int& port);
+int select_roce_v2_gid(ibv_context* ctx, const std::string& hca_name, uint8_t port_num, int gid_tbl_len, ibv_gid& out_gid);
+
+// Native Dual-Rail ConnectX-7 RoCE v2 RC-QP Communicator supporting N=2 & N=3 DGX Spark clusters:
+//   - Payloads < 64 KiB (Decode): single-rail ultra-low-latency path (~5.4 us!)
+//   - Payloads >= 64 KiB (Prefill / Verify): simultaneous 50/50 Dual-Rail striping across both CX7 NICs!
+class RdmaCommunicator final : public Communicator {
+public:
+    explicit RdmaCommunicator(const TopologyConfig& topo);
+    ~RdmaCommunicator() override;
+
+    void cleanup() noexcept;
+
+    int rank() const override { return rank_; }
+    int world_size() const override { return world_size_; }
+    std::string backend_name() const override { return backend_label_; }
+
+    void all_reduce_sum_f32_host(float* buf, size_t count) override;
+    void all_reduce_sum_f32(float* buf, size_t count, cudaStream_t stream) override;
+    void all_reduce_sum_bf16(uint16_t* buf, size_t count, cudaStream_t stream) override;
+    void all_gather_f32(const float* sendbuf, float* recvbuf, size_t local_count, cudaStream_t stream) override;
+    void all_gather_bytes_host(const void* sendbuf, void* recvbuf, size_t local_bytes) override;
+    void broadcast_i32(int32_t* buf, size_t count, int root, cudaStream_t stream) override;
+    void broadcast_ctrl_bytes_host(void* buf, size_t bytes, int root) override;
+    void barrier() override;
+
+    static void ensure_slot_idle(PeerRailQp& pq, uint32_t slot);
+    static void mark_slot_busy(PeerRailQp& pq, uint32_t slot, cudaStream_t stream);
+    static void ensure_send_idle(PeerRailQp& pq);
+    static void mark_send_busy(PeerRailQp& pq, cudaStream_t stream);
+
+    void rdma_exchange_dual_rail_inplace(int peer,
+                                         PeerConn& pc,
+                                         size_t b0,
+                                         size_t b1,
+                                         uint32_t& out_used0,
+                                         size_t& out_off0,
+                                         uint32_t& out_used1,
+                                         size_t& out_off1,
+                                         const char* err_tag);
+    void rdma_exchange(int peer, const void* send_src, void* recv_dst, size_t bytes);
+    size_t rdma_exchange_inplace(PeerRailQp& pq, int peer, size_t bytes);
+    void rdma_exchange_two_peers_inplace(int p_lo,
+                                         PeerRailQp& q_lo,
+                                         int p_hi,
+                                         PeerRailQp& q_hi,
+                                         size_t bytes,
+                                         uint32_t& out_slot_lo,
+                                         size_t& out_off_lo,
+                                         uint32_t& out_slot_hi,
+                                         size_t& out_off_hi,
+                                         bool share_lo_send = false);
+    void rdma_exchange_two_peers_dual_rail_inplace(int p_lo,
+                                                   PeerConn& pc_lo,
+                                                   int p_hi,
+                                                   PeerConn& pc_hi,
+                                                   size_t b0,
+                                                   size_t b1,
+                                                   uint32_t& s_lo0,
+                                                   size_t& o_lo0,
+                                                   uint32_t& s_lo1,
+                                                   size_t& o_lo1,
+                                                   uint32_t& s_hi0,
+                                                   size_t& o_hi0,
+                                                   uint32_t& s_hi1,
+                                                   size_t& o_hi1,
+                                                   bool share_lo_send = false);
+
+private:
+    void try_add_rdma_device(ibv_device* dev);
+    void discover_roce_rails(const TopologyConfig& topo);
+    void bootstrap_tcp_mesh(const TopologyConfig& topo);
+    std::vector<int> negotiate_peer_rail_plan(int p,
+                                              uint32_t my_n,
+                                              uint32_t peer_n,
+                                              const RailListMsg& my_msg,
+                                              const RailListMsg& peer_msg);
+    void setup_peer_rails(int p);
+    void alloc_and_pin_rail_mrs(RdmaRail& rl, PeerRailQp& pq);
+    void setup_one_rail_qp(int p, int qp_slot, int local_rail_idx);
+
+    void all_reduce_f32_2node(float* buf, size_t count, size_t bytes, cudaStream_t stream);
+    void all_reduce_f32_3node(float* buf, size_t count, size_t bytes, cudaStream_t stream);
+    void all_reduce_bf16_2node(uint16_t* buf, size_t count, size_t bytes, cudaStream_t stream);
+    void all_reduce_bf16_3node(uint16_t* buf, size_t count, size_t bytes, cudaStream_t stream);
+
+    int rank_ = 0;
+    int world_size_ = 1;
+    std::string backend_label_;
+    std::vector<RdmaRail> rails_;
+    std::vector<PeerConn> peers_;
+    std::vector<float> stage_local_;
+    std::vector<float> stage_peer_;
+};
+
+}  // namespace rdma_internal
+}  // namespace spark
+#endif

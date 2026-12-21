@@ -144,28 +144,6 @@ __global__ void quant_bf16_to_mxfp8_row32_kernel(
     if (c8 == 0) out_sc[static_cast<size_t>(m) * k_blocks + kb] = su8;
 }
 
-__device__ __forceinline__ void qg_cp_async16(void* smem_ptr, const void* gmem_ptr) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(addr), "l"(gmem_ptr));
-#else
-    *reinterpret_cast<uint4*>(smem_ptr) = *reinterpret_cast<const uint4*>(gmem_ptr);
-#endif
-}
-
-__device__ __forceinline__ void qg_cp_async_commit() {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    asm volatile("cp.async.commit_group;\n" ::: "memory");
-#endif
-}
-
-template <int N_WAIT>
-__device__ __forceinline__ void qg_cp_async_wait() {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    asm volatile("cp.async.wait_group %0;\n" :: "n"(N_WAIT) : "memory");
-#endif
-}
-
 // Native Blackwell sm_121a hardware MXFP8 block-scaled Tensor Core GEMM (BM=64, BN=128, BK=64)
 // 2-stage cp.async.cg.shared.global double buffering + 16-byte XOR SMEM swizzle + optional GROUPED wo_a.
 template <typename OutT, bool GROUPED = false>
@@ -201,7 +179,7 @@ __global__ void mxfp8_hw_tc_gemm_64x128x64_kernel(
     const int g_idx = GROUPED ? (nb / R) : 0;
     const int k_blocks = K >> 5;
     const int num_k = K >> 6;
-    const int sf_row_off = (t4 & 1) ? (grp + 8) : grp;  // Verified sm_121a scale_vec::1X: t4=0 -> grp, t4=1 -> grp+8
+    const int sf_row_off = (t4 & 1) ? (grp + 8) : grp;
     const size_t x_row_stride = GROUPED ? (static_cast<size_t>(G) * K) : static_cast<size_t>(K);
     const size_t x_g_off = GROUPED ? (static_cast<size_t>(g_idx) * K) : 0u;
     const size_t xsc_row_stride = GROUPED ? (static_cast<size_t>(G) * k_blocks) : static_cast<size_t>(k_blocks);
@@ -210,7 +188,7 @@ __global__ void mxfp8_hw_tc_gemm_64x128x64_kernel(
     __shared__ __align__(16) uint8_t sA[2][BM][BK];
     __shared__ __align__(16) uint8_t sB[2][BN][BK];
     __shared__ uint8_t sSA[2][BM][2];
-    __shared__ uint8_t sSB[2][4][2];  // BN/32 = 4 blocks x 2 k-halves
+    __shared__ uint8_t sSB[2][4][2];
 
     float acc[2][4][4];
     #pragma unroll
@@ -302,17 +280,6 @@ __global__ void mxfp8_hw_tc_gemm_64x128x64_kernel(
         if (ki + 2 < num_k) __syncthreads();
     }
 
-    auto store_elem = [&](int gm, int gn, float val) {
-        if (gm < M && gn < N) {
-            size_t idx = static_cast<size_t>(gm) * N + gn;
-            if constexpr (std::is_same_v<OutT, float>) {
-                y[idx] = accumulate ? (y[idx] + val) : val;
-            } else {
-                float prev = accumulate ? __bfloat162float(y[idx]) : 0.0f;
-                y[idx] = __float2bfloat16(prev + val);
-            }
-        }
-    };
     #pragma unroll
     for (int mi = 0; mi < 2; ++mi) {
         int gm0 = mb + wm + mi * 16 + grp;
@@ -320,16 +287,16 @@ __global__ void mxfp8_hw_tc_gemm_64x128x64_kernel(
         #pragma unroll
         for (int ni = 0; ni < 4; ++ni) {
             int gn0 = nb + wn + ni * 8 + t4 * 2;
-            store_elem(gm0, gn0,     acc[mi][ni][0]);
-            store_elem(gm0, gn0 + 1, acc[mi][ni][1]);
-            store_elem(gm1, gn0,     acc[mi][ni][2]);
-            store_elem(gm1, gn0 + 1, acc[mi][ni][3]);
+            tc_store_out_elem(y, gm0, gn0,     M, N, acc[mi][ni][0], accumulate);
+            tc_store_out_elem(y, gm0, gn0 + 1, M, N, acc[mi][ni][1], accumulate);
+            tc_store_out_elem(y, gm1, gn0,     M, N, acc[mi][ni][2], accumulate);
+            tc_store_out_elem(y, gm1, gn0 + 1, M, N, acc[mi][ni][3], accumulate);
         }
     }
     pdl_trigger_next();
 }
 
-__device__ __forceinline__ uint32_t mxfp8_shfl_u4_elem(uint4 v, int src_lane, int tid4) {
+static __device__ __forceinline__ uint32_t mxfp8_shfl_u4_elem(uint4 v, int src_lane, int tid4) {
     uint32_t c0 = __shfl_sync(0xffffffff, v.x, src_lane);
     uint32_t c1 = __shfl_sync(0xffffffff, v.y, src_lane);
     uint32_t c2 = __shfl_sync(0xffffffff, v.z, src_lane);
@@ -340,11 +307,6 @@ __device__ __forceinline__ uint32_t mxfp8_shfl_u4_elem(uint4 v, int src_lane, in
 }
 
 // Native Blackwell sm_121a hardware MXFP8 block-scaled Tensor Core GEMM for M <= 16 (BM=16, BN=64, BK=64).
-// - Eliminates the M=9..16 double-DRAM-read cliff (1x streaming weight read with ld.global.cs.v4.u32)
-//   and halves padded M rows vs BM=32.
-// - Zero s_b SMEM: each warp's 8 row-groups x 4 threads prefetch a full 64B cache line per row 1 BK=64
-//   step ahead in registers and unpack b0/b1 via warp shuffles, while 128 threads quantize X[16, 64]
-//   on-chip (BF16 -> per-32 UE8M0 + E4M3) with zero global scratch allocation (100% CUDA-Graph safe).
 template <typename OutT, bool GROUPED = false>
 __global__ void mxfp8_hw_tc_gemm_16x64x64_kernel(
     const __nv_bfloat16* __restrict__ x,
@@ -405,7 +367,6 @@ __global__ void mxfp8_hw_tc_gemm_16x64x64_kernel(
         const uint4 cur_w = pf_w;
         const uint8_t cur_sc = pf_sc;
 
-        // 1. Software-pipeline next 64B weight cache line for ki2 + 2 into registers
         const int nki2 = ki2 + 2;
         if (w_valid && nki2 < k_blocks) {
             const int u4_idx = nki2 * 2 + tid4;
@@ -420,7 +381,6 @@ __global__ void mxfp8_hw_tc_gemm_16x64x64_kernel(
             pf_sc = 127u;
         }
 
-        // 2. Coalesced BF16 X[m_base..m_base+15, ki2*32..ki2*32+63] load + fused per-32 UE8M0 FP8 quant
         if (tid < 128) {
             const int kb = ki2 + x_ks;
             const int gm = m_base + x_lr;
@@ -456,7 +416,6 @@ __global__ void mxfp8_hw_tc_gemm_16x64x64_kernel(
         }
         __syncthreads();
 
-        // 3. Execute up to two sm_121a m16n8k32 hardware block-scaled MXFP8 MMAs from registers
         #pragma unroll
         for (int s = 0; s < 2; ++s) {
             if (ki2 + s >= k_blocks) break;
@@ -480,31 +439,16 @@ __global__ void mxfp8_hw_tc_gemm_16x64x64_kernel(
         if (nki2 < k_blocks) __syncthreads();
     }
 
-    auto store_elem = [&](int gm, int gn, float val) {
-        if (gm < M && gn < N) {
-            size_t idx = static_cast<size_t>(gm) * N + gn;
-            if constexpr (std::is_same_v<OutT, float>) {
-                y[idx] = accumulate ? (y[idx] + val) : val;
-            } else {
-                float prev = accumulate ? __bfloat162float(y[idx]) : 0.0f;
-                y[idx] = __float2bfloat16(prev + val);
-            }
-        }
-    };
     const int gm0 = m_base + group;
     const int gn0 = n_blk + wn + tid4 * 2;
-    store_elem(gm0,     gn0,     d0);
-    store_elem(gm0,     gn0 + 1, d1);
-    store_elem(gm0 + 8, gn0,     d2);
-    store_elem(gm0 + 8, gn0 + 1, d3);
+    tc_store_out_elem(y, gm0,     gn0,     M, N, d0, accumulate);
+    tc_store_out_elem(y, gm0,     gn0 + 1, M, N, d1, accumulate);
+    tc_store_out_elem(y, gm0 + 8, gn0,     M, N, d2, accumulate);
+    tc_store_out_elem(y, gm0 + 8, gn0 + 1, M, N, d3, accumulate);
     pdl_trigger_next();
 }
 
 // High-throughput Blackwell sm_121a FP8 Tensor Core GEMM for MXFP8 Prefill (M > 16) & C=4 Batched Verify!
-// - Coalesced 128-bit uint4 loads of both BF16 X (with fused per-32 UE8M0 FP8 E4M3 quantization matching
-//   official 1214 act_quant) and raw MXFP8 E4M3 W (zero E4M3->FP16->FP32->BF16 dequant overhead!).
-// - BM in {32, 64, 128}, BN=64, BK=32 (4x-8x less weight DRAM traffic than old BM=16 BF16 TC kernel!).
-// - 8 warps (256 threads), WM * WN == 8. GROUPED=true supports block-diagonal wo_a when R % 64 == 0.
 template <typename OutT, int BM, int BN, int WM, int WN, bool GROUPED>
 __global__ void mxfp8_fp8_tc_gemm_kernel(
     const __nv_bfloat16* __restrict__ x,
@@ -547,12 +491,11 @@ __global__ void mxfp8_fp8_tc_gemm_kernel(
         for (int ni = 0; ni < RN; ++ni)
             acc[mi][ni][0] = acc[mi][ni][1] = acc[mi][ni][2] = acc[mi][ni][3] = 0.0f;
 
-    const int r_in = tid >> 2;  // 0..63 (4 threads per 32-elem row -> 8 BF16 each)
+    const int r_in = tid >> 2;
     const int c8   = tid & 3;
 
     pdl_wait_producer();
     for (int k0 = 0; k0 < K; k0 += 32) {
-        // 1. Coalesced load X[m_base..m_base+BM-1, k0..k0+31] + fused per-32 UE8M0 FP8 E4M3 quant
         #pragma unroll
         for (int r0 = 0; r0 < BM; r0 += 64) {
             int lr = r0 + r_in;
@@ -590,7 +533,6 @@ __global__ void mxfp8_fp8_tc_gemm_kernel(
             }
         }
 
-        // 2. Coalesced 128-bit load of raw MXFP8 W[n_blk..n_blk+BN-1, k0..k0+31] + 2 UE8M0 scales
         if (tid < BN * 2) {
             int lr = tid >> 1;
             int c16 = tid & 1;
@@ -610,7 +552,6 @@ __global__ void mxfp8_fp8_tc_gemm_kernel(
         }
         __syncthreads();
 
-        // 3. Native sm_121a hardware MXFP8 block-scaled MMA (zero scalar fmaf rescaling!)
         const int sf_row_off = (tid4 & 1) ? (group + 8) : group;
         #pragma unroll
         for (int mi = 0; mi < RM; ++mi) {
@@ -636,17 +577,6 @@ __global__ void mxfp8_fp8_tc_gemm_kernel(
         __syncthreads();
     }
 
-    auto store_elem = [&](int gm, int gn, float val) {
-        if (gm < M && gn < N) {
-            size_t idx = static_cast<size_t>(gm) * N + gn;
-            if constexpr (std::is_same_v<OutT, float>) {
-                y[idx] = accumulate ? (y[idx] + val) : val;
-            } else {
-                float prev = accumulate ? __bfloat162float(y[idx]) : 0.0f;
-                y[idx] = __float2bfloat16(prev + val);
-            }
-        }
-    };
     #pragma unroll
     for (int mi = 0; mi < RM; ++mi) {
         int gm0 = m_base + wm + mi * 16 + group;
@@ -654,132 +584,106 @@ __global__ void mxfp8_fp8_tc_gemm_kernel(
         #pragma unroll
         for (int ni = 0; ni < RN; ++ni) {
             int gn0 = n_blk + wn + ni * 8 + tid4 * 2;
-            store_elem(gm0, gn0,     acc[mi][ni][0]);
-            store_elem(gm0, gn0 + 1, acc[mi][ni][1]);
-            store_elem(gm1, gn0,     acc[mi][ni][2]);
-            store_elem(gm1, gn0 + 1, acc[mi][ni][3]);
+            tc_store_out_elem(y, gm0, gn0,     M, N, acc[mi][ni][0], accumulate);
+            tc_store_out_elem(y, gm0, gn0 + 1, M, N, acc[mi][ni][1], accumulate);
+            tc_store_out_elem(y, gm1, gn0,     M, N, acc[mi][ni][2], accumulate);
+            tc_store_out_elem(y, gm1, gn0 + 1, M, N, acc[mi][ni][3], accumulate);
         }
     }
     pdl_trigger_next();
 }
 
-// Mode: 0 = BF16, 1 = MXFP8_UE8M0, 2 = MXFP4_UE8M0
-template <typename OutT, int W_MODE>
-__global__ void tc_batched_gemm_kernel(
+// Fused Single-Pass Shared-Expert w1 + w3 + Clamped SwiGLU MXFP8 GEMV (8 warps/block + software-pipelined prefetch).
+template <int M_TILE, bool EXACT_M = false>
+__global__ void mxfp8_fused_w13_swiglu_kernel(
     const __nv_bfloat16* __restrict__ x,
-    const void* __restrict__ w_data,
-    const uint8_t* __restrict__ w_scale,
-    OutT* __restrict__ y,
+    const uint8_t* __restrict__ w1,
+    const uint8_t* __restrict__ w1_scale,
+    const uint8_t* __restrict__ w3,
+    const uint8_t* __restrict__ w3_scale,
+    __nv_bfloat16* __restrict__ out,
     int M, int N, int K,
-    bool accumulate) {
-    int warp_id = threadIdx.x >> 5;  // 0..3
-    int lane    = threadIdx.x & 31;  // 0..31
-    int group   = lane >> 2;         // 0..7
-    int tid4    = lane & 3;          // 0..3
+    float swiglu_limit) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane    = threadIdx.x & 31;
+    const int row_n   = blockIdx.x * 8 + warp_id;
+    const int m_base  = blockIdx.y * M_TILE;
+    if (row_n >= N || m_base >= M) return;
+    const int m_cnt = EXACT_M ? M_TILE : min(M_TILE, M - m_base);
 
-    int m_base = blockIdx.y * 16;
-    int n_base = blockIdx.x * 32 + warp_id * 8;
+    const int k_blocks = (K + 31) >> 5;
+    const uint8_t* s1row = w1_scale + static_cast<size_t>(row_n >> 5) * k_blocks;
+    const uint8_t* s3row = w3_scale + static_cast<size_t>(row_n >> 5) * k_blocks;
+    const int n_chunks16 = K >> 4;
+    const uint4* w1_ptr = reinterpret_cast<const uint4*>(w1 + static_cast<size_t>(row_n) * K);
+    const uint4* w3_ptr = reinterpret_cast<const uint4*>(w3 + static_cast<size_t>(row_n) * K);
 
-    // Shared tile of A[16, 32] BF16 (only 1024 bytes, reused across all 4 warps = 32 output rows!)
-    __shared__ uint16_t s_a[16][32];
-
-    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
-    const int k_blocks = K >> 5;
-    const int w_row = n_base + group;
-    const bool valid_n = (w_row < N);
-
-    pdl_wait_producer();
-    for (int k0 = 0; k0 < K; k0 += 32) {
-        // Cooperatively load A[m_base..m_base+15, k0..k0+31] (16*32 = 512 BF16 = 4 elems/thread!)
-        #pragma unroll
-        for (int e = 0; e < 4; ++e) {
-            int idx = threadIdx.x + e * 128;
-            int rm = idx >> 5;
-            int ck = idx & 31;
-            int gm = m_base + rm;
-            uint16_t v = 0;
-            if (gm < M) {
-                __nv_bfloat16 bf = x[static_cast<size_t>(gm) * K + (k0 + ck)];
-                v = *reinterpret_cast<const uint16_t*>(&bf);
-            }
-            s_a[rm][ck] = v;
-        }
-        __syncthreads();
-
-        float sc = 1.0f;
-        if (valid_n) {
-            if constexpr (W_MODE == 1) {
-                sc = ue8m0_decode(__ldg(w_scale + static_cast<size_t>(w_row >> 5) * k_blocks + (k0 >> 5)));
-            } else if constexpr (W_MODE == 2) {
-                sc = ue8m0_decode(__ldg(w_scale + static_cast<size_t>(w_row) * k_blocks + (k0 >> 5)));
-            }
-        }
-
-        // Two k=16 Tensor Core MMA steps cover the 32-element block (ALL 32 warp lanes execute mma.sync!)
-        #pragma unroll
-        for (int ks = 0; ks < 2; ++ks) {
-            int ko = ks * 16;
-            uint32_t a0 = *reinterpret_cast<const uint32_t*>(&s_a[group][ko + tid4 * 2]);
-            uint32_t a1 = *reinterpret_cast<const uint32_t*>(&s_a[group + 8][ko + tid4 * 2]);
-            uint32_t a2 = *reinterpret_cast<const uint32_t*>(&s_a[group][ko + tid4 * 2 + 8]);
-            uint32_t a3 = *reinterpret_cast<const uint32_t*>(&s_a[group + 8][ko + tid4 * 2 + 8]);
-
-            uint32_t b0 = 0, b1 = 0;
-            if (valid_n) {
-                int c0 = k0 + ko + tid4 * 2;
-                int c1 = c0 + 8;
-                if constexpr (W_MODE == 0) {
-                    const uint16_t* wr16 = reinterpret_cast<const uint16_t*>(
-                        static_cast<const __nv_bfloat16*>(w_data) + static_cast<size_t>(w_row) * K);
-                    uint32_t b0_lo = __ldg(wr16 + c0);
-                    uint32_t b0_hi = __ldg(wr16 + c0 + 1);
-                    uint32_t b1_lo = __ldg(wr16 + c1);
-                    uint32_t b1_hi = __ldg(wr16 + c1 + 1);
-                    b0 = b0_lo | (b0_hi << 16);
-                    b1 = b1_lo | (b1_hi << 16);
-                } else if constexpr (W_MODE == 1) {
-                    const uint8_t* wr = static_cast<const uint8_t*>(w_data) + static_cast<size_t>(w_row) * K;
-                    auto ld_u16 = [](const uint8_t* p) -> uint16_t {
-                        if ((reinterpret_cast<uintptr_t>(p) & 1u) == 0u) {
-                            return __ldg(reinterpret_cast<const uint16_t*>(p));
-                        }
-                        return static_cast<uint16_t>(__ldg(p)) | (static_cast<uint16_t>(__ldg(p + 1)) << 8);
-                    };
-                    float2 f0 = hw_e4m3x2_to_f32x2(ld_u16(wr + c0));
-                    float2 f1 = hw_e4m3x2_to_f32x2(ld_u16(wr + c1));
-                    b0 = pack_f32x2_to_bf16x2(f0.x * sc, f0.y * sc);
-                    b1 = pack_f32x2_to_bf16x2(f1.x * sc, f1.y * sc);
-                } else {
-                    const uint8_t* wr = static_cast<const uint8_t*>(w_data) + static_cast<size_t>(w_row) * (K >> 1);
-                    uint8_t pk0 = __ldg(wr + (c0 >> 1));
-                    uint8_t pk1 = __ldg(wr + (c1 >> 1));
-                    float2 w0 = hw_e2m1x2_to_f32x2(pk0);
-                    float2 w1 = hw_e2m1x2_to_f32x2(pk1);
-                    b0 = pack_f32x2_to_bf16x2(w0.x * sc, w0.y * sc);
-                    b1 = pack_f32x2_to_bf16x2(w1.x * sc, w1.y * sc);
-                }
-            }
-            mma_m16n8k16_bf16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
-        }
-        __syncthreads();
+    const uint4* x_ptrs[M_TILE];
+    float g_acc[M_TILE], u_acc[M_TILE];
+    #pragma unroll
+    for (int m = 0; m < M_TILE; ++m) {
+        int gm = (EXACT_M || m < m_cnt) ? (m_base + m) : m_base;
+        x_ptrs[m] = reinterpret_cast<const uint4*>(x + static_cast<size_t>(gm) * K);
+        g_acc[m] = 0.0f;
+        u_acc[m] = 0.0f;
     }
 
-    // Store m16n8 output fragment
-    auto store_elem = [&](int gm, int gn, float val) {
-        if (gm < M && gn < N) {
-            size_t idx = static_cast<size_t>(gm) * N + gn;
-            if constexpr (std::is_same_v<OutT, float>) {
-                y[idx] = accumulate ? (y[idx] + val) : val;
-            } else {
-                float prev = accumulate ? __bfloat162float(y[idx]) : 0.0f;
-                y[idx] = __float2bfloat16(prev + val);
+    pdl_wait_producer();
+    if (lane < n_chunks16) {
+        uint4 wv1 = qg_ld_cs_u4(w1_ptr + lane);
+        uint8_t s1_b = __ldg(s1row + (lane >> 1));
+        uint4 wv3 = qg_ld_cs_u4(w3_ptr + lane);
+        uint8_t s3_b = __ldg(s3row + (lane >> 1));
+        for (int ci = lane; ci < n_chunks16; ci += 32) {
+            const int nci = ci + 32;
+            uint4 wv1_n = make_uint4(0, 0, 0, 0);
+            uint4 wv3_n = make_uint4(0, 0, 0, 0);
+            uint8_t s1_n = 255u, s3_n = 255u;
+            if (nci < n_chunks16) {
+                wv1_n = qg_ld_cs_u4(w1_ptr + nci);
+                s1_n  = __ldg(s1row + (nci >> 1));
+                wv3_n = qg_ld_cs_u4(w3_ptr + nci);
+                s3_n  = __ldg(s3row + (nci >> 1));
+            }
+            float sc1 = ue8m0_decode(s1_b);
+            float sc3 = ue8m0_decode(s3_b);
+            float2 wf1[8], wf3[8];
+            mxfp8_decode_u4(wv1, wf1);
+            mxfp8_decode_u4(wv3, wf3);
+
+            #pragma unroll
+            for (int m = 0; m < M_TILE; ++m) {
+                if (EXACT_M || m < m_cnt) {
+                    const uint4* xm8 = x_ptrs[m];
+                    uint4 xv0 = __ldg(xm8 + ci * 2);
+                    uint4 xv1 = __ldg(xm8 + ci * 2 + 1);
+                    g_acc[m] = fmaf(mxfp8_dot16_bf16(xv0, xv1, wf1), sc1, g_acc[m]);
+                    u_acc[m] = fmaf(mxfp8_dot16_bf16(xv0, xv1, wf3), sc3, u_acc[m]);
+                }
+            }
+            wv1 = wv1_n; s1_b = s1_n;
+            wv3 = wv3_n; s3_b = s3_n;
+        }
+    }
+
+    #pragma unroll
+    for (int m = 0; m < M_TILE; ++m) {
+        if (EXACT_M || m < m_cnt) {
+            float gv = warp_sum(g_acc[m]);
+            float uv = warp_sum(u_acc[m]);
+            if (lane == 0) {
+                // Preserve exact BF16 intermediate rounding of separate w1(x)->BF16 & w3(x)->BF16 projections!
+                gv = __bfloat162float(__float2bfloat16(gv));
+                uv = __bfloat162float(__float2bfloat16(uv));
+                if (swiglu_limit > 0.0f) {
+                    uv = fminf(fmaxf(uv, -swiglu_limit), swiglu_limit);
+                    gv = fminf(gv, swiglu_limit);
+                }
+                out[static_cast<size_t>(m_base + m) * N + row_n] =
+                    __float2bfloat16((gv / (1.0f + expf(-gv))) * uv);
             }
         }
-    };
-    store_elem(m_base + group,     n_base + tid4 * 2,     d0);
-    store_elem(m_base + group,     n_base + tid4 * 2 + 1, d1);
-    store_elem(m_base + group + 8, n_base + tid4 * 2,     d2);
-    store_elem(m_base + group + 8, n_base + tid4 * 2 + 1, d3);
+    }
     pdl_trigger_next();
 }
 
@@ -793,13 +697,10 @@ void launch_mxfp8_tc_impl(const __nv_bfloat16* x, const uint8_t* wd, const uint8
         if (K % 32 != 0) {
             throw std::invalid_argument("launch_mxfp8_tc_impl: K must be a multiple of 32");
         }
-        constexpr int kMaxChunkM = 65535 * 16;
-        for (int m0 = 0; m0 < M; m0 += kMaxChunkM) {
-            int cm = std::min(M - m0, kMaxChunkM);
-            dim3 grid((N + 31) / 32, (cm + 15) / 16);
-            launch_pdl(tc_batched_gemm_kernel<OutT, 1>, grid, dim3(128), 0, stream,
-                       x + static_cast<size_t>(m0) * K, wd, ws,
-                       y + static_cast<size_t>(m0) * N, cm, N, K, accumulate);
+        if constexpr (std::is_same_v<OutT, float>) {
+            launch_tc_batched_gemm_f32(x, wd, ws, y, M, N, K, 1, accumulate, stream);
+        } else {
+            launch_tc_batched_gemm_bf16(x, wd, ws, y, M, N, K, 1, accumulate, stream);
         }
         return;
     }
@@ -839,325 +740,8 @@ void launch_mxfp8_tc_impl(const __nv_bfloat16* x, const uint8_t* wd, const uint8
 
 }  // namespace
 
-// High-throughput double-buffered BF16 Tensor Core GEMM for M=9..16 batched decode / verify
-// (BM=16, BN=64, BK=32, 256 threads = 8 warps, 12.8 KB SMEM, 100% CUDA-Graph safe).
-template <typename OutT>
-__global__ void bf16_tc_gemm_16x64x32_kernel(
-    const __nv_bfloat16* __restrict__ x,
-    const __nv_bfloat16* __restrict__ w,
-    OutT* __restrict__ y,
-    int M, int N, int K,
-    bool accumulate) {
-    constexpr int BM = 16, BN = 64, BK = 32;
-    constexpr int STR = 40;  // 32 + 8 BF16 padding -> zero LDS bank conflicts
-    const int tid = threadIdx.x;
-    const int wid = tid >> 5;
-    const int lane = tid & 31;
-    const int grp = lane >> 2;
-    const int t4 = lane & 3;
-    const int wn = wid * 8;
-    const int m0 = blockIdx.y * BM;
-    const int n0 = blockIdx.x * BN;
-
-    __shared__ __align__(16) __nv_bfloat16 s_a[2][BM * STR];
-    __shared__ __align__(16) __nv_bfloat16 s_b[2][BN * STR];
-
-    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
-
-    auto issue_stage = [&](int stage, int k_off) {
-        if (tid < 64) {
-            int lr = tid >> 2;
-            int k8 = (tid & 3) * 8;
-            int gm = m0 + lr;
-            __nv_bfloat16* dst = &s_a[stage][lr * STR + k8];
-            if (gm < M) {
-                qg_cp_async16(dst, x + static_cast<size_t>(gm) * K + k_off + k8);
-            } else {
-                *reinterpret_cast<uint4*>(dst) = make_uint4(0, 0, 0, 0);
-            }
-        }
-        {
-            int lr = tid >> 2;
-            int k8 = (tid & 3) * 8;
-            int gn = n0 + lr;
-            __nv_bfloat16* dst = &s_b[stage][lr * STR + k8];
-            if (gn < N) {
-                qg_cp_async16(dst, w + static_cast<size_t>(gn) * K + k_off + k8);
-            } else {
-                *reinterpret_cast<uint4*>(dst) = make_uint4(0, 0, 0, 0);
-            }
-        }
-        qg_cp_async_commit();
-    };
-
-    const int n_tiles = K / BK;
-    if (n_tiles <= 0) return;
-    pdl_wait_producer();
-    issue_stage(0, 0);
-
-    for (int kt = 0; kt < n_tiles; ++kt) {
-        const int cur = kt & 1;
-        if (kt + 1 < n_tiles) {
-            issue_stage(cur ^ 1, (kt + 1) * BK);
-            qg_cp_async_wait<1>();
-        } else {
-            qg_cp_async_wait<0>();
-        }
-        __syncthreads();
-
-        #pragma unroll
-        for (int kk = 0; kk < 2; ++kk) {
-            const int k_sub = kk * 16;
-            uint32_t a0, a1, a2, a3;
-            const __nv_bfloat16* ap = &s_a[cur][(lane & 15) * STR + k_sub + ((lane >> 4) * 8)];
-            uint32_t addr_a = static_cast<uint32_t>(__cvta_generic_to_shared(ap));
-            asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-                         : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3)
-                         : "r"(addr_a));
-
-            uint32_t b0, b1;
-            const __nv_bfloat16* bp = &s_b[cur][(wn + (lane & 7)) * STR + k_sub + (((lane >> 3) & 1) * 8)];
-            uint32_t addr_b = static_cast<uint32_t>(__cvta_generic_to_shared(bp));
-            asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n"
-                         : "=r"(b0), "=r"(b1) : "r"(addr_b));
-
-            mma_m16n8k16_bf16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
-        }
-        __syncthreads();
-    }
-
-    auto store_elem = [&](int gm, int gn, float val) {
-        if (gm < M && gn < N) {
-            size_t idx = static_cast<size_t>(gm) * N + gn;
-            if constexpr (std::is_same_v<OutT, float>) {
-                y[idx] = accumulate ? (y[idx] + val) : val;
-            } else {
-                float prev = accumulate ? __bfloat162float(y[idx]) : 0.0f;
-                y[idx] = __float2bfloat16(prev + val);
-            }
-        }
-    };
-    const int r0 = m0 + grp;
-    const int c0 = n0 + wn + t4 * 2;
-    store_elem(r0,     c0,     d0);
-    store_elem(r0,     c0 + 1, d1);
-    store_elem(r0 + 8, c0,     d2);
-    store_elem(r0 + 8, c0 + 1, d3);
-    pdl_trigger_next();
-}
-
-// High-throughput double-buffered BF16 Tensor Core GEMM (BM=64, BN=128, BK=32, 256 threads = 8 warps).
-// Cuts DRAM traffic 4x vs 16x32 tile for large-M Vision ViT/Aligner & LLM BF16 projections!
-template <typename OutT>
-__global__ void bf16_tc_gemm_64x128x32_kernel(
-    const __nv_bfloat16* __restrict__ x,
-    const __nv_bfloat16* __restrict__ w,
-    OutT* __restrict__ y,
-    int M, int N, int K,
-    bool accumulate) {
-    constexpr int BM = 64, BN = 128, BK = 32;
-    constexpr int STR = 40;  // 32 + 8 BF16 padding -> zero LDS bank conflicts
-    const int tid = threadIdx.x;
-    const int wid = tid >> 5;
-    const int lane = tid & 31;
-    const int grp = lane >> 2;
-    const int t4 = lane & 3;
-    const int wm = (wid >> 2) * 32;  // 0 or 32
-    const int wn = (wid & 3) * 32;   // 0, 32, 64, 96
-    const int m0 = blockIdx.y * BM;
-    const int n0 = blockIdx.x * BN;
-
-    __shared__ __align__(16) __nv_bfloat16 s_a[2][BM * STR];
-    __shared__ __align__(16) __nv_bfloat16 s_b[2][BN * STR];
-
-    float acc[2][4][4];
-    #pragma unroll
-    for (int mi = 0; mi < 2; ++mi)
-        #pragma unroll
-        for (int ni = 0; ni < 4; ++ni)
-            acc[mi][ni][0] = acc[mi][ni][1] = acc[mi][ni][2] = acc[mi][ni][3] = 0.0f;
-
-    auto issue_stage = [&](int stage, int k_off) {
-        // Load s_a: 64 rows x 4 uint4 = 256 uint4 (1 per thread)
-        {
-            int lr = tid >> 2;
-            int k8 = (tid & 3) * 8;
-            int gm = m0 + lr;
-            __nv_bfloat16* dst = &s_a[stage][lr * STR + k8];
-            if (gm < M) {
-                qg_cp_async16(dst, x + static_cast<size_t>(gm) * K + k_off + k8);
-            } else {
-                *reinterpret_cast<uint4*>(dst) = make_uint4(0, 0, 0, 0);
-            }
-        }
-        // Load s_b: 128 rows x 4 uint4 = 512 uint4 (2 per thread)
-        #pragma unroll
-        for (int p = 0; p < 2; ++p) {
-            int idx = tid + p * 256;
-            int lr = idx >> 2;
-            int k8 = (idx & 3) * 8;
-            int gn = n0 + lr;
-            __nv_bfloat16* dst = &s_b[stage][lr * STR + k8];
-            if (gn < N) {
-                qg_cp_async16(dst, w + static_cast<size_t>(gn) * K + k_off + k8);
-            } else {
-                *reinterpret_cast<uint4*>(dst) = make_uint4(0, 0, 0, 0);
-            }
-        }
-        qg_cp_async_commit();
-    };
-
-    const int n_tiles = K / BK;
-    if (n_tiles <= 0) return;
-    pdl_wait_producer();
-    issue_stage(0, 0);
-
-    for (int kt = 0; kt < n_tiles; ++kt) {
-        const int cur = kt & 1;
-        if (kt + 1 < n_tiles) {
-            issue_stage(cur ^ 1, (kt + 1) * BK);
-            qg_cp_async_wait<1>();
-        } else {
-            qg_cp_async_wait<0>();
-        }
-        __syncthreads();
-
-        #pragma unroll
-        for (int kk = 0; kk < 2; ++kk) {
-            const int k_sub = kk * 16;
-            uint32_t a_frag[2][4];
-            #pragma unroll
-            for (int mi = 0; mi < 2; ++mi) {
-                const __nv_bfloat16* ap = &s_a[cur][(wm + mi * 16 + (lane & 15)) * STR + k_sub + ((lane >> 4) * 8)];
-                uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(ap));
-                asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-                             : "=r"(a_frag[mi][0]), "=r"(a_frag[mi][1]), "=r"(a_frag[mi][2]), "=r"(a_frag[mi][3])
-                             : "r"(addr));
-            }
-            #pragma unroll
-            for (int ni = 0; ni < 4; ++ni) {
-                uint32_t b0, b1;
-                const __nv_bfloat16* bp = &s_b[cur][(wn + ni * 8 + (lane & 7)) * STR + k_sub + (((lane >> 3) & 1) * 8)];
-                uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(bp));
-                asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n"
-                             : "=r"(b0), "=r"(b1) : "r"(addr));
-                #pragma unroll
-                for (int mi = 0; mi < 2; ++mi) {
-                    mma_m16n8k16_bf16(acc[mi][ni][0], acc[mi][ni][1], acc[mi][ni][2], acc[mi][ni][3],
-                                      a_frag[mi][0], a_frag[mi][1], a_frag[mi][2], a_frag[mi][3], b0, b1);
-                }
-            }
-        }
-        __syncthreads();
-    }
-
-    auto store_elem = [&](int gm, int gn, float val) {
-        if (gm < M && gn < N) {
-            size_t idx = static_cast<size_t>(gm) * N + gn;
-            if constexpr (std::is_same_v<OutT, float>) {
-                y[idx] = accumulate ? (y[idx] + val) : val;
-            } else {
-                float prev = accumulate ? __bfloat162float(y[idx]) : 0.0f;
-                y[idx] = __float2bfloat16(prev + val);
-            }
-        }
-    };
-    #pragma unroll
-    for (int mi = 0; mi < 2; ++mi) {
-        int r0 = m0 + wm + mi * 16 + grp;
-        int r1 = r0 + 8;
-        #pragma unroll
-        for (int ni = 0; ni < 4; ++ni) {
-            int c0 = n0 + wn + ni * 8 + t4 * 2;
-            store_elem(r0, c0,     acc[mi][ni][0]);
-            store_elem(r0, c0 + 1, acc[mi][ni][1]);
-            store_elem(r1, c0,     acc[mi][ni][2]);
-            store_elem(r1, c0 + 1, acc[mi][ni][3]);
-        }
-    }
-    pdl_trigger_next();
-}
-
 void release_mxfp8_act_scratch(cudaStream_t stream) {
     g_mxfp8_act_scratch.release(stream);
-}
-
-void launch_tc_batched_gemm_bf16(const __nv_bfloat16* x, const void* w, const uint8_t* ws,
-                                 __nv_bfloat16* y, int M, int N, int K, int mode, bool accumulate, cudaStream_t stream) {
-    if (M <= 0 || N <= 0 || K <= 0) return;
-    if (mode == 0 && (K % 32 == 0) &&
-        (((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(w)) & 15u) == 0)) {
-        if (M >= 32 || (M > 16 && N >= 4096)) {
-            constexpr int kMaxChunkM = 65535 * 64;
-            for (int m0 = 0; m0 < M; m0 += kMaxChunkM) {
-                int cm = std::min(M - m0, kMaxChunkM);
-                dim3 grid((N + 127) / 128, (cm + 63) / 64);
-                launch_pdl(bf16_tc_gemm_64x128x32_kernel<__nv_bfloat16>, grid, dim3(256), 0, stream,
-                           x + static_cast<size_t>(m0) * K, static_cast<const __nv_bfloat16*>(w),
-                           y + static_cast<size_t>(m0) * N, cm, N, K, accumulate);
-            }
-            return;
-        }
-        if (M >= 9) {
-            dim3 grid((N + 63) / 64, (M + 15) / 16);
-            launch_pdl(bf16_tc_gemm_16x64x32_kernel<__nv_bfloat16>, grid, dim3(256), 0, stream,
-                       x, static_cast<const __nv_bfloat16*>(w), y, M, N, K, accumulate);
-            return;
-        }
-    }
-    constexpr int kMaxChunkM = 65535 * 16;
-    for (int m0 = 0; m0 < M; m0 += kMaxChunkM) {
-        int cm = std::min(M - m0, kMaxChunkM);
-        dim3 grid((N + 31) / 32, (cm + 15) / 16);
-        const __nv_bfloat16* x_chunk = x + static_cast<size_t>(m0) * K;
-        __nv_bfloat16* y_chunk = y + static_cast<size_t>(m0) * N;
-        if (mode == 0) {
-            launch_pdl(tc_batched_gemm_kernel<__nv_bfloat16, 0>, grid, dim3(128), 0, stream, x_chunk, w, ws, y_chunk, cm, N, K, accumulate);
-        } else if (mode == 1) {
-            launch_pdl(tc_batched_gemm_kernel<__nv_bfloat16, 1>, grid, dim3(128), 0, stream, x_chunk, w, ws, y_chunk, cm, N, K, accumulate);
-        } else {
-            launch_pdl(tc_batched_gemm_kernel<__nv_bfloat16, 2>, grid, dim3(128), 0, stream, x_chunk, w, ws, y_chunk, cm, N, K, accumulate);
-        }
-    }
-}
-
-void launch_tc_batched_gemm_f32(const __nv_bfloat16* x, const void* w, const uint8_t* ws,
-                                float* y, int M, int N, int K, int mode, bool accumulate, cudaStream_t stream) {
-    if (M <= 0 || N <= 0 || K <= 0) return;
-    if (mode == 0 && (K % 32 == 0) &&
-        (((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(w)) & 15u) == 0)) {
-        if (M >= 32 || (M > 16 && N >= 4096)) {
-            constexpr int kMaxChunkM = 65535 * 64;
-            for (int m0 = 0; m0 < M; m0 += kMaxChunkM) {
-                int cm = std::min(M - m0, kMaxChunkM);
-                dim3 grid((N + 127) / 128, (cm + 63) / 64);
-                launch_pdl(bf16_tc_gemm_64x128x32_kernel<float>, grid, dim3(256), 0, stream,
-                           x + static_cast<size_t>(m0) * K, static_cast<const __nv_bfloat16*>(w),
-                           y + static_cast<size_t>(m0) * N, cm, N, K, accumulate);
-            }
-            return;
-        }
-        if (M >= 9) {
-            dim3 grid((N + 63) / 64, (M + 15) / 16);
-            launch_pdl(bf16_tc_gemm_16x64x32_kernel<float>, grid, dim3(256), 0, stream,
-                       x, static_cast<const __nv_bfloat16*>(w), y, M, N, K, accumulate);
-            return;
-        }
-    }
-    constexpr int kMaxChunkM = 65535 * 16;
-    for (int m0 = 0; m0 < M; m0 += kMaxChunkM) {
-        int cm = std::min(M - m0, kMaxChunkM);
-        dim3 grid((N + 31) / 32, (cm + 15) / 16);
-        const __nv_bfloat16* x_chunk = x + static_cast<size_t>(m0) * K;
-        float* y_chunk = y + static_cast<size_t>(m0) * N;
-        if (mode == 0) {
-            launch_pdl(tc_batched_gemm_kernel<float, 0>, grid, dim3(128), 0, stream, x_chunk, w, ws, y_chunk, cm, N, K, accumulate);
-        } else if (mode == 1) {
-            launch_pdl(tc_batched_gemm_kernel<float, 1>, grid, dim3(128), 0, stream, x_chunk, w, ws, y_chunk, cm, N, K, accumulate);
-        } else {
-            launch_pdl(tc_batched_gemm_kernel<float, 2>, grid, dim3(128), 0, stream, x_chunk, w, ws, y_chunk, cm, N, K, accumulate);
-        }
-    }
 }
 
 void launch_mxfp8_tc_gemm_bf16(const __nv_bfloat16* x, const uint8_t* wd, const uint8_t* ws,
@@ -1222,5 +806,47 @@ void launch_mxfp8_grouped_wo_a_tc(const __nv_bfloat16* o, const uint8_t* wd, con
 }
 
 }  // namespace detail
+
+void launch_shared_w13_swiglu(
+    const __nv_bfloat16* x,
+    const MappedTensor& w1,
+    const MappedTensor& w3,
+    __nv_bfloat16* tmp_g,
+    __nv_bfloat16* tmp_u,
+    __nv_bfloat16* out_act,
+    int M,
+    int inter_dim,
+    int hidden_size,
+    float swiglu_limit,
+    cudaStream_t stream) {
+    if (M <= 0 || inter_dim <= 0 || hidden_size <= 0) return;
+    const bool aligned16 = ((reinterpret_cast<uintptr_t>(x) |
+                             reinterpret_cast<uintptr_t>(w1.data) |
+                             reinterpret_cast<uintptr_t>(w3.data)) & 15u) == 0u;
+    if (aligned16 && M >= 1 && M <= 8 && (hidden_size % 16 == 0) &&
+        w1.dtype == TensorDType::MXFP8_UE8M0 && w3.dtype == TensorDType::MXFP8_UE8M0) {
+        auto run_sh = [&](auto m_tag, auto exact_tag) {
+            constexpr int MT = decltype(m_tag)::value;
+            constexpr bool EX = decltype(exact_tag)::value;
+            dim3 grid((inter_dim + 7) / 8, (M + MT - 1) / MT);
+            launch_pdl(detail::mxfp8_fused_w13_swiglu_kernel<MT, EX>, grid, dim3(256), 0, stream,
+                x, static_cast<const uint8_t*>(w1.data), static_cast<const uint8_t*>(w1.scale),
+                static_cast<const uint8_t*>(w3.data), static_cast<const uint8_t*>(w3.scale),
+                out_act, M, inter_dim, hidden_size, swiglu_limit);
+        };
+        if (M == 1) run_sh(std::integral_constant<int, 1>{}, std::true_type{});
+        else if (M == 2) run_sh(std::integral_constant<int, 2>{}, std::true_type{});
+        else if (M == 3) run_sh(std::integral_constant<int, 3>{}, std::true_type{});
+        else if (M == 4) run_sh(std::integral_constant<int, 4>{}, std::true_type{});
+        else if (M == 5) run_sh(std::integral_constant<int, 5>{}, std::true_type{});
+        else if (M == 6) run_sh(std::integral_constant<int, 6>{}, std::true_type{});
+        else run_sh(std::integral_constant<int, 8>{}, std::false_type{});
+        return;
+    }
+    launch_linear(x, w1, tmp_g, M, inter_dim, hidden_size, false, stream);
+    launch_linear(x, w3, tmp_u, M, inter_dim, hidden_size, false, stream);
+    launch_swiglu_clamped(tmp_g, tmp_u, nullptr, out_act, M, inter_dim, swiglu_limit, stream);
+}
+
 }  // namespace kernels
 }  // namespace spark

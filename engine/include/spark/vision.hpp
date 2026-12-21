@@ -84,6 +84,28 @@ public:
                 cudaStream_t stream) const;
 
 private:
+    void apply_norm(const __nv_bfloat16* in,
+                    const std::string& wname,
+                    __nv_bfloat16* dst,
+                    int rows,
+                    int dim,
+                    cudaStream_t stream) const;
+    void apply_bias(__nv_bfloat16* buf,
+                    const std::string& bname,
+                    int rows,
+                    int dim,
+                    cudaStream_t stream) const;
+    void run_vit_block(int layer_idx,
+                       int n_patches,
+                       __nv_bfloat16* x,
+                       __nv_bfloat16* x_norm,
+                       __nv_bfloat16* sub_o,
+                       const float* cos_2d,
+                       const float* sin_2d,
+                       ScratchArena& scratch,
+                       size_t layer_mark,
+                       cudaStream_t stream) const;
+
     const WeightStore& weights_;
     ModelConfig cfg_;
     int n_layers_ = 0;

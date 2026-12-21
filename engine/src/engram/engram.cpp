@@ -69,6 +69,44 @@ inline ssize_t pread_retry(int fd, void* dst, size_t len, off_t off, bool is_dir
     return static_cast<ssize_t>(done);
 }
 
+bool open_spke_fd_and_header(const std::string& spke_path, int& fd, bool& use_direct, SpkeHeader& hdr) {
+    use_direct = false;
+#if defined(__linux__) && defined(O_DIRECT)
+    fd = ::open(spke_path.c_str(), O_RDONLY | O_DIRECT);
+    if (fd >= 0) {
+        use_direct = true;
+    } else
+#endif
+    {
+        fd = ::open(spke_path.c_str(), O_RDONLY);
+    }
+    if (fd < 0) {
+        throw std::runtime_error("Failed to open Engram .spke file: " + spke_path);
+    }
+#if defined(POSIX_FADV_RANDOM)
+    if (!use_direct) {
+        ::posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM);
+    }
+#endif
+    if (use_direct) {
+        alignas(4096) uint8_t hbuf[4096];
+        ssize_t r = pread_retry(fd, hbuf, sizeof(hbuf), 0, true);
+        if (r >= static_cast<ssize_t>(sizeof(hdr))) {
+            std::memcpy(&hdr, hbuf, sizeof(hdr));
+            return true;
+        }
+        // Fall back to buffered I/O for tiny files (e.g., < 4 KiB unit-test fixtures) or unsupported FS
+        ::close(fd);
+        use_direct = false;
+        fd = ::open(spke_path.c_str(), O_RDONLY);
+        if (fd < 0) return false;
+#if defined(POSIX_FADV_RANDOM)
+        ::posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM);
+#endif
+    }
+    return pread_retry(fd, &hdr, sizeof(hdr), 0) == static_cast<ssize_t>(sizeof(hdr));
+}
+
 }  // namespace
 
 EngramTableNVMe::~EngramTableNVMe() {
@@ -77,48 +115,8 @@ EngramTableNVMe::~EngramTableNVMe() {
 
 void EngramTableNVMe::open(const std::string& spke_path, size_t max_cache_rows) {
     close();
-    use_direct_ = false;
-#if defined(__linux__) && defined(O_DIRECT)
-    fd_ = ::open(spke_path.c_str(), O_RDONLY | O_DIRECT);
-    if (fd_ >= 0) {
-        use_direct_ = true;
-    } else
-#endif
-    {
-        fd_ = ::open(spke_path.c_str(), O_RDONLY);
-    }
-    if (fd_ < 0) {
-        throw std::runtime_error("Failed to open Engram .spke file: " + spke_path);
-    }
-#if defined(POSIX_FADV_RANDOM)
-    if (!use_direct_) {
-        ::posix_fadvise(fd_, 0, 0, POSIX_FADV_RANDOM);
-    }
-#endif
     SpkeHeader hdr{};
-    bool hdr_ok = false;
-    if (use_direct_) {
-        alignas(4096) uint8_t hbuf[4096];
-        ssize_t r = pread_retry(fd_, hbuf, sizeof(hbuf), 0, true);
-        if (r >= static_cast<ssize_t>(sizeof(hdr))) {
-            std::memcpy(&hdr, hbuf, sizeof(hdr));
-            hdr_ok = true;
-        } else {
-            // Fall back to buffered I/O for tiny files (e.g., < 4 KiB unit-test fixtures) or unsupported FS
-            ::close(fd_);
-            use_direct_ = false;
-            fd_ = ::open(spke_path.c_str(), O_RDONLY);
-            if (fd_ >= 0) {
-#if defined(POSIX_FADV_RANDOM)
-                ::posix_fadvise(fd_, 0, 0, POSIX_FADV_RANDOM);
-#endif
-                hdr_ok = (pread_retry(fd_, &hdr, sizeof(hdr), 0) == static_cast<ssize_t>(sizeof(hdr)));
-            }
-        }
-    } else {
-        hdr_ok = (pread_retry(fd_, &hdr, sizeof(hdr), 0) == static_cast<ssize_t>(sizeof(hdr)));
-    }
-    if (!hdr_ok) {
+    if (!open_spke_fd_and_header(spke_path, fd_, use_direct_, hdr)) {
         close();
         throw std::runtime_error("Failed to read .spke header: " + spke_path);
     }
@@ -152,10 +150,6 @@ void EngramTableNVMe::open(const std::string& spke_path, size_t max_cache_rows) 
     direct_limit_ = fsz & ~4095ULL;
     buffered_bytes_since_fadvise_.store(0, std::memory_order_relaxed);
     io_errors_.store(0, std::memory_order_relaxed);
-    // O_DIRECT uses an 8 KiB aligned bounce buffer. When EOF is not 4096B-aligned, keep O_DIRECT
-    // active for all aligned reads within [0, direct_limit_) (99.99999% of rows) and open a
-    // buffered tail_fd_ solely for the final partial 4 KiB page to avoid EINVAL without losing
-    // O_DIRECT random IOPS performance!
     if (use_direct_ && row_stride_ > 4096) {
         ::close(fd_);
         use_direct_ = false;
@@ -168,7 +162,6 @@ void EngramTableNVMe::open(const std::string& spke_path, size_t max_cache_rows) 
     } else if (use_direct_ && (fsz % 4096ULL) != 0ULL) {
         tail_fd_ = ::open(spke_path.c_str(), O_RDONLY);
         if (tail_fd_ < 0) {
-            // Fall back cleanly if opening secondary buffered fd fails
             ::close(fd_);
             use_direct_ = false;
             direct_limit_ = 0;
@@ -199,7 +192,6 @@ void EngramTableNVMe::open(const std::string& spke_path, size_t max_cache_rows) 
         cache_keys_.assign(max_cache_rows_, -1);
         cache_ref_.assign(max_cache_rows_, 0);
     }
-    // Two-tier 24/128 persistent worker pool: 24 for low-latency Decode, 128 to saturate NVMe QD (~526K IOPS) on Prefill!
     start_pool((num_embeddings_ > 4096) ? kFullPoolWorkers : kFastPoolWorkers);
 }
 

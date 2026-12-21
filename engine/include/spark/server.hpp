@@ -16,6 +16,8 @@
 namespace spark {
 
 class JsonSchemaConstrainedDecoder;
+struct JsonValue;
+struct ChatRenderOptions;
 
 // Zero-dependency OpenAI-compatible HTTP/1.1 + true token-by-token SSE server.
 class OpenAIServer {
@@ -72,6 +74,43 @@ private:
                                 bool thinking, bool has_tools) const;
     std::string handle_models() const;
     std::string handle_metrics() const;
+
+    static bool is_req_abandoned(const std::shared_ptr<PendingChatReq>& r) noexcept;
+    bool enqueue_inference_request(int client_fd, const std::shared_ptr<PendingChatReq>& pr);
+    void dispatch_inference_and_respond(int client_fd, const std::shared_ptr<PendingChatReq>& pr);
+    void run_accept_loop(int sfd);
+    void collect_next_batch(std::vector<std::shared_ptr<PendingChatReq>>& batch);
+    void execute_single_request(const std::shared_ptr<PendingChatReq>& r);
+    void execute_batch_requests(std::vector<std::shared_ptr<PendingChatReq>>& batch);
+    void drain_pending_and_clients(bool fatal_cluster_error);
+
+    void send_error_resp(int client_fd,
+                         const std::string& status,
+                         const std::string& message,
+                         const std::string& type = "invalid_request_error",
+                         const std::string& code = "");
+    bool check_bearer_auth(const std::unordered_map<std::string, std::string>& headers) const;
+    bool parse_common_sampling_params(int client_fd,
+                                      const JsonValue& root,
+                                      uint64_t seq,
+                                      PendingChatReq& pr);
+    bool setup_response_format_and_images(int client_fd,
+                                          const JsonValue& root,
+                                          bool thinking,
+                                          const std::vector<std::string>& raw_image_urls,
+                                          ChatRenderOptions& render_opts,
+                                          PendingChatReq& pr);
+    bool build_chat_prompt_ids(int client_fd,
+                               const std::vector<ChatMessage>& messages,
+                               const ChatRenderOptions& render_opts,
+                               bool has_v41_sys,
+                               bool has_raw_images,
+                               PendingChatReq& pr);
+    bool parse_inference_request(int client_fd,
+                                 const JsonValue& root,
+                                 bool is_chat,
+                                 uint64_t seq,
+                                 PendingChatReq& pr);
 
     DeepSeekV41Model& model_;
     Tokenizer& tokenizer_;

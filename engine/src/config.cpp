@@ -109,57 +109,7 @@ std::string join_vec_i64(const std::vector<int64_t>& v) {
     return oss.str();
 }
 
-}  // namespace
-
-bool ModelConfig::is_kv_source(int layer_id) const {
-    return std::find(kv_source_layer_ids.begin(), kv_source_layer_ids.end(), layer_id) != kv_source_layer_ids.end();
-}
-
-bool ModelConfig::is_index_source(int layer_id) const {
-    return std::find(index_source_layer_ids.begin(), index_source_layer_ids.end(), layer_id) != index_source_layer_ids.end();
-}
-
-int ModelConfig::engram_index_for_layer(int layer_id) const {
-    for (size_t i = 0; i < engram_layer_ids.size(); ++i) {
-        if (engram_layer_ids[i] == layer_id) return static_cast<int>(i);
-    }
-    return -1;
-}
-
-int ModelConfig::compress_ratio(int layer_id) const {
-    if (layer_id < 0 || layer_id >= static_cast<int>(compress_ratios.size())) return 0;
-    return compress_ratios[layer_id];
-}
-
-ModelConfig ModelConfig::from_json_string(const std::string& json) {
-    ModelConfig c;
-    // Extract text_config / vision_config sub-objects if present so vision_config's
-    // num_hidden_layers / hidden_size never collide with text_config!
-    std::string text_json = json;
-    std::string vision_json;
-    JsonValue parsed_root;
-    if (JsonParser::parse(json, parsed_root) && parsed_root.is_object()) {
-        if (const auto* tc = parsed_root.find("text_config"); tc && tc->is_object()) {
-            text_json = json_stringify(*tc);
-        }
-        if (const auto* vc = parsed_root.find("vision_config"); vc && vc->is_object()) {
-            vision_json = json_stringify(*vc);
-        }
-        if (const auto* itok = parsed_root.find("image_token_id"); itok && itok->is_number()) {
-            c.image_token_id = static_cast<int>(itok->as_int(129264));
-        }
-        if (const auto* b = parsed_root.find("bos_token_id"); b && b->is_number()) {
-            c.bos_token_id = static_cast<int>(b->as_int(0));
-        }
-        if (const auto* e = parsed_root.find("eos_token_id"); e && e->is_number()) {
-            c.eos_token_id = static_cast<int>(e->as_int(1));
-        }
-        if (const auto* p = parsed_root.find("pad_token_id"); p && p->is_number()) {
-            c.pad_token_id = static_cast<int>(p->as_int(2));
-        }
-    }
-
-    // Support both HF nested `text_config` and flat `inference/config.json` / `.spkw` config.
+void parse_text_config_fields(const std::string& text_json, ModelConfig& c) {
     read_int(text_json, "vocab_size", c.vocab_size);
     read_int(text_json, "hidden_size", c.hidden_size);
     read_int(text_json, "dim", c.hidden_size);
@@ -239,8 +189,9 @@ ModelConfig ModelConfig::from_json_string(const std::string& json) {
     read_int(text_json, "pad_token_id", c.pad_token_id);
     read_int(text_json, "image_token_id", c.image_token_id);
     read_int(text_json, "runtime_max_seq_len", c.runtime_max_seq_len);
+}
 
-    // Parse flat vision_* fields (e.g. from .spkw config JSON)
+void parse_vision_config_fields(const std::string& json, const std::string& vision_json, ModelConfig& c) {
     read_int(json, "vision_n_layers", c.vision_n_layers);
     read_int(json, "vision_dim", c.vision_dim);
     read_int(json, "vision_n_heads", c.vision_n_heads);
@@ -252,7 +203,6 @@ ModelConfig ModelConfig::from_json_string(const std::string& json) {
     read_int(json, "vision_min_pixels", c.vision_min_pixels);
     read_float(json, "vision_max_wh_ratio", c.vision_max_wh_ratio);
 
-    // Parse official HF nested vision_config
     if (!vision_json.empty()) {
         read_int(vision_json, "num_hidden_layers", c.vision_n_layers);
         read_int(vision_json, "hidden_size", c.vision_dim);
@@ -265,6 +215,59 @@ ModelConfig ModelConfig::from_json_string(const std::string& json) {
         read_int(vision_json, "min_pixels", c.vision_min_pixels);
         read_float(vision_json, "max_wh_ratio", c.vision_max_wh_ratio);
     }
+}
+
+}  // namespace
+
+bool ModelConfig::is_kv_source(int layer_id) const {
+    return std::find(kv_source_layer_ids.begin(), kv_source_layer_ids.end(), layer_id) != kv_source_layer_ids.end();
+}
+
+bool ModelConfig::is_index_source(int layer_id) const {
+    return std::find(index_source_layer_ids.begin(), index_source_layer_ids.end(), layer_id) != index_source_layer_ids.end();
+}
+
+int ModelConfig::engram_index_for_layer(int layer_id) const {
+    for (size_t i = 0; i < engram_layer_ids.size(); ++i) {
+        if (engram_layer_ids[i] == layer_id) return static_cast<int>(i);
+    }
+    return -1;
+}
+
+int ModelConfig::compress_ratio(int layer_id) const {
+    if (layer_id < 0 || layer_id >= static_cast<int>(compress_ratios.size())) return 0;
+    return compress_ratios[layer_id];
+}
+
+ModelConfig ModelConfig::from_json_string(const std::string& json) {
+    ModelConfig c;
+    // Extract text_config / vision_config sub-objects if present so vision_config's
+    // num_hidden_layers / hidden_size never collide with text_config!
+    std::string text_json = json;
+    std::string vision_json;
+    JsonValue parsed_root;
+    if (JsonParser::parse(json, parsed_root) && parsed_root.is_object()) {
+        if (const auto* tc = parsed_root.find("text_config"); tc && tc->is_object()) {
+            text_json = json_stringify(*tc);
+        }
+        if (const auto* vc = parsed_root.find("vision_config"); vc && vc->is_object()) {
+            vision_json = json_stringify(*vc);
+        }
+        if (const auto* itok = parsed_root.find("image_token_id"); itok && itok->is_number()) {
+            c.image_token_id = static_cast<int>(itok->as_int(129264));
+        }
+        if (const auto* b = parsed_root.find("bos_token_id"); b && b->is_number()) {
+            c.bos_token_id = static_cast<int>(b->as_int(0));
+        }
+        if (const auto* e = parsed_root.find("eos_token_id"); e && e->is_number()) {
+            c.eos_token_id = static_cast<int>(e->as_int(1));
+        }
+        if (const auto* p = parsed_root.find("pad_token_id"); p && p->is_number()) {
+            c.pad_token_id = static_cast<int>(p->as_int(2));
+        }
+    }
+    parse_text_config_fields(text_json, c);
+    parse_vision_config_fields(json, vision_json, c);
     return c;
 }
 

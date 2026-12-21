@@ -39,11 +39,12 @@ def _rel(p: Path | str) -> str:
 
 def _mod_of(rel_or_inc: str) -> str:
     p = rel_or_inc.replace("\\", "/")
+    base = os.path.basename(p)
     if p in APP_ENTRYPOINTS:
         return "app"
     if p.endswith("spkw_abi.hpp"):
         return "abi"
-    if "spkw_format." in p:
+    if any(k in p for k in ("spkw_format.", "spkw_overlay.", "spkw_internal.")):
         return "storage"
     if "kernels_elem.cuh" in p or "elem_kernels.cu" in p:
         return "kernels_elem"
@@ -77,11 +78,11 @@ def _mod_of(rel_or_inc: str) -> str:
         return "kernels"
     if "/model/" in p or p.endswith("model.hpp") or p.endswith("vision.hpp"):
         return "model"
-    if any(p.endswith(k) for k in ("tokenizer.hpp", "tokenizer.cpp", "tool_parser.hpp", "tool_parser.cpp", "constrained_decoder.hpp", "constrained_decoder.cpp")):
+    if base.startswith(("tokenizer.", "tokenizer_", "tool_parser.", "constrained_decoder.", "constrained_decoder_")):
         return "tokenizer_tools"
     if p.endswith("cluster_control.hpp") or p.endswith("cluster_control.cpp"):
         return "cluster_control"
-    if p.endswith("server.hpp") or "http_codec." in p or "http_server." in p:
+    if p.endswith("server.hpp") or base.startswith(("http_codec.", "http_server.", "http_server_")):
         return "http_server"
     if "/quantizer/" in p:
         return "quantizer"
@@ -732,7 +733,12 @@ def gate10_l2_encapsulation_and_coverage() -> list[str]:
                     continue
                 parts = resolved.split("/")
                 # engine/src/<submod>/<header> has >= 4 segments; top-level app helpers like engine/src/bench_runner.hpp have 3.
-                if len(parts) >= 4:
+                if resolved == "engine/src/spkw_internal.hpp" and not rel.startswith("engine/src/spkw_"):
+                    errors.append(
+                        f"{rel}:{lineno}: cross-module leak of private storage header `{resolved}` "
+                        f"(only `engine/src/spkw_*` may include it)"
+                    )
+                elif len(parts) >= 4:
                     owner_prefix = f"engine/src/{parts[2]}/"
                     if not rel.startswith(owner_prefix):
                         errors.append(

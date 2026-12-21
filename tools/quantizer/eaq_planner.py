@@ -50,6 +50,25 @@ class EAQPlan:
         )
 
 
+@dataclass
+class _ModelBudgetDims:
+    vocab_size: int
+    n_layers: int
+    hidden: int
+    inter: int
+    n_experts: int
+    n_mtp: int
+    mtp_experts: int
+    params_per_expert: int
+    engram_nvme_gib: float
+    mtp_expert_bytes: int
+    mtp_gib: float
+    layer_scale: float
+    layer_dense_gib: float
+    dense_etc_gib: float
+    header_and_table_gib: float
+
+
 def _mxfp4_expert_aligned_bytes(hidden: int, inter: int) -> int:
     """Exact 4096B-aligned .spkw bytes for one 3-matrix (w1, w2, w3) MXFP4_UE8M0 expert."""
     w13_data = align4k(inter * ((hidden + 1) // 2))
@@ -85,13 +104,7 @@ def _exl3_expert_aligned_bytes_tp2_rank(hidden: int, inter: int, bpw_x100: int) 
     return (_exl3_expert_aligned_bytes_ep(hidden, inter, bpw_x100) + 1) // 2
 
 
-def plan_1214_budget(
-    config: dict[str, Any],
-    mode: str = "exl3-2x",
-    target_bpw: float = 2.85,
-    max_per_rank_gib: float = 103.0,
-    has_expert_sensitivity: bool = False,
-) -> EAQPlan:
+def _extract_budget_dims(config: dict[str, Any]) -> _ModelBudgetDims:
     tc = config.get("text_config", config)
     vocab_size = int(tc.get("vocab_size", 129280))
     n_layers = int(tc.get("num_hidden_layers", 40))
@@ -105,136 +118,162 @@ def plan_1214_budget(
 
     params_per_expert = 3 * hidden * inter
     engram_nvme_gib = sum(int(r) * (engram_dim + engram_dim // 32) for r in engram_rows) / (1024**3)
-
     mtp_expert_bytes = _mxfp4_expert_aligned_bytes(hidden, inter)
-    mtp_total_bytes = n_mtp * mtp_experts * mtp_expert_bytes
-    mtp_gib = mtp_total_bytes / (1024**3)
+    mtp_gib = (n_mtp * mtp_experts * mtp_expert_bytes) / (1024**3)
 
-    # Explicit BF16 embed + head (2 * vocab_size * hidden * 2 bytes) + per-layer dense backbone
-    embed_head_total_bytes = 2 * align4k(vocab_size * hidden * 2)
-    embed_head_total_gib = embed_head_total_bytes / (1024**3)
+    embed_head_total_gib = (2 * align4k(vocab_size * hidden * 2)) / (1024**3)
     layer_scale = ((n_layers + n_mtp) / 43.0) * ((hidden / 5120.0) ** 2) if (n_layers + n_mtp) > 0 else 0.0
-    # Dense Attention + Shared Experts + Compressor + Indexer + Vision + Norms/mHC (8.00 GiB across 40+3 layers)
     layer_dense_gib = 8.00 * layer_scale
     dense_etc_gib = embed_head_total_gib + layer_dense_gib
 
     n_entries_upper = n_layers * n_experts * 3 + n_mtp * mtp_experts * 3 + (n_layers + n_mtp) * 32 + 64
     header_and_table_gib = (align4k(4096) + align4k(n_entries_upper * 176)) / (1024**3)
+    return _ModelBudgetDims(
+        vocab_size=vocab_size,
+        n_layers=n_layers,
+        hidden=hidden,
+        inter=inter,
+        n_experts=n_experts,
+        n_mtp=n_mtp,
+        mtp_experts=mtp_experts,
+        params_per_expert=params_per_expert,
+        engram_nvme_gib=engram_nvme_gib,
+        mtp_expert_bytes=mtp_expert_bytes,
+        mtp_gib=mtp_gib,
+        layer_scale=layer_scale,
+        layer_dense_gib=layer_dense_gib,
+        dense_etc_gib=dense_etc_gib,
+        header_and_table_gib=header_and_table_gib,
+    )
 
-    if mode in ("native-3x", "native-3x-tp3"):
-        world_size = 3
-        layers: list[LayerBitPlan] = []
-        total_moe_bytes = 0
-        rank_moe_bytes = 0
-        r0_experts = (n_experts + world_size - 1) // world_size
-        tp3_inter = (inter + world_size - 1) // world_size
-        tp3_expert_rank_bytes = _mxfp4_expert_aligned_bytes(hidden, tp3_inter)
 
-        for lid in range(n_layers):
-            layer_b = n_experts * mtp_expert_bytes
-            total_moe_bytes += layer_b
-            if mode == "native-3x-tp3":
-                rank_moe_bytes += n_experts * tp3_expert_rank_bytes
-            else:
-                rank_moe_bytes += r0_experts * mtp_expert_bytes
-            layers.append(LayerBitPlan(lid, 425, 425, n_experts, layer_b / (1024**3)))
+def _plan_native_3x_budget(dims: _ModelBudgetDims, mode: str, max_per_rank_gib: float) -> EAQPlan:
+    world_size = 3
+    layers: list[LayerBitPlan] = []
+    total_moe_bytes = 0
+    rank_moe_bytes = 0
+    r0_experts = (dims.n_experts + world_size - 1) // world_size
+    tp3_inter = (dims.inter + world_size - 1) // world_size
+    tp3_expert_rank_bytes = _mxfp4_expert_aligned_bytes(dims.hidden, tp3_inter)
 
+    for lid in range(dims.n_layers):
+        layer_b = dims.n_experts * dims.mtp_expert_bytes
+        total_moe_bytes += layer_b
         if mode == "native-3x-tp3":
-            rank_mtp_bytes = n_mtp * mtp_experts * tp3_expert_rank_bytes
+            rank_moe_bytes += dims.n_experts * tp3_expert_rank_bytes
         else:
-            r0_mtp_experts = (mtp_experts + world_size - 1) // world_size
-            rank_mtp_bytes = n_mtp * r0_mtp_experts * mtp_expert_bytes
+            rank_moe_bytes += r0_experts * dims.mtp_expert_bytes
+        layers.append(LayerBitPlan(lid, 425, 425, dims.n_experts, layer_b / (1024**3)))
 
-        embed_head_rank_gib = (2 * align4k(((vocab_size + world_size - 1) // world_size) * hidden * 2)) / (1024**3)
-        routed_gib = total_moe_bytes / (1024**3)
-        total_gib = routed_gib + mtp_gib + dense_etc_gib
-        per_rank = (
-            (rank_moe_bytes + rank_mtp_bytes) / (1024**3)
-            + embed_head_rank_gib
-            + (layer_dense_gib / 3.0)
-            + (3.0 * layer_scale)
-            + header_and_table_gib
-        )
-        if per_rank > max_per_rank_gib:
-            raise ValueError(
-                f"Mode {mode} requires {per_rank:.2f} GiB/rank, exceeding max_per_rank_gib={max_per_rank_gib:.2f} GiB"
-            )
-        return EAQPlan(
-            mode=mode,
-            world_size=world_size,
-            target_avg_bpw=4.25,
-            actual_avg_bpw=4.25,
-            routed_moe_gib=routed_gib,
-            mtp_gib=mtp_gib,
-            dense_etc_gib=dense_etc_gib,
-            total_backbone_gib=total_gib,
-            per_rank_gib=per_rank,
-            max_per_rank_gib=max_per_rank_gib,
-            engram_nvme_gib=engram_nvme_gib,
-            layers=layers,
-        )
+    if mode == "native-3x-tp3":
+        rank_mtp_bytes = dims.n_mtp * dims.mtp_experts * tp3_expert_rank_bytes
+    else:
+        r0_mtp_experts = (dims.mtp_experts + world_size - 1) // world_size
+        rank_mtp_bytes = dims.n_mtp * r0_mtp_experts * dims.mtp_expert_bytes
 
-    # 2x DGX Spark EXL3/QTIP EAQ sensitivity schedule (strictly 2.50..4.00 bpw):
-    # Sensitive boundary layers (first 4 Encoder L0..L3, CED bridge L19..L20, final 4 Decoder L36..L39)
-    # receive higher bitwidths (3.00-3.50 bpw) while mid layers use uniform 2.50-2.75+ bpw by default.
+    embed_head_rank_gib = (
+        2 * align4k(((dims.vocab_size + world_size - 1) // world_size) * dims.hidden * 2)
+    ) / (1024**3)
+    routed_gib = total_moe_bytes / (1024**3)
+    total_gib = routed_gib + dims.mtp_gib + dims.dense_etc_gib
+    per_rank = (
+        (rank_moe_bytes + rank_mtp_bytes) / (1024**3)
+        + embed_head_rank_gib
+        + (dims.layer_dense_gib / 3.0)
+        + (3.0 * dims.layer_scale)
+        + dims.header_and_table_gib
+    )
+    if per_rank > max_per_rank_gib:
+        raise ValueError(
+            f"Mode {mode} requires {per_rank:.2f} GiB/rank, exceeding max_per_rank_gib={max_per_rank_gib:.2f} GiB"
+        )
+    return EAQPlan(
+        mode=mode,
+        world_size=world_size,
+        target_avg_bpw=4.25,
+        actual_avg_bpw=4.25,
+        routed_moe_gib=routed_gib,
+        mtp_gib=dims.mtp_gib,
+        dense_etc_gib=dims.dense_etc_gib,
+        total_backbone_gib=total_gib,
+        per_rank_gib=per_rank,
+        max_per_rank_gib=max_per_rank_gib,
+        engram_nvme_gib=dims.engram_nvme_gib,
+        layers=layers,
+    )
+
+
+def _eval_exl3_2x_candidate(
+    dims: _ModelBudgetDims,
+    rank_mtp_gib: float,
+    embed_head_rank_gib: float,
+    mid_bpw: int,
+    edge_bpw: int,
+    hot_bpw: int,
+    hot_frac: float,
+) -> tuple[list[LayerBitPlan], float, float, float]:
+    assert 250 <= mid_bpw <= 400 and 250 <= edge_bpw <= 400 and 250 <= hot_bpw <= 400
+    plan_layers: list[LayerBitPlan] = []
+    tot_moe_bytes = 0
+    tot_rank_moe_bytes = 0
+    tot_params = max(1, dims.n_layers * dims.n_experts * dims.params_per_expert)
+    r0_tot = (dims.n_experts + 1) // 2
+
+    for lid in range(dims.n_layers):
+        is_edge = (lid < 4) or (lid >= dims.n_layers - 4) or (lid in (19, 20))
+        base_b = edge_bpw if is_edge else mid_bpw
+        n_hot = int(round(dims.n_experts * hot_frac))
+        n_cold = dims.n_experts - n_hot
+
+        hot_ep_b = _exl3_expert_aligned_bytes_ep(dims.hidden, dims.inter, hot_bpw)
+        cold_ep_b = _exl3_expert_aligned_bytes_ep(dims.hidden, dims.inter, base_b)
+        layer_bytes = n_hot * hot_ep_b + n_cold * cold_ep_b
+        tot_moe_bytes += layer_bytes
+
+        r0_hot = min(r0_tot, (n_hot + 1) // 2)
+        r0_cold = r0_tot - r0_hot
+        rank_ep_b = r0_hot * hot_ep_b + r0_cold * cold_ep_b
+        rank_tp_b = (
+            n_hot * _exl3_expert_aligned_bytes_tp2_rank(dims.hidden, dims.inter, hot_bpw)
+            + n_cold * _exl3_expert_aligned_bytes_tp2_rank(dims.hidden, dims.inter, base_b)
+        )
+        tot_rank_moe_bytes += max(rank_ep_b, rank_tp_b)
+        plan_layers.append(LayerBitPlan(lid, base_b, hot_bpw, n_hot, layer_bytes / (1024**3)))
+
+    moe_gib_val = tot_moe_bytes / (1024**3)
+    avg_bpw_val = (
+        (tot_moe_bytes * 8.0) / tot_params
+        if dims.n_layers > 0 and dims.n_experts > 0
+        else float(mid_bpw) / 100.0
+    )
+    per_rank_val = (
+        (tot_rank_moe_bytes / (1024**3))
+        + rank_mtp_gib
+        + embed_head_rank_gib
+        + (dims.layer_dense_gib / 2.0)
+        + (2.5 * dims.layer_scale)
+        + dims.header_and_table_gib
+    )
+    return plan_layers, moe_gib_val, avg_bpw_val, per_rank_val
+
+
+def _plan_exl3_2x_budget(
+    dims: _ModelBudgetDims,
+    mode: str,
+    target_bpw: float,
+    max_per_rank_gib: float,
+    has_expert_sensitivity: bool,
+) -> EAQPlan:
     world_size = 2
-    embed_head_rank_gib = (2 * align4k(((vocab_size + 1) // 2) * hidden * 2)) / (1024**3)
-    r0_mtp_ep_bytes = n_mtp * ((mtp_experts + 1) // 2) * mtp_expert_bytes
+    embed_head_rank_gib = (2 * align4k(((dims.vocab_size + 1) // 2) * dims.hidden * 2)) / (1024**3)
+    r0_mtp_ep_bytes = dims.n_mtp * ((dims.mtp_experts + 1) // 2) * dims.mtp_expert_bytes
     tp2_mtp_bytes = (
-        n_mtp * mtp_experts * _mxfp4_expert_aligned_bytes(hidden, inter // 2)
-        if (inter >= 64 and inter % 64 == 0)
+        dims.n_mtp * dims.mtp_experts * _mxfp4_expert_aligned_bytes(dims.hidden, dims.inter // 2)
+        if (dims.inter >= 64 and dims.inter % 64 == 0)
         else r0_mtp_ep_bytes
     )
     rank_mtp_gib = max(r0_mtp_ep_bytes, tp2_mtp_bytes) / (1024**3)
 
-    def build_layers(
-        mid_bpw: int,
-        edge_bpw: int,
-        hot_bpw: int,
-        hot_frac: float,
-    ) -> tuple[list[LayerBitPlan], float, float, float]:
-        assert 250 <= mid_bpw <= 400 and 250 <= edge_bpw <= 400 and 250 <= hot_bpw <= 400
-        plan_layers: list[LayerBitPlan] = []
-        tot_moe_bytes = 0
-        tot_rank_moe_bytes = 0
-        tot_params = max(1, n_layers * n_experts * params_per_expert)
-        r0_tot = (n_experts + 1) // 2
-
-        for lid in range(n_layers):
-            is_edge = (lid < 4) or (lid >= n_layers - 4) or (lid in (19, 20))
-            base_b = edge_bpw if is_edge else mid_bpw
-            n_hot = int(round(n_experts * hot_frac))
-            n_cold = n_experts - n_hot
-
-            hot_ep_b = _exl3_expert_aligned_bytes_ep(hidden, inter, hot_bpw)
-            cold_ep_b = _exl3_expert_aligned_bytes_ep(hidden, inter, base_b)
-            layer_bytes = n_hot * hot_ep_b + n_cold * cold_ep_b
-            tot_moe_bytes += layer_bytes
-
-            # Even distribution of hot experts across each rank's EP shard + TP=2 repack upper bound
-            r0_hot = min(r0_tot, (n_hot + 1) // 2)
-            r0_cold = r0_tot - r0_hot
-            rank_ep_b = r0_hot * hot_ep_b + r0_cold * cold_ep_b
-            rank_tp_b = (
-                n_hot * _exl3_expert_aligned_bytes_tp2_rank(hidden, inter, hot_bpw)
-                + n_cold * _exl3_expert_aligned_bytes_tp2_rank(hidden, inter, base_b)
-            )
-            tot_rank_moe_bytes += max(rank_ep_b, rank_tp_b)
-            plan_layers.append(LayerBitPlan(lid, base_b, hot_bpw, n_hot, layer_bytes / (1024**3)))
-
-        moe_gib_val = tot_moe_bytes / (1024**3)
-        avg_bpw_val = (tot_moe_bytes * 8.0) / tot_params if n_layers > 0 and n_experts > 0 else float(mid_bpw) / 100.0
-        per_rank_val = (
-            (tot_rank_moe_bytes / (1024**3))
-            + rank_mtp_gib
-            + embed_head_rank_gib
-            + (layer_dense_gib / 2.0)
-            + (2.5 * layer_scale)
-            + header_and_table_gib
-        )
-        return plan_layers, moe_gib_val, avg_bpw_val, per_rank_val
-
-    # Prefer per-layer uniform bitwidths (hot_frac = 0.0) by default; all bitwidths strictly in [250, 400]
     candidates: list[tuple[int, int, int, float]] = [
         (400, 400, 400, 0.0),
         (350, 400, 400, 0.0),
@@ -263,11 +302,12 @@ def plan_1214_budget(
     min_observed_per_rank = float("inf")
 
     for mid_b, edge_b, hot_b, hf in candidates:
-        layers, moe_gib, avg_b, per_rank = build_layers(mid_b, edge_b, hot_b, hf)
+        layers, moe_gib, avg_b, per_rank = _eval_exl3_2x_candidate(
+            dims, rank_mtp_gib, embed_head_rank_gib, mid_b, edge_b, hot_b, hf
+        )
         min_observed_per_rank = min(min_observed_per_rank, per_rank)
         if per_rank <= max_per_rank_gib:
-            tot_gib = moe_gib + mtp_gib + dense_etc_gib
-            # Closest to target_bpw, preferring uniform per-layer (hf == 0.0) and edge-boosted schedules on ties
+            tot_gib = moe_gib + dims.mtp_gib + dims.dense_etc_gib
             score = (
                 round(abs(avg_b - target_bpw), 6),
                 0 if hf == 0.0 else 1,
@@ -290,11 +330,24 @@ def plan_1214_budget(
         target_avg_bpw=target_bpw,
         actual_avg_bpw=avg_b,
         routed_moe_gib=moe_gib,
-        mtp_gib=mtp_gib,
-        dense_etc_gib=dense_etc_gib,
+        mtp_gib=dims.mtp_gib,
+        dense_etc_gib=dims.dense_etc_gib,
         total_backbone_gib=tot_gib,
         per_rank_gib=per_rank,
         max_per_rank_gib=max_per_rank_gib,
-        engram_nvme_gib=engram_nvme_gib,
+        engram_nvme_gib=dims.engram_nvme_gib,
         layers=layers,
     )
+
+
+def plan_1214_budget(
+    config: dict[str, Any],
+    mode: str = "exl3-2x",
+    target_bpw: float = 2.85,
+    max_per_rank_gib: float = 103.0,
+    has_expert_sensitivity: bool = False,
+) -> EAQPlan:
+    dims = _extract_budget_dims(config)
+    if mode in ("native-3x", "native-3x-tp3"):
+        return _plan_native_3x_budget(dims, mode, max_per_rank_gib)
+    return _plan_exl3_2x_budget(dims, mode, target_bpw, max_per_rank_gib, has_expert_sensitivity)

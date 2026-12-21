@@ -146,12 +146,69 @@ private:
         bool operator==(const PdaState& o) const { return stack == o.stack; }
     };
 
+    struct CompileCtx;
     int compile_node(const JsonValue& node,
                      const JsonValue& root_doc,
                      int depth,
                      std::unordered_map<const JsonValue*, int>& ref_memo,
                      std::string* err);
+    int compile_ref_node(const std::string& ref_str,
+                         int cur_depth,
+                         const std::vector<const JsonValue*>& unguarded_refs,
+                         CompileCtx& ctx);
+    int compile_enum_node(const JsonValue& enum_v, CompileCtx& ctx);
+    int compile_object_node(const JsonValue& cur_node, int cur_depth, CompileCtx& ctx);
+    int compile_typed_node(const JsonValue& cur_node, const std::string& tstr, int cur_depth, CompileCtx& ctx);
+    int compile_rec(const JsonValue& cur_node,
+                    int cur_depth,
+                    const std::vector<const JsonValue*>& unguarded_refs,
+                    CompileCtx& ctx);
+    bool has_compiled_union_cycle() const;
     const JsonValue* resolve_ref(const std::string& ref, const JsonValue& root_doc) const;
+
+    static void push_unique_state(std::vector<PdaState>& out, PdaState&& ns);
+    static bool obj_all_required_seen(const SchemaNode& sn, bool is_any_obj, uint64_t mask);
+    static bool obj_has_unseen_known_prop(const SchemaNode& sn, bool is_any_obj, uint64_t mask);
+    static bool obj_closed_prefix_ok(const SchemaNode& sn, uint64_t mask, std::string_view pfx);
+    static bool obj_closed_u16_prefix_ok(const SchemaNode& sn,
+                                         uint64_t mask,
+                                         std::string_view pfx,
+                                         uint16_t acc,
+                                         int nibbles,
+                                         bool is_low_surr,
+                                         uint16_t high_ten);
+
+    void step_state_impl(const PdaState& cur_st, uint8_t ch, void* uvis_ptr, std::vector<PdaState>& out) const;
+    void start_value_kind(const PdaState& cur_st, NodeKind k, int nid, uint8_t ch, std::vector<PdaState>& out) const;
+    void step_value_frame(const PdaState& cur_st, uint8_t ch, void* uvis_ptr, std::vector<PdaState>& out) const;
+    void step_literal_frame(const PdaState& cur_st, uint8_t ch, std::vector<PdaState>& out) const;
+    void step_string_enum_frame(const PdaState& cur_st,
+                                const SchemaNode& sn,
+                                uint8_t ch,
+                                std::vector<PdaState>& out) const;
+    void step_string_escape_frame(const PdaState& cur_st,
+                                  const SchemaNode& sn,
+                                  uint8_t ch,
+                                  std::vector<PdaState>& out) const;
+    void step_string_frame(const PdaState& cur_st, uint8_t ch, std::vector<PdaState>& out) const;
+    void step_number_frame(const PdaState& cur_st, uint8_t ch, std::vector<PdaState>& out) const;
+    void step_array_frame(const PdaState& cur_st, uint8_t ch, std::vector<PdaState>& out) const;
+    void step_object_in_key(const PdaState& cur_st,
+                            const SchemaNode& sn,
+                            size_t max_key_bytes,
+                            uint8_t ch,
+                            std::vector<PdaState>& out) const;
+    void step_object_key_escape(const PdaState& cur_st,
+                                const SchemaNode& sn,
+                                size_t max_key_bytes,
+                                uint8_t ch,
+                                std::vector<PdaState>& out) const;
+    void step_object_key_low_surr(const PdaState& cur_st,
+                                  const SchemaNode& sn,
+                                  size_t max_key_bytes,
+                                  uint8_t ch,
+                                  std::vector<PdaState>& out) const;
+    void step_object_frame(const PdaState& cur_st, uint8_t ch, std::vector<PdaState>& out) const;
 
     void step_byte_state(const PdaState& st, uint8_t b, std::vector<PdaState>& out) const;
     bool step_bytes_all(const std::vector<PdaState>& cur, std::string_view bytes, std::vector<PdaState>& next) const;

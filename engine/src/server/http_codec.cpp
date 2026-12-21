@@ -12,6 +12,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdlib>
+#include <functional>
 #include <sstream>
 
 namespace spark {
@@ -100,22 +101,30 @@ void send_openai_error(int fd,
     send_http_response(fd, status, "application/json", oss.str());
 }
 
-bool read_http_request(int fd, HttpRequest& out, std::string& err_status, std::string& err_msg) {
-    struct timeval rtv{};
-    rtv.tv_sec = kClientRecvTimeoutSec;
-    struct timeval stv{};
-    stv.tv_sec = kClientSendTimeoutSec;
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof(rtv));
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof(stv));
+namespace {
 
-    std::string raw;
+using SteadyClock = std::chrono::steady_clock;
+
+struct ParsedHeaderMeta {
+    bool has_cl = false;
+    size_t content_length = 0;
+    bool has_te = false;
+    bool is_chunked = false;
+    bool expect_100 = false;
+};
+
+bool recv_http_header_block(int fd,
+                            SteadyClock::time_point req_deadline,
+                            std::string& raw,
+                            size_t& hdr_end,
+                            std::string& err_status,
+                            std::string& err_msg) {
+    raw.clear();
     raw.reserve(4096);
-    size_t hdr_end = std::string::npos;
+    hdr_end = std::string::npos;
     char tmp[8192];
-    const auto req_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
-
     while (hdr_end == std::string::npos) {
-        if (std::chrono::steady_clock::now() > req_deadline) {
+        if (SteadyClock::now() > req_deadline) {
             err_status = "408 Request Timeout";
             err_msg = "Total HTTP header read deadline exceeded";
             return false;
@@ -150,8 +159,14 @@ bool read_http_request(int fd, HttpRequest& out, std::string& err_status, std::s
         err_msg = "HTTP headers exceed 64 KiB limit";
         return false;
     }
+    return true;
+}
 
-    size_t first_crlf = raw.find("\r\n");
+bool parse_http_request_line(const std::string& raw,
+                             size_t first_crlf,
+                             HttpRequest& out,
+                             std::string& err_status,
+                             std::string& err_msg) {
     std::string req_line = raw.substr(0, first_crlf);
     if (req_line.find('\n') != std::string::npos || req_line.find('\r') != std::string::npos) {
         err_status = "400 Bad Request";
@@ -175,13 +190,51 @@ bool read_http_request(int fd, HttpRequest& out, std::string& err_status, std::s
     }
     auto qpos = target.find('?');
     out.path = (qpos != std::string::npos) ? target.substr(0, qpos) : target;
+    return true;
+}
 
-    bool has_cl = false;
-    size_t content_length = 0;
-    bool has_te = false;
-    bool is_chunked = false;
-    bool expect_100 = false;
+bool parse_content_length_value(const std::string& val,
+                                bool& has_cl,
+                                size_t& content_length,
+                                std::string& err_status,
+                                std::string& err_msg) {
+    if (val.empty()) {
+        err_status = "400 Bad Request";
+        err_msg = "Empty Content-Length header";
+        return false;
+    }
+    for (char c : val) {
+        if (c < '0' || c > '9') {
+            err_status = "400 Bad Request";
+            err_msg = "Invalid Content-Length header";
+            return false;
+        }
+    }
+    unsigned long long parsed_cl = 0;
+    try {
+        parsed_cl = std::stoull(val);
+    } catch (...) {
+        err_status = "400 Bad Request";
+        err_msg = "Content-Length overflow";
+        return false;
+    }
+    if (has_cl && static_cast<size_t>(parsed_cl) != content_length) {
+        err_status = "400 Bad Request";
+        err_msg = "Conflicting duplicate Content-Length headers";
+        return false;
+    }
+    has_cl = true;
+    content_length = static_cast<size_t>(parsed_cl);
+    return true;
+}
 
+bool parse_http_header_fields(const std::string& raw,
+                              size_t first_crlf,
+                              size_t hdr_end,
+                              HttpRequest& out,
+                              ParsedHeaderMeta& meta,
+                              std::string& err_status,
+                              std::string& err_msg) {
     size_t pos = first_crlf + 2;
     while (pos < hdr_end) {
         size_t nl = raw.find("\r\n", pos);
@@ -212,67 +265,248 @@ bool read_http_request(int fd, HttpRequest& out, std::string& err_status, std::s
         std::string key = to_lower_ascii(raw_key);
         std::string val = trim_ascii(line.substr(col + 1));
         if (key == "content-length") {
-            if (val.empty()) {
-                err_status = "400 Bad Request";
-                err_msg = "Empty Content-Length header";
+            if (!parse_content_length_value(val, meta.has_cl, meta.content_length, err_status, err_msg)) {
                 return false;
             }
-            for (char c : val) {
-                if (c < '0' || c > '9') {
-                    err_status = "400 Bad Request";
-                    err_msg = "Invalid Content-Length header";
-                    return false;
-                }
-            }
-            unsigned long long parsed_cl = 0;
-            try {
-                parsed_cl = std::stoull(val);
-            } catch (...) {
-                err_status = "400 Bad Request";
-                err_msg = "Content-Length overflow";
-                return false;
-            }
-            if (has_cl && static_cast<size_t>(parsed_cl) != content_length) {
-                err_status = "400 Bad Request";
-                err_msg = "Conflicting duplicate Content-Length headers";
-                return false;
-            }
-            has_cl = true;
-            content_length = static_cast<size_t>(parsed_cl);
         } else if (key == "transfer-encoding") {
-            if (has_te) {
+            if (meta.has_te) {
                 err_status = "400 Bad Request";
                 err_msg = "Duplicate Transfer-Encoding headers are not supported";
                 return false;
             }
-            has_te = true;
-            if (to_lower_ascii(val) == "chunked") {
-                is_chunked = true;
-            }
-        } else if (key == "expect") {
-            if (to_lower_ascii(val) == "100-continue") {
-                expect_100 = true;
-            }
+            meta.has_te = true;
+            if (to_lower_ascii(val) == "chunked") meta.is_chunked = true;
+        } else if (key == "expect" && to_lower_ascii(val) == "100-continue") {
+            meta.expect_100 = true;
         }
         out.headers[key] = val;
     }
 
-    if (has_cl && has_te) {
+    if (meta.has_cl && meta.has_te) {
         err_status = "400 Bad Request";
         err_msg = "Request must not specify both Content-Length and Transfer-Encoding";
         return false;
     }
-    if (has_te && !is_chunked) {
+    if (meta.has_te && !meta.is_chunked) {
         err_status = "501 Not Implemented";
         err_msg = "Only chunked Transfer-Encoding is supported";
         return false;
     }
-    if (has_cl && content_length > kMaxHttpBodyBytes) {
+    if (meta.has_cl && meta.content_length > kMaxHttpBodyBytes) {
         err_status = "413 Payload Too Large";
         err_msg = "Request body exceeds 32 MiB limit";
         return false;
     }
-    if (expect_100) {
+    return true;
+}
+
+bool consume_chunked_trailers(const std::string& buf,
+                              size_t& cursor,
+                              const std::function<void()>& compact_if_needed,
+                              const std::function<bool(size_t)>& ensure_bytes,
+                              std::string& err_status,
+                              std::string& err_msg) {
+    // RFC 9112 §7.1: consume optional trailer fields up to the terminating empty line "\r\n".
+    size_t trailer_bytes = 0;
+    while (true) {
+        compact_if_needed();
+        size_t tcrlf = buf.find("\r\n", cursor);
+        while (tcrlf == std::string::npos) {
+            if (trailer_bytes + (buf.size() - cursor) > kMaxHttpHeaderBytes) {
+                err_status = "431 Request Header Fields Too Large";
+                err_msg = "HTTP chunked trailer exceeds 64 KiB limit";
+                return false;
+            }
+            if (!ensure_bytes((buf.size() - cursor) + 1)) return false;
+            tcrlf = buf.find("\r\n", cursor);
+        }
+        const size_t line_len = tcrlf - cursor;
+        if (line_len == 0) {
+            cursor = tcrlf + 2;
+            return true;
+        }
+        trailer_bytes += line_len + 2;
+        if (trailer_bytes > kMaxHttpHeaderBytes) {
+            err_status = "431 Request Header Fields Too Large";
+            err_msg = "HTTP chunked trailer exceeds 64 KiB limit";
+            return false;
+        }
+        std::string_view tline(buf.data() + cursor, line_len);
+        size_t tcol = tline.find(':');
+        if (tline.find('\r') != std::string_view::npos ||
+            tline.find('\n') != std::string_view::npos ||
+            tcol == std::string_view::npos || tcol == 0) {
+            err_status = "400 Bad Request";
+            err_msg = "Malformed HTTP chunked trailer line";
+            return false;
+        }
+        cursor = tcrlf + 2;
+    }
+}
+
+bool read_chunked_http_body(int fd,
+                            SteadyClock::time_point req_deadline,
+                            std::string leftover,
+                            HttpRequest& out,
+                            std::string& err_status,
+                            std::string& err_msg) {
+    std::string buf = std::move(leftover);
+    size_t cursor = 0;
+    char tmp[8192];
+    auto compact_if_needed = [&]() {
+        if (cursor > 65536 && cursor * 2 >= buf.size()) {
+            buf.erase(0, cursor);
+            cursor = 0;
+        }
+    };
+    auto ensure_bytes = [&](size_t needed_from_cursor) -> bool {
+        while (buf.size() - cursor < needed_from_cursor) {
+            if (SteadyClock::now() > req_deadline) {
+                err_status = "408 Request Timeout";
+                err_msg = "Total chunked body read deadline exceeded";
+                return false;
+            }
+            ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                err_status = (errno == EAGAIN || errno == EWOULDBLOCK) ? "408 Request Timeout" : "400 Bad Request";
+                err_msg = "Failed reading chunked request body";
+                return false;
+            }
+            if (n == 0) {
+                err_status = "400 Bad Request";
+                err_msg = "Unexpected EOF in chunked request body";
+                return false;
+            }
+            buf.append(tmp, static_cast<size_t>(n));
+        }
+        return true;
+    };
+
+    while (true) {
+        compact_if_needed();
+        size_t crlf = buf.find("\r\n", cursor);
+        while (crlf == std::string::npos) {
+            if (buf.size() - cursor > 1024) {
+                err_status = "400 Bad Request";
+                err_msg = "Malformed chunk header";
+                return false;
+            }
+            if (!ensure_bytes((buf.size() - cursor) + 1)) return false;
+            crlf = buf.find("\r\n", cursor);
+        }
+        std::string sz_line = buf.substr(cursor, crlf - cursor);
+        auto semi = sz_line.find(';');
+        if (semi != std::string::npos) sz_line.resize(semi);
+        sz_line = trim_ascii(sz_line);
+        if (sz_line.empty()) {
+            err_status = "400 Bad Request";
+            err_msg = "Empty chunk size";
+            return false;
+        }
+        for (char hc : sz_line) {
+            bool is_hex = (hc >= '0' && hc <= '9') || (hc >= 'a' && hc <= 'f') || (hc >= 'A' && hc <= 'F');
+            if (!is_hex) {
+                err_status = "400 Bad Request";
+                err_msg = "Invalid hex chunk size";
+                return false;
+            }
+        }
+        errno = 0;
+        char* ep = nullptr;
+        unsigned long long chunk_sz = std::strtoull(sz_line.c_str(), &ep, 16);
+        if (errno == ERANGE || ep == sz_line.c_str() || *ep != '\0') {
+            err_status = "400 Bad Request";
+            err_msg = "Invalid hex chunk size";
+            return false;
+        }
+        cursor = crlf + 2;
+        if (chunk_sz == 0) {
+            return consume_chunked_trailers(buf, cursor, compact_if_needed, ensure_bytes, err_status, err_msg);
+        }
+        if (chunk_sz > kMaxHttpBodyBytes || out.body.size() > kMaxHttpBodyBytes - chunk_sz) {
+            err_status = "413 Payload Too Large";
+            err_msg = "Decoded chunked body exceeds 32 MiB limit";
+            return false;
+        }
+        if (!ensure_bytes(static_cast<size_t>(chunk_sz) + 2)) return false;
+        if (buf[cursor + static_cast<size_t>(chunk_sz)] != '\r' ||
+            buf[cursor + static_cast<size_t>(chunk_sz) + 1] != '\n') {
+            err_status = "400 Bad Request";
+            err_msg = "Missing CRLF after chunk payload";
+            return false;
+        }
+        out.body.append(buf.data() + cursor, static_cast<size_t>(chunk_sz));
+        cursor += static_cast<size_t>(chunk_sz) + 2;
+    }
+}
+
+bool read_content_length_body(int fd,
+                              SteadyClock::time_point req_deadline,
+                              size_t content_length,
+                              std::string leftover,
+                              HttpRequest& out,
+                              std::string& err_status,
+                              std::string& err_msg) {
+    out.body = std::move(leftover);
+    if (out.body.size() < content_length) {
+        char tmp[8192];
+        out.body.reserve(content_length);
+        while (out.body.size() < content_length) {
+            if (SteadyClock::now() > req_deadline) {
+                err_status = "408 Request Timeout";
+                err_msg = "Total HTTP body read deadline exceeded";
+                return false;
+            }
+            size_t want = std::min(sizeof(tmp), content_length - out.body.size());
+            ssize_t n = ::recv(fd, tmp, want, 0);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                err_status = (errno == EAGAIN || errno == EWOULDBLOCK) ? "408 Request Timeout" : "400 Bad Request";
+                err_msg = "Timed out or failed reading HTTP request body";
+                return false;
+            }
+            if (n == 0) {
+                err_status = "400 Bad Request";
+                err_msg = "Truncated HTTP request body";
+                return false;
+            }
+            out.body.append(tmp, static_cast<size_t>(n));
+        }
+    } else if (out.body.size() > content_length) {
+        out.body.resize(content_length);
+    }
+    return true;
+}
+
+}  // namespace
+
+bool read_http_request(int fd, HttpRequest& out, std::string& err_status, std::string& err_msg) {
+    struct timeval rtv{};
+    rtv.tv_sec = kClientRecvTimeoutSec;
+    struct timeval stv{};
+    stv.tv_sec = kClientSendTimeoutSec;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof(rtv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof(stv));
+
+    const auto req_deadline = SteadyClock::now() + std::chrono::seconds(30);
+    std::string raw;
+    size_t hdr_end = std::string::npos;
+    if (!recv_http_header_block(fd, req_deadline, raw, hdr_end, err_status, err_msg)) {
+        return false;
+    }
+
+    size_t first_crlf = raw.find("\r\n");
+    if (!parse_http_request_line(raw, first_crlf, out, err_status, err_msg)) {
+        return false;
+    }
+
+    ParsedHeaderMeta meta;
+    if (!parse_http_header_fields(raw, first_crlf, hdr_end, out, meta, err_status, err_msg)) {
+        return false;
+    }
+
+    if (meta.expect_100) {
         static const char k100[] = "HTTP/1.1 100 Continue\r\n\r\n";
         if (!send_all_fd(fd, k100, sizeof(k100) - 1)) {
             err_status = "400 Bad Request";
@@ -282,161 +516,11 @@ bool read_http_request(int fd, HttpRequest& out, std::string& err_status, std::s
     }
 
     std::string leftover = raw.substr(hdr_end + 4);
-    if (is_chunked) {
-        std::string buf = std::move(leftover);
-        size_t cursor = 0;
-        auto compact_if_needed = [&]() {
-            if (cursor > 65536 && cursor * 2 >= buf.size()) {
-                buf.erase(0, cursor);
-                cursor = 0;
-            }
-        };
-        auto ensure_bytes = [&](size_t needed_from_cursor) -> bool {
-            while (buf.size() - cursor < needed_from_cursor) {
-                if (std::chrono::steady_clock::now() > req_deadline) {
-                    err_status = "408 Request Timeout";
-                    err_msg = "Total chunked body read deadline exceeded";
-                    return false;
-                }
-                ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
-                if (n < 0) {
-                    if (errno == EINTR) continue;
-                    err_status = (errno == EAGAIN || errno == EWOULDBLOCK) ? "408 Request Timeout" : "400 Bad Request";
-                    err_msg = "Failed reading chunked request body";
-                    return false;
-                }
-                if (n == 0) {
-                    err_status = "400 Bad Request";
-                    err_msg = "Unexpected EOF in chunked request body";
-                    return false;
-                }
-                buf.append(tmp, static_cast<size_t>(n));
-            }
-            return true;
-        };
-        while (true) {
-            compact_if_needed();
-            size_t crlf = buf.find("\r\n", cursor);
-            while (crlf == std::string::npos) {
-                if (buf.size() - cursor > 1024) {
-                    err_status = "400 Bad Request";
-                    err_msg = "Malformed chunk header";
-                    return false;
-                }
-                if (!ensure_bytes((buf.size() - cursor) + 1)) return false;
-                crlf = buf.find("\r\n", cursor);
-            }
-            std::string sz_line = buf.substr(cursor, crlf - cursor);
-            auto semi = sz_line.find(';');
-            if (semi != std::string::npos) sz_line.resize(semi);
-            sz_line = trim_ascii(sz_line);
-            if (sz_line.empty()) {
-                err_status = "400 Bad Request";
-                err_msg = "Empty chunk size";
-                return false;
-            }
-            for (char hc : sz_line) {
-                bool is_hex = (hc >= '0' && hc <= '9') || (hc >= 'a' && hc <= 'f') || (hc >= 'A' && hc <= 'F');
-                if (!is_hex) {
-                    err_status = "400 Bad Request";
-                    err_msg = "Invalid hex chunk size";
-                    return false;
-                }
-            }
-            errno = 0;
-            char* ep = nullptr;
-            unsigned long long chunk_sz = std::strtoull(sz_line.c_str(), &ep, 16);
-            if (errno == ERANGE || ep == sz_line.c_str() || *ep != '\0') {
-                err_status = "400 Bad Request";
-                err_msg = "Invalid hex chunk size";
-                return false;
-            }
-            cursor = crlf + 2;
-            if (chunk_sz == 0) {
-                // RFC 9112 §7.1: consume optional trailer fields up to the terminating empty line "\r\n".
-                size_t trailer_bytes = 0;
-                while (true) {
-                    compact_if_needed();
-                    size_t tcrlf = buf.find("\r\n", cursor);
-                    while (tcrlf == std::string::npos) {
-                        if (trailer_bytes + (buf.size() - cursor) > kMaxHttpHeaderBytes) {
-                            err_status = "431 Request Header Fields Too Large";
-                            err_msg = "HTTP chunked trailer exceeds 64 KiB limit";
-                            return false;
-                        }
-                        if (!ensure_bytes((buf.size() - cursor) + 1)) return false;
-                        tcrlf = buf.find("\r\n", cursor);
-                    }
-                    const size_t line_len = tcrlf - cursor;
-                    if (line_len == 0) {
-                        cursor = tcrlf + 2;
-                        break;
-                    }
-                    trailer_bytes += line_len + 2;
-                    if (trailer_bytes > kMaxHttpHeaderBytes) {
-                        err_status = "431 Request Header Fields Too Large";
-                        err_msg = "HTTP chunked trailer exceeds 64 KiB limit";
-                        return false;
-                    }
-                    std::string_view tline(buf.data() + cursor, line_len);
-                    size_t tcol = tline.find(':');
-                    if (tline.find('\r') != std::string_view::npos ||
-                        tline.find('\n') != std::string_view::npos ||
-                        tcol == std::string_view::npos || tcol == 0) {
-                        err_status = "400 Bad Request";
-                        err_msg = "Malformed HTTP chunked trailer line";
-                        return false;
-                    }
-                    cursor = tcrlf + 2;
-                }
-                break;
-            }
-            if (chunk_sz > kMaxHttpBodyBytes || out.body.size() > kMaxHttpBodyBytes - chunk_sz) {
-                err_status = "413 Payload Too Large";
-                err_msg = "Decoded chunked body exceeds 32 MiB limit";
-                return false;
-            }
-            if (!ensure_bytes(static_cast<size_t>(chunk_sz) + 2)) return false;
-            if (buf[cursor + static_cast<size_t>(chunk_sz)] != '\r' ||
-                buf[cursor + static_cast<size_t>(chunk_sz) + 1] != '\n') {
-                err_status = "400 Bad Request";
-                err_msg = "Missing CRLF after chunk payload";
-                return false;
-            }
-            out.body.append(buf.data() + cursor, static_cast<size_t>(chunk_sz));
-            cursor += static_cast<size_t>(chunk_sz) + 2;
-        }
-        return true;
+    if (meta.is_chunked) {
+        return read_chunked_http_body(fd, req_deadline, std::move(leftover), out, err_status, err_msg);
     }
-
-    if (has_cl) {
-        out.body = std::move(leftover);
-        if (out.body.size() < content_length) {
-            out.body.reserve(content_length);
-            while (out.body.size() < content_length) {
-                if (std::chrono::steady_clock::now() > req_deadline) {
-                    err_status = "408 Request Timeout";
-                    err_msg = "Total HTTP body read deadline exceeded";
-                    return false;
-                }
-                size_t want = std::min(sizeof(tmp), content_length - out.body.size());
-                ssize_t n = ::recv(fd, tmp, want, 0);
-                if (n < 0) {
-                    if (errno == EINTR) continue;
-                    err_status = (errno == EAGAIN || errno == EWOULDBLOCK) ? "408 Request Timeout" : "400 Bad Request";
-                    err_msg = "Timed out or failed reading HTTP request body";
-                    return false;
-                }
-                if (n == 0) {
-                    err_status = "400 Bad Request";
-                    err_msg = "Truncated HTTP request body";
-                    return false;
-                }
-                out.body.append(tmp, static_cast<size_t>(n));
-            }
-        } else if (out.body.size() > content_length) {
-            out.body.resize(content_length);
-        }
+    if (meta.has_cl) {
+        return read_content_length_body(fd, req_deadline, meta.content_length, std::move(leftover), out, err_status, err_msg);
     }
     return true;
 }
