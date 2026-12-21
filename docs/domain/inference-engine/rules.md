@@ -2,10 +2,23 @@
 title: inference-engine 业务规则
 status: active
 owner: spark-lang
-last_reviewed: 2026-12-17
+last_reviewed: 2026-12-21
 source_of_truth: true
 applies_to:
-  - engine/**
+  - engine/include/spark/config.hpp
+  - engine/include/spark/runtime_config.hpp
+  - engine/include/spark/log.hpp
+  - engine/include/spark/json_lite.hpp
+  - engine/include/spark/radix_cache.hpp
+  - engine/include/spark/model.hpp
+  - engine/include/spark/vision.hpp
+  - engine/src/config.cpp
+  - engine/src/runtime_config.cpp
+  - engine/src/main.cpp
+  - engine/src/bench_runner.hpp
+  - engine/src/bench_runner.cpp
+  - engine/src/bench_layer.cpp
+  - engine/src/model/**
 ---
 
 # inference-engine 业务规则

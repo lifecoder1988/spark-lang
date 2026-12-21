@@ -64,9 +64,10 @@ curl -sf http://127.0.0.1:8888/metrics
 | `SPARK_MAX_CONNS` | `160` | 否 | HTTP 最大并发连接数 `[4, 4096]`（预留 `/health`/`/ready`/`/metrics` 探针余量） |
 | `SPARK_MAX_QUEUE` | `128` | 否 | 请求队列上限 `[4, 4096]` |
 | `SPARK_CTRL_TIMEOUT_SEC` | `30` | 否 | 多机 TCP 引导与控制面超时秒数（`[0, 86400]`，Worker 等待新请求保持阻塞，帧中途断连按此超时报错） |
-| `SPARK_RADIX_CACHE_MB` | `2048` | 否 | RadixAttention 前缀缓存预算（MiB，`0` 为关闭） |
+| `SPARK_RADIX_CACHE_MB` | `2048` | **是** | RadixAttention 前缀缓存预算（MiB，`0` 为关闭） |
 | `SPARK_ENGRAM_CACHE_MB` | `512` | 否 | 每张 Engram 表 Clock-LRU 行缓存预算（MiB） |
 | `SPARK_DISABLE_DECODE_GRAPH` | `0` | **是** | 设为 `1` 禁用 Decode CUDA Graph（排查图捕获问题用） |
+| `SPARK_DISABLE_PDL` | `0` | **是** | 设为 `1` 禁用 Blackwell Programmatic Dependent Launch（PDL 尾头重叠） |
 | `SPARK_DISABLE_RADIX_CACHE` | `0` | **是** | 设为 `1` 禁用 RadixAttention 前缀复用 |
 | `SPARK_ALLOW_SYNTHETIC_ENGRAM` | `0` | **是** | 仅调试用：允许生产大模型缺失 `engram_meta.bin` 时降级 |
 | `SPARK_PREFILL_CHUNK` | `4096` | **是** | Prefill 分块长度 `[64, 8192]`（Native TP=3 且全节点 `MemAvailable >= 11 GiB` 时自动升至 `8192` 单块执行） |
@@ -79,8 +80,18 @@ curl -sf http://127.0.0.1:8888/metrics
 | `SPARK_RDMA_FP32` | `0` | **是** | 设为 `1` 将 RDMA 线缆归约切回 FP32（默认 BF16） |
 | `SPARK_RDMA_DUAL_KB` | `32` | **是** | CX7 双轨条带化载荷阈值（KiB，`>= 4`） |
 | `SPARK_KEEP_FULL_ENGRAM_WKV` | `0` | **是** | 设为 `1` 禁止 2× Spark 对 `engram.wkv` 列分片 |
+| `SPARK_KEEP_FULL_ATTN` | `0` | **是** | 设为 `1` 禁止 2× Spark 在线对注意力投影张量按头分片 |
+| `SPARK_ATTN_SMALL_RANK` | `-1` | **是** | 调试小秩注意力头数上限 `[-1, 15]`（`-1` 为不限制） |
 | `SPARK_KEEP_BF16_HEAD` | `0` | **是** | 设为 `1` 保留 `head.weight` 为 BF16（禁止 2× 自动 MXFP8 转换） |
-| `SPARK_PROFILE` | `0` | 否 | 启用逐阶段 CUDA 耗时剖析输出 |
+| `SPARK_MXFP8_HEAD` | `0` | **是** | 设为 `1` 强制在线将 `head.weight` 转换为 MXFP8 块缩放格式 |
+| `SPARK_PROFILE` | `0` | 否 | 启用 Decode / 端到端逐阶段 CUDA 耗时剖析输出 |
+| `SPARK_PROFILE_PREFILL` | `0` | 否 | 启用 Prefill 阶段逐子算子 CUDA 耗时剖析输出 |
+| `SPARK_SKIP_SINGLE_BENCH` | `0` | **是** | `--bench` 模式下跳过单流基准、直接进入批处理基准 |
+| `SPARK_CONF_SWEEP` | `0` | **是** | `--bench` 模式下运行 DSpark 置信度阈值扫描实验 |
+| `SPARK_TOPP_SWEEP` | `0` | **是** | `--bench` 模式下运行 `expert_topp` 专家裁剪扫描实验 |
+| `SPARK_PREFILL_BENCH` | `0` | **是** | `--bench` 模式下运行多序列长度 Prefill 吞吐扫描 |
+| `SPARK_PREFILL_MAX_LEN` | `8192` | **是** | `SPARK_PREFILL_BENCH` 最大扫描上下文长度 `[32, 262144]` |
+| `SPARK_BATCH_EXTRA` | `0` | **是** | `--bench` 模式下额外运行 `C=8/16` 高并发批处理基准 |
 
 ## 3. 常见故障排查
 

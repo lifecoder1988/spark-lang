@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Gate 2 Local Pre-Push Hard Gate (3x3 Fortress Guardrails - ADR-0006)
+set -euo pipefail
+
+ROOT="$(git rev-parse --show-toplevel)"
+cd "$ROOT"
+
+echo "[3x3 pre-push] Verifying skill governance boundary..."
+if command -v wing >/dev/null 2>&1; then
+  wing check --skills
+elif command -v npx >/dev/null 2>&1; then
+  npx --yes @bossmissing/wing check --skills
+else
+  echo "ERROR: 'wing' CLI not found. Install via 'npm i -g @bossmissing/wing' before pushing." >&2
+  exit 1
+fi
+
+if [[ -f scripts/gb10_ratchet_gate.py ]]; then
+  echo "[3x3 pre-push] Validating Gate 3 GB10 Roofline & PTX baseline schema..."
+  python3 scripts/gb10_ratchet_gate.py --schema-check
+fi

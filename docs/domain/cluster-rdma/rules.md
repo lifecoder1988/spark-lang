@@ -2,10 +2,12 @@
 title: cluster-rdma 业务规则
 status: active
 owner: spark-lang
-last_reviewed: 2026-12-15
+last_reviewed: 2026-12-21
 source_of_truth: true
 applies_to:
+  - engine/include/spark/comm.hpp
   - engine/src/comm/**
+  - engine/src/bench_rdma.cpp
   - scripts/**
 ---
 

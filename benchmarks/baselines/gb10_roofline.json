@@ -1,0 +1,92 @@
+{
+  "schema_version": 1,
+  "hardware_target": {
+    "gpu": "NVIDIA GB10",
+    "cuda_arch": "sm_121a",
+    "unified_memory_gib": 121.7,
+    "lpddr5x_theoretical_gbps": 273.0,
+    "roce_v2_per_rail_gbps": 25.0
+  },
+  "memory_and_quality_guards": {
+    "max_resident_weights_gib": 104.0,
+    "max_peak_rss_gib": 112.0,
+    "min_system_headroom_gib": 6.0,
+    "max_abliteration_kl_divergence": 0.02
+  },
+  "ptx_zero_spill_policy": {
+    "target_arch": "sm_121a",
+    "max_spill_stores_bytes": 0,
+    "max_spill_loads_bytes": 0,
+    "required_kernel_substrings": [
+      "mxfp8_linear_kernel",
+      "mxfp8_fused_w13_swiglu",
+      "grouped_wo_a",
+      "moe_decode_w13_swiglu_mxfp4",
+      "moe_decode_w2_reduce_mxfp4",
+      "mxfp4_grouped_tc_w13_swiglu_kernel",
+      "mxfp4_grouped_tc_w2_kernel",
+      "moe_u4_w13_exl3",
+      "moe_u4_w2_exl3",
+      "hc_post_fused_pre_rmsnorm_vec4_kernel",
+      "hc_mixes_proj_warp_kernel",
+      "hc_sinkhorn_finalize_kernel"
+    ]
+  },
+  "tp3_cold_dram_roofline": {
+    "max_regression_pct": 6.0,
+    "metrics": {
+      "M=1::mhc (2x subL)": {
+        "baseline_us_per_layer": 23.7,
+        "min_gbps": 155.0
+      },
+      "M=1::attn_qkv": {
+        "baseline_us_per_layer": 111.5,
+        "min_gbps": 210.0
+      },
+      "M=1::attn_wo": {
+        "baseline_us_per_layer": 123.4,
+        "min_gbps": 215.0
+      },
+      "M=1::gate + shared": {
+        "baseline_us_per_layer": 75.8,
+        "min_gbps": 195.0
+      },
+      "M=1::moe_routed M1": {
+        "baseline_us_per_layer": 169.3,
+        "min_gbps": 208.0
+      },
+      "M=6::moe_routed M6": {
+        "baseline_us_per_layer": 648.6,
+        "min_gbps": 218.0
+      },
+      "M=2048::prefill_mhc_2x": {
+        "baseline_us_per_layer": 2869.0,
+        "min_gbps": 165.0
+      },
+      "M=2048::prefill_moe96": {
+        "baseline_us_per_layer": 7587.0,
+        "min_gbps": 74.0
+      },
+      "M=2048::prefill_moe384": {
+        "baseline_us_per_layer": 13697.0,
+        "min_gbps": 165.0
+      },
+      "M=4096::prefill_mhc_2x": {
+        "baseline_us_per_layer": 5547.0,
+        "min_gbps": 170.0
+      },
+      "M=4096::prefill_moe96": {
+        "baseline_us_per_layer": 15402.0,
+        "min_gbps": 36.0
+      },
+      "M=4096::prefill_moe384": {
+        "baseline_us_per_layer": 18733.0,
+        "min_gbps": 120.0
+      },
+      "M=8192::prefill_moe384": {
+        "baseline_us_per_layer": 32857.0,
+        "min_gbps": 68.0
+      }
+    }
+  }
+}

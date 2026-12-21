@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Automated Architecture & Dependency Hard Gate for spark-lang.
+"""Automated Architecture, Black-Box Contract & Micro-Hygiene Hard Gate for spark-lang.
 
-Enforces the 8 hard architectural and repository invariants documented in:
+Enforces the 11 interlocking architectural, L2 contract, and L3 hygiene invariants documented in:
   - docs/adr/0005-layered-architecture-and-hard-gates.md
+  - docs/adr/0006-three-by-three-ratchet-guardrails.md
   - docs/engineering/constraints.md
 
 Zero external dependencies (Python 3.10+ stdlib only). Run locally or in CI:
@@ -11,7 +12,9 @@ Zero external dependencies (Python 3.10+ stdlib only). Run locally or in CI:
 from __future__ import annotations
 
 import ast
+import fnmatch
 import glob
+import importlib.util
 import os
 import re
 import struct
@@ -578,7 +581,11 @@ def gate8_public_repo_sanitization() -> list[str]:
         "README.md",
         "AGENTS.md",
         "pyproject.toml",
+        "wing.config.yaml",
+        ".gitea",
+        ".githooks",
         ".claude/skills/spark-lang-dev",
+        "benchmarks",
         "engine",
         "tools",
         "scripts",
@@ -617,7 +624,7 @@ def gate8_public_repo_sanitization() -> list[str]:
                 dirnames[:] = [d for d in dirnames if d not in skip_dirs]
                 for fn in filenames:
                     fp = Path(dirpath) / fn
-                    if fp.suffix.lower() in text_exts or fn == "CMakeLists.txt":
+                    if fp.suffix.lower() in text_exts or fn in ("CMakeLists.txt", "pre-commit", "pre-push"):
                         candidates.append(fp)
 
     for fp in sorted(set(candidates)):
@@ -637,6 +644,154 @@ def gate8_public_repo_sanitization() -> list[str]:
     return errors
 
 
+def gate9_runtime_config_doc_sync() -> list[str]:
+    """Gate 9: Bidirectional 100% sync between RuntimeConfig SPARK_* env vars and docs/runbooks/README.md."""
+    errors: list[str] = []
+    rc_path = ROOT / "engine/src/runtime_config.cpp"
+    rb_path = ROOT / "docs/runbooks/README.md"
+    if not rc_path.is_file():
+        return ["missing engine/src/runtime_config.cpp"]
+    if not rb_path.is_file():
+        return ["missing docs/runbooks/README.md"]
+
+    rc_txt = rc_path.read_text(encoding="utf-8")
+    rb_txt = rb_path.read_text(encoding="utf-8")
+
+    code_vars = set(re.findall(r'"(SPARK_[A-Z0-9_]+)"', rc_txt))
+    doc_vars = set(re.findall(r"\|\s*`(SPARK_[A-Z0-9_]+)`\s*\|", rb_txt))
+
+    for v in sorted(code_vars - doc_vars):
+        errors.append(
+            f"engine/src/runtime_config.cpp: env var `{v}` is undocumented in docs/runbooks/README.md table"
+        )
+    for v in sorted(doc_vars - code_vars):
+        errors.append(
+            f"docs/runbooks/README.md: documented env var `{v}` does not exist in engine/src/runtime_config.cpp"
+        )
+    return errors
+
+
+def _parse_frontmatter_applies_to(md_path: Path) -> list[str]:
+    lines = md_path.read_text(encoding="utf-8").splitlines()
+    if not lines or lines[0].strip() != "---":
+        return []
+    patterns: list[str] = []
+    in_applies = False
+    for line in lines[1:]:
+        s = line.strip()
+        if s == "---":
+            break
+        if re.match(r"^applies_to\s*:\s*$", line):
+            in_applies = True
+            continue
+        if in_applies:
+            m = re.match(r"^\s*-\s+(.+?)\s*$", line)
+            if m:
+                patterns.append(m.group(1).strip("'\""))
+            elif not line.startswith(" ") and not line.startswith("\t"):
+                in_applies = False
+    return patterns
+
+
+def _matches_repo_glob(rel_path: str, pattern: str) -> bool:
+    pat = pattern.replace("\\", "/").strip("/")
+    if pat.endswith("/**"):
+        prefix = pat[:-3]
+        return rel_path == prefix or rel_path.startswith(prefix + "/")
+    return fnmatch.fnmatchcase(rel_path, pat)
+
+
+def gate10_l2_encapsulation_and_coverage() -> list[str]:
+    """Gate 10: L2 submodule private header encapsulation & 100% domain applies_to production file coverage."""
+    errors: list[str] = []
+
+    # 1. Submodule private headers under engine/src/<submod>/*.{hpp,h,cuh} must never leak outside <submod>.
+    inc_re = re.compile(r'^\s*#include\s+[<"]([^">]+)[">]')
+    engine_files: list[str] = []
+    for pat in (
+        "engine/include/**/*",
+        "engine/src/**/*.cpp",
+        "engine/src/**/*.cu",
+        "engine/src/**/*.cuh",
+        "engine/src/**/*.hpp",
+        "engine/src/**/*.h",
+    ):
+        engine_files.extend(glob.glob(str(ROOT / pat), recursive=True))
+
+    for f in sorted(set(engine_files)):
+        if not os.path.isfile(f):
+            continue
+        rel = _rel(f)
+        with open(f, encoding="utf-8", errors="ignore") as fh:
+            for lineno, line in enumerate(fh, 1):
+                m = inc_re.match(line)
+                if not m:
+                    continue
+                resolved = _resolve_repo_header(rel, m.group(1))
+                if resolved is None or not resolved.startswith("engine/src/"):
+                    continue
+                parts = resolved.split("/")
+                # engine/src/<submod>/<header> has >= 4 segments; top-level app helpers like engine/src/bench_runner.hpp have 3.
+                if len(parts) >= 4:
+                    owner_prefix = f"engine/src/{parts[2]}/"
+                    if not rel.startswith(owner_prefix):
+                        errors.append(
+                            f"{rel}:{lineno}: cross-module leak of private internal header `{resolved}` "
+                            f"(only `{owner_prefix}*` or white-box tests may include it)"
+                        )
+
+    # 2. Every production header/source in engine/include, engine/src, and tools/{common,quantizer,abliterate}
+    #    must be covered by at least one L2 domain's docs/domain/*/rules.md applies_to contract.
+    domain_rules = sorted(glob.glob(str(ROOT / "docs/domain/*/rules.md")))
+    if not domain_rules:
+        errors.append("docs/domain/*/rules.md: no L2 domain rules found")
+        return errors
+
+    all_patterns: list[str] = []
+    for rf in domain_rules:
+        pats = _parse_frontmatter_applies_to(Path(rf))
+        if not pats:
+            errors.append(f"{_rel(rf)}: missing `applies_to` list in frontmatter")
+        all_patterns.extend(pats)
+
+    prod_globs = (
+        "engine/include/spark/*",
+        "engine/src/**/*.cpp",
+        "engine/src/**/*.cu",
+        "engine/src/**/*.cuh",
+        "engine/src/**/*.hpp",
+        "engine/src/**/*.h",
+        "tools/common/*.py",
+        "tools/quantizer/*.py",
+        "tools/quantizer/*.cpp",
+        "tools/abliterate/*.py",
+    )
+    prod_files: set[str] = set()
+    for pg in prod_globs:
+        for hit in glob.glob(str(ROOT / pg), recursive=True):
+            if os.path.isfile(hit) and "__pycache__" not in hit:
+                prod_files.add(_rel(hit))
+
+    for rel in sorted(prod_files):
+        if not any(_matches_repo_glob(rel, pat) for pat in all_patterns):
+            errors.append(f"{rel}: orphan production file not covered by any docs/domain/*/rules.md `applies_to`")
+
+    return errors
+
+
+def gate11_l3_code_hygiene_ratchet() -> list[str]:
+    """Gate 11: L3 micro-hygiene (dangerous APIs, kernel naming, dual-track file/function line monotonic ratchet)."""
+    gate_path = ROOT / "scripts/code_style_gate.py"
+    if not gate_path.is_file():
+        return ["missing scripts/code_style_gate.py"]
+    spec = importlib.util.spec_from_file_location("spark_code_style_gate", gate_path)
+    if spec is None or spec.loader is None:
+        return ["failed to load scripts/code_style_gate.py"]
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return list(mod.run_all_l3_checks(tighten=False, init_baseline=False))
+
+
 def main() -> int:
     gates = [
         ("Gate 1: C++ Acyclic Layered Module DAG", gate1_cpp_module_dag),
@@ -647,6 +802,9 @@ def main() -> int:
         ("Gate 6: Python Tools Domain Isolation", gate6_python_domain_isolation),
         ("Gate 7: CMake 7-Layer Static Library DAG", gate7_cmake_layered_targets),
         ("Gate 8: Public Repo Sanitization (No LAN IPs/Hosts)", gate8_public_repo_sanitization),
+        ("Gate 9: RuntimeConfig SPARK_* <-> Runbook Doc Sync", gate9_runtime_config_doc_sync),
+        ("Gate 10: L2 Private Header Encapsulation & Domain Coverage", gate10_l2_encapsulation_and_coverage),
+        ("Gate 11: L3 Code Micro-Hygiene & Monotonic Debt Ratchet", gate11_l3_code_hygiene_ratchet),
     ]
 
     total_errors = 0

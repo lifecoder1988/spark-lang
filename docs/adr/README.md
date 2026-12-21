@@ -17,4 +17,5 @@ applies_to: []
 | 0003 | [ADR-0003：2× DGX Spark 的 EXL3/QTIP Trellis EAQ（~2.85 bpw）量化与 .spkw v1 打包格式](./0003-exl3-qtip-eaq-quantization.md) | accepted | 2026-12-15 |
 | 0004 | [ADR-0004：无损智力与零速度损耗的 Norm-Preserving wo_b 正交化去审查 Overlay（.spko v1）](./0004-norm-preserving-abliteration-overlay.md) | accepted | 2026-12-15 |
 | 0005 | [ADR-0005：分层依赖架构、GB10 多机工程经验沉淀与自动化硬门禁](./0005-layered-architecture-and-hard-gates.md) | accepted | 2026-12-18 |
+| 0006 | [ADR-0006：3×3 正交棘轮护栏治理体系（空间三漏斗 × 时间三闸门）](./0006-three-by-three-ratchet-guardrails.md) | accepted | 2026-12-21 |
 <!-- meta:adr-index:end -->

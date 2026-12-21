@@ -263,32 +263,20 @@ __device__ __forceinline__ float block_exl3_u4_dbuf_s1(
             if constexpr (ROW_BITS > 0) {
                 dot = exl3_dot_row16_s1<ROW_BITS>(lo, hi, xr, s_lut);
             } else {
-                switch (row_bits) {
-                    case 32: dot = exl3_dot_row16_s1<32>(lo, hi, xr, s_lut); break;
-                    case 36: dot = exl3_dot_row16_s1<36>(lo, hi, xr, s_lut); break;
-                    case 40: dot = exl3_dot_row16_s1<40>(lo, hi, xr, s_lut); break;
-                    case 44: dot = exl3_dot_row16_s1<44>(lo, hi, xr, s_lut); break;
-                    case 48: dot = exl3_dot_row16_s1<48>(lo, hi, xr, s_lut); break;
-                    case 56: dot = exl3_dot_row16_s1<56>(lo, hi, xr, s_lut); break;
-                    case 64: dot = exl3_dot_row16_s1<64>(lo, hi, xr, s_lut); break;
-                    default: {
-                        uint32_t state = kExl3InitState;
-                        int prev_b = 0;
-                        #pragma unroll
-                        for (int c = 0; c < 16; ++c) {
-                            const int next_b = exl3_col_bit_offset(c + 1, row_bits);
-                            const int kbits = next_b - prev_b;
-                            const uint32_t mask = (1u << kbits) - 1u;
-                            uint32_t bits = (next_b <= 32) ? ((lo >> prev_b) & mask)
-                                          : ((prev_b >= 32) ? ((hi >> (prev_b - 32)) & mask)
-                                                            : (__funnelshift_r(lo, hi, prev_b) & mask));
-                            prev_b = next_b;
-                            state = ((state << kbits) | bits) & 0xFFFFu;
-                            uint32_t idx = (state * 2654435761u) >> 24;
-                            dot = fmaf(s_lut[idx], xr[c], dot);
-                        }
-                        break;
-                    }
+                uint32_t state = kExl3InitState;
+                int prev_b = 0;
+                #pragma unroll
+                for (int c = 0; c < 16; ++c) {
+                    const int next_b = exl3_col_bit_offset(c + 1, row_bits);
+                    const int kbits = next_b - prev_b;
+                    const uint32_t mask = (1u << kbits) - 1u;
+                    uint32_t bits = (next_b <= 32) ? ((lo >> prev_b) & mask)
+                                  : ((prev_b >= 32) ? ((hi >> (prev_b - 32)) & mask)
+                                                    : (__funnelshift_r(lo, hi, prev_b) & mask));
+                    prev_b = next_b;
+                    state = ((state << kbits) | bits) & 0xFFFFu;
+                    uint32_t idx = (state * 2654435761u) >> 24;
+                    dot = fmaf(s_lut[idx], xr[c], dot);
                 }
             }
             y_rot = fmaf(dot, sc, y_rot);
@@ -471,42 +459,30 @@ __device__ __forceinline__ void block_exl3_u4_dbuf_g_nt(
                 if constexpr (ROW_BITS > 0) {
                     exl3_dot_row16_g<ROW_BITS, G_EXACT>(lo, hi, hw_id, s_xr2, s_xr4, s_lut, d0, d1, d2, d3);
                 } else {
-                    switch (row_bits) {
-                        case 32: exl3_dot_row16_g<32, G_EXACT>(lo, hi, hw_id, s_xr2, s_xr4, s_lut, d0, d1, d2, d3); break;
-                        case 36: exl3_dot_row16_g<36, G_EXACT>(lo, hi, hw_id, s_xr2, s_xr4, s_lut, d0, d1, d2, d3); break;
-                        case 40: exl3_dot_row16_g<40, G_EXACT>(lo, hi, hw_id, s_xr2, s_xr4, s_lut, d0, d1, d2, d3); break;
-                        case 44: exl3_dot_row16_g<44, G_EXACT>(lo, hi, hw_id, s_xr2, s_xr4, s_lut, d0, d1, d2, d3); break;
-                        case 48: exl3_dot_row16_g<48, G_EXACT>(lo, hi, hw_id, s_xr2, s_xr4, s_lut, d0, d1, d2, d3); break;
-                        case 56: exl3_dot_row16_g<56, G_EXACT>(lo, hi, hw_id, s_xr2, s_xr4, s_lut, d0, d1, d2, d3); break;
-                        case 64: exl3_dot_row16_g<64, G_EXACT>(lo, hi, hw_id, s_xr2, s_xr4, s_lut, d0, d1, d2, d3); break;
-                        default: {
-                            uint32_t state = kExl3InitState;
-                            int prev_b = 0;
-                            #pragma unroll
-                            for (int c = 0; c < 16; ++c) {
-                                const int next_b = exl3_col_bit_offset(c + 1, row_bits);
-                                const int kbits = next_b - prev_b;
-                                const uint32_t mask = (1u << kbits) - 1u;
-                                uint32_t bits = (next_b <= 32) ? ((lo >> prev_b) & mask)
-                                              : ((prev_b >= 32) ? ((hi >> (prev_b - 32)) & mask)
-                                                                : (__funnelshift_r(lo, hi, prev_b) & mask));
-                                prev_b = next_b;
-                                state = ((state << kbits) | bits) & 0xFFFFu;
-                                uint32_t idx = (state * 2654435761u) >> 24;
-                                float w = s_lut[idx];
-                                if constexpr (G_EXACT == 2) {
-                                    float2 xv = s_xr2[hw_id][c];
-                                    d0 = fmaf(w, xv.x, d0);
-                                    d1 = fmaf(w, xv.y, d1);
-                                } else {
-                                    float4 xv = s_xr4[hw_id][c];
-                                    d0 = fmaf(w, xv.x, d0);
-                                    d1 = fmaf(w, xv.y, d1);
-                                    d2 = fmaf(w, xv.z, d2);
-                                    d3 = fmaf(w, xv.w, d3);
-                                }
-                            }
-                            break;
+                    uint32_t state = kExl3InitState;
+                    int prev_b = 0;
+                    #pragma unroll
+                    for (int c = 0; c < 16; ++c) {
+                        const int next_b = exl3_col_bit_offset(c + 1, row_bits);
+                        const int kbits = next_b - prev_b;
+                        const uint32_t mask = (1u << kbits) - 1u;
+                        uint32_t bits = (next_b <= 32) ? ((lo >> prev_b) & mask)
+                                      : ((prev_b >= 32) ? ((hi >> (prev_b - 32)) & mask)
+                                                        : (__funnelshift_r(lo, hi, prev_b) & mask));
+                        prev_b = next_b;
+                        state = ((state << kbits) | bits) & 0xFFFFu;
+                        uint32_t idx = (state * 2654435761u) >> 24;
+                        float w = s_lut[idx];
+                        if constexpr (G_EXACT == 2) {
+                            float2 xv = s_xr2[hw_id][c];
+                            d0 = fmaf(w, xv.x, d0);
+                            d1 = fmaf(w, xv.y, d1);
+                        } else {
+                            float4 xv = s_xr4[hw_id][c];
+                            d0 = fmaf(w, xv.x, d0);
+                            d1 = fmaf(w, xv.y, d1);
+                            d2 = fmaf(w, xv.z, d2);
+                            d3 = fmaf(w, xv.w, d3);
                         }
                     }
                 }
@@ -558,7 +534,7 @@ __device__ __forceinline__ void block_exl3_u4_dbuf_g_nt(
 }
 
 template <int ROW_BITS, bool FROM_LIST, bool HAS_K_TAIL>
-__global__ void __launch_bounds__(256, 5) moe_u4_w13_exl3_s1_kernel(
+__global__ void __launch_bounds__(256, (ROW_BITS > 0 ? 4 : 3)) moe_u4_w13_exl3_s1_kernel(
     const __nv_bfloat16* __restrict__ x,
     const ExpertWeightDesc* __restrict__ local_experts,
     const int32_t* __restrict__ topk_indices,
@@ -650,7 +626,7 @@ __global__ void __launch_bounds__(256, 5) moe_u4_w13_exl3_s1_kernel(
 }
 
 template <int ROW_BITS, bool FROM_LIST, bool HAS_K_TAIL, bool WRITE_SLOTS = false>
-__global__ void __launch_bounds__(256, 5) moe_u4_w2_exl3_s1_kernel(
+__global__ void __launch_bounds__(256, 3) moe_u4_w2_exl3_s1_kernel(
     const __nv_bfloat16* __restrict__ inter_act,
     const ExpertWeightDesc* __restrict__ local_experts,
     const int32_t* __restrict__ topk_indices,
@@ -741,7 +717,7 @@ __global__ void __launch_bounds__(256, 5) moe_u4_w2_exl3_s1_kernel(
 }
 
 template <int ROW_BITS, int G_EXACT, int NT_PER_BLK, bool HAS_K_TAIL>
-__global__ void __launch_bounds__(256, 4) moe_u4_w13_exl3_g_kernel(
+__global__ void __launch_bounds__(256, (ROW_BITS > 0 ? 3 : (G_EXACT > 2 ? 1 : 2))) moe_u4_w13_exl3_g_kernel(
     const __nv_bfloat16* __restrict__ x,
     const ExpertWeightDesc* __restrict__ local_experts,
     const int32_t* __restrict__ d_n_g,
@@ -843,7 +819,7 @@ __global__ void __launch_bounds__(256, 4) moe_u4_w13_exl3_g_kernel(
 }
 
 template <int ROW_BITS, int G_EXACT, int NT_PER_BLK, bool HAS_K_TAIL, bool WRITE_SLOTS = false>
-__global__ void __launch_bounds__(256, 4) moe_u4_w2_exl3_g_kernel(
+__global__ void __launch_bounds__(256, (ROW_BITS > 0 ? 3 : 2)) moe_u4_w2_exl3_g_kernel(
     const __nv_bfloat16* __restrict__ inter_act,
     const ExpertWeightDesc* __restrict__ local_experts,
     const int32_t* __restrict__ d_n_g,

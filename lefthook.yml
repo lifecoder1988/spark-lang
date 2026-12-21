@@ -1,0 +1,16 @@
+# 3x3 Fortress Guardrails Git Hook Configuration (compatible with lefthook & .githooks/)
+pre-commit:
+  parallel: false
+  commands:
+    arch-and-l3-ratchet:
+      run: python3 scripts/arch_gate.py
+    wing-strict:
+      run: wing check --strict
+
+pre-push:
+  parallel: false
+  commands:
+    wing-skills:
+      run: wing check --skills
+    gb10-ratchet-schema:
+      run: python3 scripts/gb10_ratchet_gate.py --schema-check

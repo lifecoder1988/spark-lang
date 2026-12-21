@@ -16,8 +16,13 @@
 ## Project Commands
 
 ```bash
-# Run 8-gate architecture, ABI & sanitization checks
+# Run 11-gate architecture, ABI, L3 code style & sanitization checks
 python3 scripts/arch_gate.py
+python3 scripts/code_style_gate.py
+
+# Pure-CPU Layer-1 C++20 ASan + UBSan tests (runs on any host without GPU/CUDA)
+cmake -S engine -B engine/build-cpu -DSPARK_PURE_CPU_ONLY=ON -DSPARK_ENABLE_ASAN=ON -DCMAKE_BUILD_TYPE=Debug
+cmake --build engine/build-cpu -j && ctest --test-dir engine/build-cpu --output-on-failure
 
 # Build C++20/CUDA13 engine on DGX Spark (sm_121a)
 cmake -S engine -B engine/build -G Ninja -DCMAKE_CUDA_ARCHITECTURES=121a-real -DCMAKE_BUILD_TYPE=Release
@@ -32,10 +37,10 @@ pytest tools/tests -v
 
 ## Important Documentation
 
-- Architecture: `docs/architecture/system-overview.md`
-- Domain rules: `docs/domain/` (`inference-engine`, `quantizer`, `abliteration`, `cluster-rdma`)
+- Architecture & glossary: `docs/architecture/system-overview.md`, `docs/domain/glossary.md`
+- L2 Module contracts (`docs/domain/`): `storage-engram`, `cuda-kernels`, `cluster-rdma`, `inference-engine`, `openai-server`, `quantizer`, `abliteration`
 - API conventions: `docs/api/conventions.md`
-- Engineering rules: `docs/engineering/` (`constraints.md`, `tech-stack.md`, `testing.md`)
+- Engineering & L3 coding rules (`docs/engineering/`): `constraints.md`, `coding-standards.md`, `tech-stack.md`, `testing.md`
 - Architecture decisions: `docs/adr/`
 - Baseline specs: `openspec/specs/`
 

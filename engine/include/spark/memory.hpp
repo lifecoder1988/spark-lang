@@ -33,9 +33,13 @@ public:
     GpuBuffer& operator=(const GpuBuffer&) = delete;
 
     GpuBuffer(GpuBuffer&& other) noexcept
-        : ptr_(other.ptr_), bytes_(other.bytes_), managed_(other.managed_) {
+        : ptr_(other.ptr_),
+          bytes_(other.bytes_),
+          requested_bytes_(other.requested_bytes_),
+          managed_(other.managed_) {
         other.ptr_ = nullptr;
         other.bytes_ = 0;
+        other.requested_bytes_ = 0;
         other.managed_ = false;
     }
 
@@ -44,9 +48,11 @@ public:
             release();
             ptr_ = other.ptr_;
             bytes_ = other.bytes_;
+            requested_bytes_ = other.requested_bytes_;
             managed_ = other.managed_;
             other.ptr_ = nullptr;
             other.bytes_ = 0;
+            other.requested_bytes_ = 0;
             other.managed_ = false;
         }
         return *this;
@@ -68,6 +74,7 @@ public:
         }
         ptr_ = tmp;
         bytes_ = aligned;
+        requested_bytes_ = bytes;
         managed_ = managed;
     }
 
@@ -82,6 +89,7 @@ public:
             cudaFree(ptr_);
             ptr_ = nullptr;
             bytes_ = 0;
+            requested_bytes_ = 0;
             managed_ = false;
         }
     }
@@ -90,12 +98,17 @@ public:
     const void* data() const { return ptr_; }
     template <typename T> T* as() { return static_cast<T*>(ptr_); }
     template <typename T> const T* as() const { return static_cast<const T*>(ptr_); }
+    // Physical 256B-aligned allocation capacity (NEVER pass directly to host<->device cudaMemcpy!).
     size_t bytes() const { return bytes_; }
+    size_t aligned_capacity_bytes() const { return bytes_; }
+    // Exact unaligned byte count requested at allocate() time (safe for host<->device cudaMemcpy).
+    size_t requested_bytes() const { return requested_bytes_; }
     bool managed() const { return managed_; }
 
 private:
     void* ptr_ = nullptr;
     size_t bytes_ = 0;
+    size_t requested_bytes_ = 0;
     bool managed_ = false;
 };
 

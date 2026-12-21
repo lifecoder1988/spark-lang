@@ -2,25 +2,17 @@
 
 ## Scope
 
-This directory contains the abliteration domain.
+Covers `tools/abliterate/**` and `.spko` v1 norm-preserving refusal-cone orthogonalization tests.
 
 ## Required Reading
 
 - `README.md`
 - `rules.md`
-
+- `../../engineering/coding-standards.md`
 
 ## Rules for Agents
 
-- Do not change domain behavior without updating the relevant domain documentation.
-- Do not introduce new states without updating `state-machine.md`.
-- Preserve existing audit and idempotency behavior.
-- Keep business rules out of controllers and UI components.
-- Add tests for normal, boundary, and retry scenarios.
-
-## Review Checklist
-
-- Are permissions affected?
-- Are money, inventory, or externally triggered callbacks affected?
-- Is retry or duplicate handling required?
-- Does this change require an ADR?
+- Never import `tools.quantizer*` from `tools/abliterate/` (use `tools/common/` only; enforced by Gate 6).
+- Wrap any dynamic `sys.path` insertion for external HuggingFace model code in `try...finally` restoring `sys.path` (enforced by Gate 6).
+- Fail closed whenever `kl_divergence` is missing, non-finite, or exceeds `kl_limit` (`<= 0.02` default), and never touch routed MoE or `mtp.*` weights.
+- Run `pytest tools/tests -v` after any modification.

@@ -2,25 +2,18 @@
 
 ## Scope
 
-This directory contains the inference-engine domain.
+Covers `DeepSeekV41Model` (`engine/src/model/**`), `VisionEncoder`, `RadixPrefixCache`, `RuntimeConfig` (`engine/src/runtime_config.cpp`), and CLI/benchmark entrypoints.
 
 ## Required Reading
 
 - `README.md`
 - `rules.md`
-
+- `../../engineering/constraints.md`
+- `../../engineering/coding-standards.md`
 
 ## Rules for Agents
 
-- Do not change domain behavior without updating the relevant domain documentation.
-- Do not introduce new states without updating `state-machine.md`.
-- Preserve existing audit and idempotency behavior.
-- Keep business rules out of controllers and UI components.
-- Add tests for normal, boundary, and retry scenarios.
-
-## Review Checklist
-
-- Are permissions affected?
-- Are money, inventory, or externally triggered callbacks affected?
-- Is retry or duplicate handling required?
-- Does this change require an ADR?
+- Keep total resident weights `<= 104 GiB` and peak RSS `<= 112 GiB` (`>= 6 GiB` OS free memory margin) across all topologies and `ScratchArena` configurations.
+- Centralize every `SPARK_*` environment variable in `engine/src/runtime_config.cpp`, include collective-affecting knobs in `cluster_consistency_hash()`, and document every knob in `docs/runbooks/README.md` (enforced by Gate 3 & Gate 9).
+- Always call `invalidate_decode_graphs()` before resizing any buffer referenced by captured Decode or DSpark CUDA Graphs, and guard `SlotSwapGuard` pointer swaps.
+- Preserve 100% greedy `plain vs dspark` bit-exactness (`ctest -R test_e2e_parity`).

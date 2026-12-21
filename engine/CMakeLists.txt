@@ -1,17 +1,26 @@
-cmake_minimum_required(VERSION 3.28)
-project(spark_infer LANGUAGES CXX CUDA)
+cmake_minimum_required(VERSION 3.24)
+option(SPARK_PURE_CPU_ONLY "Build pure-CPU Layer-1 targets and ASan/UBSan tests without CUDA Toolkit" OFF)
+
+if(SPARK_PURE_CPU_ONLY)
+    project(spark_infer LANGUAGES CXX)
+else()
+    project(spark_infer LANGUAGES CXX CUDA)
+endif()
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_CUDA_STANDARD 20)
-set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 
-# Default to NVIDIA Blackwell GB10 (DGX Spark = sm_121a) when not specified.
-if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES OR CMAKE_CUDA_ARCHITECTURES STREQUAL "")
-    set(CMAKE_CUDA_ARCHITECTURES "121a-real")
+if(NOT SPARK_PURE_CPU_ONLY)
+    set(CMAKE_CUDA_STANDARD 20)
+    set(CMAKE_CUDA_STANDARD_REQUIRED ON)
+
+    # Default to NVIDIA Blackwell GB10 (DGX Spark = sm_121a) when not specified.
+    if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES OR CMAKE_CUDA_ARCHITECTURES STREQUAL "")
+        set(CMAKE_CUDA_ARCHITECTURES "121a-real")
+    endif()
+
+    find_package(CUDAToolkit REQUIRED)
 endif()
-
-find_package(CUDAToolkit REQUIRED)
 find_package(Threads REQUIRED)
 find_package(ZLIB)
 if(ZLIB_FOUND)
@@ -81,6 +90,23 @@ add_library(spark_base STATIC
     src/server/constrained_decoder.cpp
 )
 target_link_libraries(spark_base PUBLIC spark_build_opts)
+
+# Standalone EP=2 -> TP=2 zero-requantization .spkw repacker (pure CPU, shares spark/spkw_abi.hpp)
+add_executable(spark-repack ${CMAKE_CURRENT_SOURCE_DIR}/../tools/quantizer/repack_ep_to_tp.cpp)
+target_link_libraries(spark-repack PRIVATE spark_build_opts)
+
+enable_testing()
+
+# Gate 2 Pure-CPU Layer-1 + RFC 9112 HTTP Codec unit & ASan/UBSan test (runs on any host without GPU)
+add_executable(test_pure_cpu_base
+    tests/test_pure_cpu_base.cpp
+    src/server/http_codec.cpp
+)
+target_include_directories(test_pure_cpu_base PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(test_pure_cpu_base PRIVATE spark_base)
+add_test(NAME test_pure_cpu_base COMMAND test_pure_cpu_base)
+
+if(NOT SPARK_PURE_CPU_ONLY)
 
 # Layer 2a: Zero-copy .spkw / .spko weight store (CUDA unified memory mapping)
 add_library(spark_storage STATIC
@@ -172,10 +198,6 @@ target_link_libraries(spark_server PUBLIC
 add_executable(spark-infer src/main.cpp src/bench_runner.cpp)
 target_link_libraries(spark-infer PRIVATE spark_server)
 
-# Standalone EP=2 -> TP=2 zero-requantization .spkw repacker (pure CPU, shares spark/spkw_abi.hpp)
-add_executable(spark-repack ${CMAKE_CURRENT_SOURCE_DIR}/../tools/quantizer/repack_ep_to_tp.cpp)
-target_link_libraries(spark-repack PRIVATE spark_build_opts)
-
 # Standalone CUDA 13 (sm_121a) EXL3/QTIP Viterbi Quantizer shared library (ctypes bridge for Python)
 add_library(spark_quant SHARED src/quantizer/exl3_cuda_quant.cu)
 target_include_directories(spark_quant PUBLIC
@@ -196,10 +218,8 @@ add_executable(spark-layer-bench src/bench_layer.cpp)
 target_link_libraries(spark-layer-bench PRIVATE spark_kernels)
 
 # ============================================================================
-# Unit & Parity Test Suite
+# GPU Unit & Parity Test Suite
 # ============================================================================
-
-enable_testing()
 
 add_executable(test_kernels tests/test_kernels.cu)
 target_link_libraries(test_kernels PRIVATE spark_kernels)
@@ -228,3 +248,5 @@ if(ZLIB_FOUND)
     target_link_libraries(test_tools_schema_vision PRIVATE ZLIB::ZLIB)
 endif()
 add_test(NAME test_tools_schema_vision COMMAND test_tools_schema_vision)
+
+endif() # NOT SPARK_PURE_CPU_ONLY

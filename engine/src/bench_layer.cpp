@@ -123,7 +123,7 @@ void bench_one_topology(const char* label,
     }
 
     GpuBuffer d_descs(h_descs.size() * sizeof(kernels::ExpertWeightDesc));
-    SPARK_CUDA_CHECK(cudaMemcpy(d_descs.data(), h_descs.data(), d_descs.bytes(), cudaMemcpyHostToDevice));
+    SPARK_CUDA_CHECK(cudaMemcpy(d_descs.data(), h_descs.data(), d_descs.requested_bytes(), cudaMemcpyHostToDevice));
 
     // Only `local_active_experts` of the 6 slots hit this rank (3 on 2x Spark, 2 on 3x Spark!)
     std::vector<int32_t> h_eids(topk, 999);
@@ -421,7 +421,7 @@ void bench_tp3_bottleneck_roofline() {
         alloc_m4(D, I_local, ed.w2_data, ed.w2_scale);
     }
     GpuBuffer d_descs(h_descs.size() * sizeof(kernels::ExpertWeightDesc));
-    SPARK_CUDA_CHECK(cudaMemcpy(d_descs.data(), h_descs.data(), d_descs.bytes(), cudaMemcpyHostToDevice));
+    SPARK_CUDA_CHECK(cudaMemcpy(d_descs.data(), h_descs.data(), d_descs.requested_bytes(), cudaMemcpyHostToDevice));
 
     const int max_m = 8192;
     GpuBuffer h_stream(static_cast<size_t>(max_m) * hc * D * 2), h_next(static_cast<size_t>(max_m) * hc * D * 2);
@@ -464,7 +464,7 @@ void bench_tp3_bottleneck_roofline() {
         alloc_m4_e(D, I_local, ed.w2_data, ed.w2_scale);
     }
     GpuBuffer d_descs384(h_descs384.size() * sizeof(kernels::ExpertWeightDesc));
-    SPARK_CUDA_CHECK(cudaMemcpy(d_descs384.data(), h_descs384.data(), d_descs384.bytes(), cudaMemcpyHostToDevice));
+    SPARK_CUDA_CHECK(cudaMemcpy(d_descs384.data(), h_descs384.data(), d_descs384.requested_bytes(), cudaMemcpyHostToDevice));
 
     // Prepare cold rotating expert IDs for M=1 (16 steps x 6 distinct experts) and M=6 (4 steps x 24 experts, some grouped!)
     std::vector<GpuBuffer> eids_m1(16), ewts_m1(16);
@@ -583,9 +583,9 @@ void bench_tp3_bottleneck_roofline() {
             }
         }
         GpuBuffer d_id(id.size() * 4), d_id384(id384.size() * 4), d_wt(wt.size() * 4);
-        SPARK_CUDA_CHECK(cudaMemcpy(d_id.data(), id.data(), d_id.bytes(), cudaMemcpyHostToDevice));
-        SPARK_CUDA_CHECK(cudaMemcpy(d_id384.data(), id384.data(), d_id384.bytes(), cudaMemcpyHostToDevice));
-        SPARK_CUDA_CHECK(cudaMemcpy(d_wt.data(), wt.data(), d_wt.bytes(), cudaMemcpyHostToDevice));
+        SPARK_CUDA_CHECK(cudaMemcpy(d_id.data(), id.data(), d_id.requested_bytes(), cudaMemcpyHostToDevice));
+        SPARK_CUDA_CHECK(cudaMemcpy(d_id384.data(), id384.data(), d_id384.requested_bytes(), cudaMemcpyHostToDevice));
+        SPARK_CUDA_CHECK(cudaMemcpy(d_wt.data(), wt.data(), d_wt.requested_bytes(), cudaMemcpyHostToDevice));
 
         if (M_pf <= 4096) {
             time_cold("prefill_mhc_2x", M_pf, (M_pf * hc * D * 2 * 6.0) / 1e6, 8, [&](int i) {
@@ -630,13 +630,13 @@ void bench_tp3_bottleneck_roofline() {
 
 }  // namespace
 
-int main() {
-    std::cout << "=== Real-Size DeepSeek-V4.1-Flash-1214 GB10 Decode Layer Microbenchmark ===\n";
-    // Mode B: 2x DGX Spark (TP=2+EP=2, 32 local heads, 4 local groups, 3 local active experts @ EXL3 2.75 bpw)
-    bench_one_topology("2x-Spark EXL3-2.75bpw", true, 275, 3, 32, 4, 40);
-    // Mode A: 3x DGX Spark (EP=3, 64 heads replicated, 8 groups, 2 local active experts @ Native MXFP4)
-    bench_one_topology("3x-Spark Native-MXFP4", false, 425, 2, 64, 8, 40);
-    bench_sm121a_tc_prefill_verify();
+int main(int argc, char** argv) {
+    if (!(argc > 1 && std::string(argv[1]) == "--tp3-only")) {
+        std::cout << "=== Real-Size DeepSeek-V4.1-Flash-1214 GB10 Decode Layer Microbenchmark ===\n";
+        bench_one_topology("2x-Spark EXL3-2.75bpw", true, 275, 3, 32, 4, 40);
+        bench_one_topology("3x-Spark Native-MXFP4", false, 425, 2, 64, 8, 40);
+        bench_sm121a_tc_prefill_verify();
+    }
     bench_tp3_bottleneck_roofline();
     return 0;
 }
