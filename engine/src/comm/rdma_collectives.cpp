@@ -14,6 +14,62 @@ namespace spark {
 #ifdef SPARK_HAS_IBVERBS
 namespace rdma_internal {
 
+void RdmaCommunicator::stage_gpu_to_send(const void* src0, PeerRailQp& dst0, size_t b0,
+                                         const void* src1, PeerRailQp* dst1, size_t b1,
+                                         cudaStream_t stream) {
+    ensure_send_idle(dst0);
+    if (b1 > 0 && dst1 != nullptr) ensure_send_idle(*dst1);
+
+    const bool can_c2c_doorbell =
+        ((b0 + b1) <= RDMA_C2C_DOORBELL_MAX_BYTES) &&
+        (doorbell_host_ != nullptr) && (doorbell_dev_ != nullptr) &&
+        (dst0.send_dev != nullptr) &&
+        (b1 == 0 || (dst1 != nullptr && dst1->send_dev != nullptr));
+
+    if (can_c2c_doorbell) {
+        const uint64_t target_seq = ++doorbell_seq_;
+        kernels::launch_stage_and_signal_sys(
+            src0, dst0.send_dev, b0,
+            src1, (b1 > 0 && dst1 != nullptr) ? dst1->send_dev : nullptr, b1,
+            doorbell_dev_, target_seq, stream);
+        uint32_t spins = 0;
+        while (__atomic_load_n(doorbell_host_, __ATOMIC_ACQUIRE) < target_seq) {
+#if defined(__aarch64__)
+            asm volatile("yield" ::: "memory");
+#elif defined(__x86_64__)
+            __builtin_ia32_pause();
+#endif
+            if (++spins >= 262144u) {
+                SPARK_CUDA_CHECK(cudaStreamSynchronize(stream));
+                break;
+            }
+        }
+        retire_slots_for_stream(stream);
+        return;
+    }
+
+    SPARK_CUDA_CHECK(cudaMemcpyAsync(dst0.send_buf, src0, b0, cudaMemcpyDeviceToHost, stream));
+    if (b1 > 0 && dst1 != nullptr) {
+        SPARK_CUDA_CHECK(cudaMemcpyAsync(dst1->send_buf, src1, b1, cudaMemcpyDeviceToHost, stream));
+    }
+    SPARK_CUDA_CHECK(cudaStreamSynchronize(stream));
+    retire_slots_for_stream(stream);
+}
+
+void RdmaCommunicator::ensure_d2h_pipeline() {
+    if (!d2h_stream_) {
+        SPARK_CUDA_CHECK(cudaStreamCreateWithFlags(&d2h_stream_, cudaStreamNonBlocking));
+    }
+    if (!pipe_ready_ev_) {
+        SPARK_CUDA_CHECK(cudaEventCreateWithFlags(&pipe_ready_ev_, cudaEventDisableTiming));
+    }
+    for (int i = 0; i < 2; ++i) {
+        if (!d2h_done_ev_[i]) {
+            SPARK_CUDA_CHECK(cudaEventCreateWithFlags(&d2h_done_ev_[i], cudaEventDisableTiming));
+        }
+    }
+}
+
 void RdmaCommunicator::all_reduce_sum_f32_host(float* buf, size_t count) {
     if (count == 0) return;
     const size_t max_elems = RDMA_STAGE_BYTES / sizeof(float);
@@ -107,12 +163,7 @@ void RdmaCommunicator::all_reduce_f32_2node(float* buf, size_t count, size_t byt
         size_t b1 = bytes - b0;
         PeerRailQp& q0 = pc.rails[0];
         PeerRailQp& q1 = pc.rails[1];
-        ensure_send_idle(q0);
-        ensure_send_idle(q1);
-        SPARK_CUDA_CHECK(cudaMemcpyAsync(q0.send_buf, buf, b0, cudaMemcpyDeviceToHost, stream));
-        SPARK_CUDA_CHECK(cudaMemcpyAsync(q1.send_buf, reinterpret_cast<const uint8_t*>(buf) + b0, b1,
-                                         cudaMemcpyDeviceToHost, stream));
-        SPARK_CUDA_CHECK(cudaStreamSynchronize(stream));
+        stage_gpu_to_send(buf, q0, b0, reinterpret_cast<const uint8_t*>(buf) + b0, &q1, b1, stream);
 
         uint32_t used0 = 0, used1 = 0;
         size_t off0 = 0, off1 = 0;
@@ -125,8 +176,8 @@ void RdmaCommunicator::all_reduce_f32_2node(float* buf, size_t count, size_t byt
                 buf, reinterpret_cast<const float*>(static_cast<const uint8_t*>(q0.recv_dev) + off0), c0, stream);
             kernels::launch_add_f32_inplace(
                 buf + c0, reinterpret_cast<const float*>(static_cast<const uint8_t*>(q1.recv_dev) + off1), c1, stream);
-            mark_slot_busy(q0, used0, stream);
-            mark_slot_busy(q1, used1, stream);
+            mark_slot_busy_stream(q0, used0, stream);
+            mark_slot_busy_stream(q1, used1, stream);
         } else {
             float* __restrict__ d0 = reinterpret_cast<float*>(q0.send_buf);
             const float* __restrict__ p0 = reinterpret_cast<const float*>(q0.recv_buf + off0);
@@ -144,15 +195,13 @@ void RdmaCommunicator::all_reduce_f32_2node(float* buf, size_t count, size_t byt
     }
 
     PeerRailQp& pq = pc.rails[0];
-    ensure_send_idle(pq);
-    SPARK_CUDA_CHECK(cudaMemcpyAsync(pq.send_buf, buf, bytes, cudaMemcpyDeviceToHost, stream));
-    SPARK_CUDA_CHECK(cudaStreamSynchronize(stream));
+    stage_gpu_to_send(buf, pq, bytes, nullptr, nullptr, 0, stream);
     const uint32_t used_slot = pq.recv_slot;
     const size_t off = rdma_exchange_inplace(pq, peer, bytes);
     if (pq.recv_dev) {
         kernels::launch_add_f32_inplace(
             buf, reinterpret_cast<const float*>(static_cast<const uint8_t*>(pq.recv_dev) + off), count, stream);
-        mark_slot_busy(pq, used_slot, stream);
+        mark_slot_busy_stream(pq, used_slot, stream);
     } else {
         float* __restrict__ dst = reinterpret_cast<float*>(pq.send_buf);
         const float* __restrict__ src = reinterpret_cast<const float*>(pq.recv_buf + off);
@@ -173,12 +222,8 @@ void RdmaCommunicator::all_reduce_f32_3node(float* buf, size_t count, size_t byt
         PeerRailQp& lo0 = pc_lo.rails[0]; PeerRailQp& lo1 = pc_lo.rails[1];
         PeerRailQp& hi0 = pc_hi.rails[0]; PeerRailQp& hi1 = pc_hi.rails[1];
         const bool share_lo = (hi0.shared_lo_send_mr != nullptr && hi1.shared_lo_send_mr != nullptr);
-        ensure_send_idle(lo0); ensure_send_idle(lo1);
         if (!share_lo) { ensure_send_idle(hi0); ensure_send_idle(hi1); }
-        SPARK_CUDA_CHECK(cudaMemcpyAsync(lo0.send_buf, buf, b0, cudaMemcpyDeviceToHost, stream));
-        SPARK_CUDA_CHECK(cudaMemcpyAsync(lo1.send_buf, reinterpret_cast<const uint8_t*>(buf) + b0, b1,
-                                         cudaMemcpyDeviceToHost, stream));
-        SPARK_CUDA_CHECK(cudaStreamSynchronize(stream));
+        stage_gpu_to_send(buf, lo0, b0, reinterpret_cast<const uint8_t*>(buf) + b0, &lo1, b1, stream);
         if (!share_lo) {
             std::memcpy(hi0.send_buf, lo0.send_buf, b0);
             std::memcpy(hi1.send_buf, lo1.send_buf, b1);
@@ -202,8 +247,8 @@ void RdmaCommunicator::all_reduce_f32_3node(float* buf, size_t count, size_t byt
                 reinterpret_cast<const float*>(static_cast<const uint8_t*>(lo1.recv_dev) + o_lo1),
                 reinterpret_cast<const float*>(static_cast<const uint8_t*>(hi1.recv_dev) + o_hi1),
                 c1, rank_, stream);
-            mark_slot_busy(lo0, s_lo0, stream); mark_slot_busy(lo1, s_lo1, stream);
-            mark_slot_busy(hi0, s_hi0, stream); mark_slot_busy(hi1, s_hi1, stream);
+            mark_slot_busy_stream(lo0, s_lo0, stream); mark_slot_busy_stream(lo1, s_lo1, stream);
+            mark_slot_busy_stream(hi0, s_hi0, stream); mark_slot_busy_stream(hi1, s_hi1, stream);
         } else {
             float* __restrict__ d0 = reinterpret_cast<float*>(lo0.send_buf);
             const float* __restrict__ a0 = reinterpret_cast<const float*>(lo0.recv_buf + o_lo0);
@@ -229,10 +274,8 @@ void RdmaCommunicator::all_reduce_f32_3node(float* buf, size_t count, size_t byt
     PeerRailQp& q_lo = pc_lo.rails[0];
     PeerRailQp& q_hi = pc_hi.rails[0];
     const bool share_lo = (q_hi.shared_lo_send_mr != nullptr);
-    ensure_send_idle(q_lo);
     if (!share_lo) ensure_send_idle(q_hi);
-    SPARK_CUDA_CHECK(cudaMemcpyAsync(q_lo.send_buf, buf, bytes, cudaMemcpyDeviceToHost, stream));
-    SPARK_CUDA_CHECK(cudaStreamSynchronize(stream));
+    stage_gpu_to_send(buf, q_lo, bytes, nullptr, nullptr, 0, stream);
     if (!share_lo) std::memcpy(q_hi.send_buf, q_lo.send_buf, bytes);
     uint32_t s_lo = 0, s_hi = 0;
     size_t o_lo = 0, o_hi = 0;
@@ -243,8 +286,8 @@ void RdmaCommunicator::all_reduce_f32_3node(float* buf, size_t count, size_t byt
             reinterpret_cast<const float*>(static_cast<const uint8_t*>(q_lo.recv_dev) + o_lo),
             reinterpret_cast<const float*>(static_cast<const uint8_t*>(q_hi.recv_dev) + o_hi),
             count, rank_, stream);
-        mark_slot_busy(q_lo, s_lo, stream);
-        mark_slot_busy(q_hi, s_hi, stream);
+        mark_slot_busy_stream(q_lo, s_lo, stream);
+        mark_slot_busy_stream(q_hi, s_hi, stream);
         return;
     }
     float* __restrict__ d = reinterpret_cast<float*>(q_lo.send_buf);
@@ -257,10 +300,96 @@ void RdmaCommunicator::all_reduce_f32_3node(float* buf, size_t count, size_t byt
     mark_send_busy(q_lo, stream);
 }
 
+template <typename ElemT, typename LaunchAdd3Fn, typename TailFn>
+bool RdmaCommunicator::try_all_reduce_3node_pipelined(ElemT* buf, size_t count, cudaStream_t stream,
+                                                      LaunchAdd3Fn&& launch_add3, TailFn&& run_tail) {
+    if (world_size_ != 3) return false;
+    const int p_lo = (rank_ == 0) ? 1 : 0;
+    const int p_hi = (rank_ == 2) ? 1 : 2;
+    PeerConn& pc_lo = peers_[p_lo], &pc_hi = peers_[p_hi];
+    if (pc_lo.n_rails < 2 || pc_hi.n_rails < 2) return false;
+    PeerRailQp &lo0 = pc_lo.rails[0], &lo1 = pc_lo.rails[1];
+    PeerRailQp &hi0 = pc_hi.rails[0], &hi1 = pc_hi.rails[1];
+    if (!lo0.cuda_pinned || !lo1.cuda_pinned || !hi0.cuda_pinned || !hi1.cuda_pinned) return false;
+    if (!lo0.recv_dev || !lo1.recv_dev || !hi0.recv_dev || !hi1.recv_dev) return false;
+
+    const size_t half_stage = RDMA_STAGE_BYTES / 2;
+    const size_t chunk_elems = (RDMA_STAGE_BYTES - 128) / sizeof(ElemT);
+    const size_t dual_min_elems = (dual_rail_threshold_bytes() + sizeof(ElemT) - 1) / sizeof(ElemT);
+    const size_t n_pipe = count / chunk_elems;
+    const size_t rem_elems = count - n_pipe * chunk_elems;
+    const bool rem_in_pipe = (rem_elems >= dual_min_elems);
+    const size_t total_pipe = n_pipe + (rem_in_pipe ? 1u : 0u);
+    if (total_pipe < 2) return false;
+
+    const bool share_lo = (hi0.shared_lo_send_mr != nullptr && hi1.shared_lo_send_mr != nullptr);
+    ensure_d2h_pipeline();
+    ensure_send_idle(lo0); ensure_send_idle(lo1);
+    if (!share_lo) { ensure_send_idle(hi0); ensure_send_idle(hi1); }
+    SPARK_CUDA_CHECK(cudaEventRecord(pipe_ready_ev_, stream));
+    SPARK_CUDA_CHECK(cudaStreamWaitEvent(d2h_stream_, pipe_ready_ev_, 0));
+
+    auto chunk_span = [&](size_t ci, size_t& out_off, size_t& out_b0, size_t& out_b1) {
+        out_off = ci * chunk_elems;
+        const size_t cb = std::min(chunk_elems, count - out_off) * sizeof(ElemT);
+        out_b0 = (cb / 2) & ~static_cast<size_t>(63);
+        out_b1 = cb - out_b0;
+    };
+    auto enqueue_d2h = [&](size_t ci) {
+        size_t off = 0, b0 = 0, b1 = 0;
+        chunk_span(ci, off, b0, b1);
+        const size_t ping = ci & 1u, tx_off = ping * half_stage;
+        const uint8_t* src = reinterpret_cast<const uint8_t*>(buf + off);
+        SPARK_CUDA_CHECK(cudaMemcpyAsync(lo0.send_buf + tx_off, src, b0, cudaMemcpyDeviceToHost, d2h_stream_));
+        SPARK_CUDA_CHECK(cudaMemcpyAsync(lo1.send_buf + tx_off, src + b0, b1, cudaMemcpyDeviceToHost, d2h_stream_));
+        if (!share_lo) {
+            SPARK_CUDA_CHECK(cudaMemcpyAsync(hi0.send_buf + tx_off, src, b0, cudaMemcpyDeviceToHost, d2h_stream_));
+            SPARK_CUDA_CHECK(cudaMemcpyAsync(hi1.send_buf + tx_off, src + b0, b1, cudaMemcpyDeviceToHost, d2h_stream_));
+        }
+        SPARK_CUDA_CHECK(cudaEventRecord(d2h_done_ev_[ping], d2h_stream_));
+    };
+
+    enqueue_d2h(0);
+    for (size_t ci = 0; ci < total_pipe; ++ci) {
+        if (ci + 1 < total_pipe) enqueue_d2h(ci + 1);
+        size_t off = 0, b0 = 0, b1 = 0;
+        chunk_span(ci, off, b0, b1);
+        const size_t ping = ci & 1u;
+        SPARK_CUDA_CHECK(cudaEventSynchronize(d2h_done_ev_[ping]));
+        uint32_t s_lo0, s_lo1, s_hi0, s_hi1;
+        size_t o_lo0, o_lo1, o_hi0, o_hi1;
+        rdma_exchange_two_peers_dual_rail_inplace(
+            p_lo, pc_lo, p_hi, pc_hi, b0, b1,
+            s_lo0, o_lo0, s_lo1, o_lo1, s_hi0, o_hi0, s_hi1, o_hi1, share_lo, ping * half_stage);
+        const size_t c0 = b0 / sizeof(ElemT), c1 = b1 / sizeof(ElemT);
+        launch_add3(buf + off,
+                    static_cast<const uint8_t*>(lo0.recv_dev) + o_lo0,
+                    static_cast<const uint8_t*>(hi0.recv_dev) + o_hi0, c0);
+        launch_add3(buf + off + c0,
+                    static_cast<const uint8_t*>(lo1.recv_dev) + o_lo1,
+                    static_cast<const uint8_t*>(hi1.recv_dev) + o_hi1, c1);
+        mark_slot_busy(lo0, s_lo0, stream); mark_slot_busy(lo1, s_lo1, stream);
+        mark_slot_busy(hi0, s_hi0, stream); mark_slot_busy(hi1, s_hi1, stream);
+    }
+    if (!rem_in_pipe && rem_elems > 0) {
+        const size_t tail_off = n_pipe * chunk_elems;
+        run_tail(buf + tail_off, rem_elems, rem_elems * sizeof(ElemT));
+    }
+    return true;
+}
+
 void RdmaCommunicator::all_reduce_sum_f32(float* buf, size_t count, cudaStream_t stream) {
     if (count == 0) return;
     const size_t max_elems = RDMA_STAGE_BYTES / sizeof(float);
     if (count > max_elems) {
+        const bool ok = try_all_reduce_3node_pipelined(
+            buf, count, stream,
+            [&](float* dst, const uint8_t* p0, const uint8_t* p1, size_t n) {
+                kernels::launch_add3_f32_inplace(
+                    dst, reinterpret_cast<const float*>(p0), reinterpret_cast<const float*>(p1), n, rank_, stream);
+            },
+            [&](float* dst, size_t n, size_t b) { all_reduce_f32_3node(dst, n, b, stream); });
+        if (ok) return;
         for (size_t off = 0; off < count; off += max_elems) {
             all_reduce_sum_f32(buf + off, std::min(max_elems, count - off), stream);
         }
@@ -309,12 +438,7 @@ void RdmaCommunicator::all_reduce_bf16_2node(uint16_t* buf, size_t count, size_t
         size_t b1 = bytes - b0;
         PeerRailQp& q0 = pc.rails[0];
         PeerRailQp& q1 = pc.rails[1];
-        ensure_send_idle(q0);
-        ensure_send_idle(q1);
-        SPARK_CUDA_CHECK(cudaMemcpyAsync(q0.send_buf, buf, b0, cudaMemcpyDeviceToHost, stream));
-        SPARK_CUDA_CHECK(cudaMemcpyAsync(q1.send_buf, reinterpret_cast<const uint8_t*>(buf) + b0, b1,
-                                         cudaMemcpyDeviceToHost, stream));
-        SPARK_CUDA_CHECK(cudaStreamSynchronize(stream));
+        stage_gpu_to_send(buf, q0, b0, reinterpret_cast<const uint8_t*>(buf) + b0, &q1, b1, stream);
 
         uint32_t used0 = 0, used1 = 0;
         size_t off0 = 0, off1 = 0;
@@ -329,8 +453,8 @@ void RdmaCommunicator::all_reduce_bf16_2node(uint16_t* buf, size_t count, size_t
             kernels::launch_add_bf16_inplace(
                 reinterpret_cast<__nv_bfloat16*>(buf) + c0,
                 reinterpret_cast<const __nv_bfloat16*>(static_cast<const uint8_t*>(q1.recv_dev) + off1), c1, stream);
-            mark_slot_busy(q0, used0, stream);
-            mark_slot_busy(q1, used1, stream);
+            mark_slot_busy_stream(q0, used0, stream);
+            mark_slot_busy_stream(q1, used1, stream);
         } else {
             add_bf16_slice(reinterpret_cast<uint16_t*>(q0.send_buf), reinterpret_cast<const uint16_t*>(q0.recv_buf + off0), c0);
             add_bf16_slice(reinterpret_cast<uint16_t*>(q1.send_buf), reinterpret_cast<const uint16_t*>(q1.recv_buf + off1), c1);
@@ -344,16 +468,14 @@ void RdmaCommunicator::all_reduce_bf16_2node(uint16_t* buf, size_t count, size_t
     }
 
     PeerRailQp& pq = pc.rails[0];
-    ensure_send_idle(pq);
-    SPARK_CUDA_CHECK(cudaMemcpyAsync(pq.send_buf, buf, bytes, cudaMemcpyDeviceToHost, stream));
-    SPARK_CUDA_CHECK(cudaStreamSynchronize(stream));
+    stage_gpu_to_send(buf, pq, bytes, nullptr, nullptr, 0, stream);
     const uint32_t used_slot = pq.recv_slot;
     const size_t off = rdma_exchange_inplace(pq, peer, bytes);
     if (pq.recv_dev) {
         kernels::launch_add_bf16_inplace(
             reinterpret_cast<__nv_bfloat16*>(buf),
             reinterpret_cast<const __nv_bfloat16*>(static_cast<const uint8_t*>(pq.recv_dev) + off), count, stream);
-        mark_slot_busy(pq, used_slot, stream);
+        mark_slot_busy_stream(pq, used_slot, stream);
     } else {
         add_bf16_slice(reinterpret_cast<uint16_t*>(pq.send_buf), reinterpret_cast<const uint16_t*>(pq.recv_buf + off), count);
         SPARK_CUDA_CHECK(cudaMemcpyAsync(buf, pq.send_buf, bytes, cudaMemcpyHostToDevice, stream));
@@ -372,12 +494,8 @@ void RdmaCommunicator::all_reduce_bf16_3node(uint16_t* buf, size_t count, size_t
         PeerRailQp& lo0 = pc_lo.rails[0]; PeerRailQp& lo1 = pc_lo.rails[1];
         PeerRailQp& hi0 = pc_hi.rails[0]; PeerRailQp& hi1 = pc_hi.rails[1];
         const bool share_lo = (hi0.shared_lo_send_mr != nullptr && hi1.shared_lo_send_mr != nullptr);
-        ensure_send_idle(lo0); ensure_send_idle(lo1);
         if (!share_lo) { ensure_send_idle(hi0); ensure_send_idle(hi1); }
-        SPARK_CUDA_CHECK(cudaMemcpyAsync(lo0.send_buf, buf, b0, cudaMemcpyDeviceToHost, stream));
-        SPARK_CUDA_CHECK(cudaMemcpyAsync(lo1.send_buf, reinterpret_cast<const uint8_t*>(buf) + b0, b1,
-                                         cudaMemcpyDeviceToHost, stream));
-        SPARK_CUDA_CHECK(cudaStreamSynchronize(stream));
+        stage_gpu_to_send(buf, lo0, b0, reinterpret_cast<const uint8_t*>(buf) + b0, &lo1, b1, stream);
         if (!share_lo) {
             std::memcpy(hi0.send_buf, lo0.send_buf, b0);
             std::memcpy(hi1.send_buf, lo1.send_buf, b1);
@@ -401,8 +519,8 @@ void RdmaCommunicator::all_reduce_bf16_3node(uint16_t* buf, size_t count, size_t
                 reinterpret_cast<const __nv_bfloat16*>(static_cast<const uint8_t*>(lo1.recv_dev) + o_lo1),
                 reinterpret_cast<const __nv_bfloat16*>(static_cast<const uint8_t*>(hi1.recv_dev) + o_hi1),
                 c1, rank_, stream);
-            mark_slot_busy(lo0, s_lo0, stream); mark_slot_busy(lo1, s_lo1, stream);
-            mark_slot_busy(hi0, s_hi0, stream); mark_slot_busy(hi1, s_hi1, stream);
+            mark_slot_busy_stream(lo0, s_lo0, stream); mark_slot_busy_stream(lo1, s_lo1, stream);
+            mark_slot_busy_stream(hi0, s_hi0, stream); mark_slot_busy_stream(hi1, s_hi1, stream);
         } else {
             uint16_t* __restrict__ d0 = reinterpret_cast<uint16_t*>(lo0.send_buf);
             const uint16_t* __restrict__ a0 = reinterpret_cast<const uint16_t*>(lo0.recv_buf + o_lo0);
@@ -432,10 +550,8 @@ void RdmaCommunicator::all_reduce_bf16_3node(uint16_t* buf, size_t count, size_t
     PeerRailQp& q_lo = pc_lo.rails[0];
     PeerRailQp& q_hi = pc_hi.rails[0];
     const bool share_lo = (q_hi.shared_lo_send_mr != nullptr);
-    ensure_send_idle(q_lo);
     if (!share_lo) ensure_send_idle(q_hi);
-    SPARK_CUDA_CHECK(cudaMemcpyAsync(q_lo.send_buf, buf, bytes, cudaMemcpyDeviceToHost, stream));
-    SPARK_CUDA_CHECK(cudaStreamSynchronize(stream));
+    stage_gpu_to_send(buf, q_lo, bytes, nullptr, nullptr, 0, stream);
     if (!share_lo) std::memcpy(q_hi.send_buf, q_lo.send_buf, bytes);
     uint32_t s_lo = 0, s_hi = 0;
     size_t o_lo = 0, o_hi = 0;
@@ -446,8 +562,8 @@ void RdmaCommunicator::all_reduce_bf16_3node(uint16_t* buf, size_t count, size_t
             reinterpret_cast<const __nv_bfloat16*>(static_cast<const uint8_t*>(q_lo.recv_dev) + o_lo),
             reinterpret_cast<const __nv_bfloat16*>(static_cast<const uint8_t*>(q_hi.recv_dev) + o_hi),
             count, rank_, stream);
-        mark_slot_busy(q_lo, s_lo, stream);
-        mark_slot_busy(q_hi, s_hi, stream);
+        mark_slot_busy_stream(q_lo, s_lo, stream);
+        mark_slot_busy_stream(q_hi, s_hi, stream);
         return;
     }
     uint16_t* __restrict__ d = reinterpret_cast<uint16_t*>(q_lo.send_buf);
@@ -466,6 +582,16 @@ void RdmaCommunicator::all_reduce_sum_bf16(uint16_t* buf, size_t count, cudaStre
     if (count == 0) return;
     const size_t max_elems = RDMA_STAGE_BYTES / sizeof(uint16_t);
     if (count > max_elems) {
+        const bool ok = try_all_reduce_3node_pipelined(
+            buf, count, stream,
+            [&](uint16_t* dst, const uint8_t* p0, const uint8_t* p1, size_t n) {
+                kernels::launch_add3_bf16_inplace(
+                    reinterpret_cast<__nv_bfloat16*>(dst),
+                    reinterpret_cast<const __nv_bfloat16*>(p0),
+                    reinterpret_cast<const __nv_bfloat16*>(p1), n, rank_, stream);
+            },
+            [&](uint16_t* dst, size_t n, size_t b) { all_reduce_bf16_3node(dst, n, b, stream); });
+        if (ok) return;
         for (size_t off = 0; off < count; off += max_elems) {
             all_reduce_sum_bf16(buf + off, std::min(max_elems, count - off), stream);
         }

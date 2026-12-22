@@ -500,6 +500,141 @@ __global__ void argmax_f32_kernel(
     }
 }
 
+constexpr int kTopKChunkElems = 4096;
+
+__device__ __forceinline__ bool topk_pair_better(float va, int32_t ia, float vb, int32_t ib) {
+    if (ib < 0) return ia >= 0;
+    if (ia < 0) return false;
+    return (va > vb) || (va == vb && ia < ib);
+}
+
+__device__ __forceinline__ void topk_block_reduce_256(
+    float& best_v, int32_t& best_i, float* s_wval, int32_t* s_widx) {
+    const int lane = threadIdx.x & 31;
+    const int wid = threadIdx.x >> 5;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        float pv = __shfl_down_sync(0xffffffff, best_v, off);
+        int32_t pi = __shfl_down_sync(0xffffffff, best_i, off);
+        if (topk_pair_better(pv, pi, best_v, best_i)) {
+            best_v = pv;
+            best_i = pi;
+        }
+    }
+    if (lane == 0) {
+        s_wval[wid] = best_v;
+        s_widx[wid] = best_i;
+    }
+    __syncthreads();
+    if (wid == 0) {
+        best_v = (lane < 8) ? s_wval[lane] : -INFINITY;
+        best_i = (lane < 8) ? s_widx[lane] : -1;
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            float pv = __shfl_down_sync(0xffffffff, best_v, off);
+            int32_t pi = __shfl_down_sync(0xffffffff, best_i, off);
+            if (topk_pair_better(pv, pi, best_v, best_i)) {
+                best_v = pv;
+                best_i = pi;
+            }
+        }
+    }
+}
+
+__global__ void topk_stage1_f32_kernel(
+    const float* __restrict__ logits,
+    TopKPair* __restrict__ stage1_out,
+    int local_vocab,
+    int vocab_start,
+    int k,
+    int num_chunks) {
+    __shared__ float s_chunk[kTopKChunkElems];
+    __shared__ float s_wval[8];
+    __shared__ int32_t s_widx[8];
+    __shared__ float s_ceil_v;
+    __shared__ int32_t s_ceil_i;
+
+    const int chunk = blockIdx.x;
+    const int row = blockIdx.y;
+    const int base = chunk * kTopKChunkElems;
+    const int chunk_len = min(kTopKChunkElems, max(0, local_vocab - base));
+    const float* row_p = logits + static_cast<size_t>(row) * local_vocab + base;
+    TopKPair* dst = stage1_out + (static_cast<size_t>(row) * num_chunks + chunk) * k;
+
+    for (int i = threadIdx.x; i < chunk_len; i += 256) {
+        float v = row_p[i];
+        s_chunk[i] = isnan(v) ? -INFINITY : v;
+    }
+    __syncthreads();
+
+    const int eff_k = min(k, chunk_len);
+    for (int t = 0; t < eff_k; ++t) {
+        const float ceil_v = (t > 0) ? s_ceil_v : INFINITY;
+        const int32_t ceil_i = (t > 0) ? s_ceil_i : -1;
+        float best_v = -INFINITY;
+        int32_t best_i = -1;
+        for (int i = threadIdx.x; i < chunk_len; i += 256) {
+            const float v = s_chunk[i];
+            const int32_t gid = vocab_start + base + i;
+            if (t > 0 && !topk_pair_better(ceil_v, ceil_i, v, gid)) continue;
+            if (topk_pair_better(v, gid, best_v, best_i)) {
+                best_v = v;
+                best_i = gid;
+            }
+        }
+        topk_block_reduce_256(best_v, best_i, s_wval, s_widx);
+        if (threadIdx.x == 0) {
+            dst[t] = TopKPair{best_v, best_i};
+            s_ceil_v = best_v;
+            s_ceil_i = best_i;
+        }
+        __syncthreads();
+    }
+    for (int t = eff_k + threadIdx.x; t < k; t += 256) {
+        dst[t] = TopKPair{-INFINITY, -1};
+    }
+}
+
+__global__ void topk_stage2_f32_kernel(
+    const TopKPair* __restrict__ stage1_in,
+    TopKPair* __restrict__ out_pairs,
+    int total_cands,
+    int k) {
+    __shared__ float s_wval[8];
+    __shared__ int32_t s_widx[8];
+    __shared__ float s_ceil_v;
+    __shared__ int32_t s_ceil_i;
+
+    const int row = blockIdx.x;
+    const TopKPair* cands = stage1_in + static_cast<size_t>(row) * total_cands;
+    TopKPair* dst = out_pairs + static_cast<size_t>(row) * k;
+
+    for (int t = 0; t < k; ++t) {
+        const float ceil_v = (t > 0) ? s_ceil_v : INFINITY;
+        const int32_t ceil_i = (t > 0) ? s_ceil_i : -1;
+        float best_v = -INFINITY;
+        int32_t best_i = -1;
+        if (t == 0 || ceil_i >= 0) {
+            for (int i = threadIdx.x; i < total_cands; i += 256) {
+                const TopKPair c = cands[i];
+                if (c.idx < 0) continue;
+                if (t > 0 && !topk_pair_better(ceil_v, ceil_i, c.val, c.idx)) continue;
+                if (topk_pair_better(c.val, c.idx, best_v, best_i)) {
+                    best_v = c.val;
+                    best_i = c.idx;
+                }
+            }
+        }
+        topk_block_reduce_256(best_v, best_i, s_wval, s_widx);
+        if (threadIdx.x == 0) {
+            dst[t] = TopKPair{best_v, best_i};
+            s_ceil_v = best_v;
+            s_ceil_i = best_i;
+        }
+        __syncthreads();
+    }
+}
+
 void launch_copy_f32_to_bf16(__nv_bfloat16* dst, const float* src, size_t n, cudaStream_t stream) {
     if (n == 0) return;
     int threads = 256;
@@ -518,6 +653,31 @@ void launch_argmax_f32(
     cudaStream_t stream) {
     if (rows <= 0 || local_vocab <= 0) return;
     argmax_f32_kernel<<<rows, 512, 0, stream>>>(logits, out_vals, out_idxs, local_vocab, vocab_start);
+    SPARK_KERNEL_CHECK();
+}
+
+void launch_topk_f32(
+    const float* logits,
+    TopKPair* out_pairs,
+    TopKPair* stage1_scratch,
+    int rows,
+    int local_vocab,
+    int vocab_start,
+    int k,
+    cudaStream_t stream) {
+    if (rows <= 0 || local_vocab <= 0 || k <= 0) return;
+    const int num_chunks = (local_vocab + kTopKChunkElems - 1) / kTopKChunkElems;
+    if (num_chunks == 1) {
+        topk_stage1_f32_kernel<<<dim3(1, rows), 256, 0, stream>>>(
+            logits, out_pairs, local_vocab, vocab_start, k, 1);
+        SPARK_KERNEL_CHECK();
+        return;
+    }
+    topk_stage1_f32_kernel<<<dim3(num_chunks, rows), 256, 0, stream>>>(
+        logits, stage1_scratch, local_vocab, vocab_start, k, num_chunks);
+    SPARK_KERNEL_CHECK();
+    topk_stage2_f32_kernel<<<rows, 256, 0, stream>>>(
+        stage1_scratch, out_pairs, num_chunks * k, k);
     SPARK_KERNEL_CHECK();
 }
 

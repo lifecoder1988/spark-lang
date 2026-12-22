@@ -60,9 +60,13 @@ void drain_live_sse_chunks(int client_fd,
         bool done = false;
         {
             std::unique_lock<std::mutex> lk(sstate.mu);
-            sstate.cv.wait(lk, [&]() { return !sstate.out_chunks.empty() || sstate.gen_done; });
+            sstate.cv.wait_for(lk, std::chrono::seconds(10),
+                               [&]() { return !sstate.out_chunks.empty() || sstate.gen_done; });
             local_q.swap(sstate.out_chunks);
             done = sstate.gen_done;
+        }
+        if (local_q.empty() && !done) {
+            local_q.emplace_back(": ping\n\n");
         }
         bool send_ok = true;
         for (const auto& c : local_q) {

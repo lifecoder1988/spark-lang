@@ -323,21 +323,64 @@ static __device__ __forceinline__ uint32_t float_to_ordered_u32(float f) {
     return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
 }
 
-static __device__ __forceinline__ int block_sum_256(int val, int tid, int* s_warp) {
-    int lane = tid & 31, wid = tid >> 5;
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) val += __shfl_down_sync(0xffffffff, val, off);
-    if (lane == 0) s_warp[wid] = val;
-    __syncthreads();
-    int tot = 0;
-    if (wid == 0) {
-        tot = (lane < 8) ? s_warp[lane] : 0;
-        #pragma unroll
-        for (int off = 4; off > 0; off >>= 1) tot += __shfl_down_sync(0xffffffff, tot, off);
-        if (lane == 0) s_warp[0] = tot;
+template <typename ValidFn, typename KeyFn>
+static __device__ __forceinline__ void csa2_radix_select_kth_u32(
+    int limit,
+    int k_keep,
+    int tid,
+    int* s_hist,
+    ValidFn&& is_valid,
+    KeyFn&& get_key,
+    uint32_t& out_thresh,
+    int& out_rem_ties) {
+    uint32_t prefix = 0u;
+    int rem_k = k_keep;
+    bool underfull = false;
+    for (int pass = 0; pass < 4; ++pass) {
+        const int shift = (3 - pass) * 8;
+        s_hist[tid] = 0;
+        __syncthreads();
+        if (pass == 0) {
+            for (int i = tid; i < limit; i += 256) {
+                if (is_valid(i)) atomicAdd(&s_hist[get_key(i) >> 24], 1);
+            }
+        } else {
+            const uint32_t mask = 0xFFFFFFFFu << (shift + 8);
+            for (int i = tid; i < limit; i += 256) {
+                if (is_valid(i)) {
+                    const uint32_t u = get_key(i);
+                    if ((u & mask) == prefix) atomicAdd(&s_hist[(u >> shift) & 0xFFu], 1);
+                }
+            }
+        }
+        __syncthreads();
+        if (tid == 0) {
+            int acc = 0, chosen = 0, found = 0;
+            for (int b = 255; b >= 0; --b) {
+                const int c = s_hist[b];
+                if (acc + c >= rem_k) {
+                    chosen = b;
+                    found = 1;
+                    break;
+                }
+                acc += c;
+            }
+            s_hist[0] = chosen;
+            s_hist[1] = acc;
+            s_hist[2] = found;
+        }
+        __syncthreads();
+        if (s_hist[2] == 0) {
+            underfull = true;
+            break;
+        }
+        const uint32_t bucket = static_cast<uint32_t>(s_hist[0]);
+        rem_k -= s_hist[1];
+        prefix |= (bucket << shift);
+        __syncthreads();
     }
-    __syncthreads();
-    return s_warp[0];
+    out_thresh = underfull ? 0u : prefix;
+    out_rem_ties = underfull ? k_keep : rem_k;
 }
 
 // 100% GPU Level-1 Candidate Block Selection (zero host sync!)
@@ -351,77 +394,72 @@ __global__ void csa2_gpu_cand_blocks_kernel(
     int topk_blocks) {
     int s = blockIdx.x;
     int tid = threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    uint32_t lane_mask = (1u << lane) - 1u;
     int reach = (ratio > 0) ? min((start_pos + s + 1) / ratio, comp_len) : 0;
     int nblk = (comp_len + block_size - 1) / block_size;
+    int nblk_reach = (reach > 0) ? ((reach + block_size - 1) / block_size) : 0;
     int keep_b = min(topk_blocks, nblk);
     int last_b = (reach > 0) ? ((reach - 1) / block_size) : -1;
 
     const float* sc_row = scores + static_cast<size_t>(s) * comp_len;
     uint8_t* mask_row = cand_mask_out + static_cast<size_t>(s) * comp_len;
 
-    auto block_score = [&](int b) -> float {
-        if (b == last_b) return INFINITY;
+    if (keep_b <= 0 || reach <= 0) {
+        for (int t = tid; t < comp_len; t += 256) mask_row[t] = 0;
+        return;
+    }
+    if (keep_b >= nblk_reach) {
+        const int mask_end = min(nblk_reach * block_size, comp_len);
+        for (int t = tid; t < comp_len; t += 256) mask_row[t] = (t < mask_end) ? 1 : 0;
+        return;
+    }
+
+    auto block_score_u32 = [&](int b) -> uint32_t {
+        if (b == last_b) return float_to_ordered_u32(INFINITY);
         int beg = b * block_size;
-        if (beg >= reach) return -INFINITY;
         float mx = -INFINITY;
         int end = min(beg + block_size, reach);
-        for (int t = beg; t < end; ++t) mx = fmaxf(mx, sc_row[t]);
-        return mx;
+        for (int t = beg; t < end; ++t) mx = fmaxf(mx, __ldg(sc_row + t));
+        return float_to_ordered_u32(mx);
     };
 
-    __shared__ int s_warp[8];
-    uint32_t lo = 0u, hi = 0xFFFFFFFFu;
-    if (keep_b > 0 && reach > 0) {
-        for (int bit = 31; bit >= 0; --bit) {
-            uint32_t mid = lo + ((hi - lo) >> 1) + 1u;
-            int cnt = 0;
-            for (int b = tid; b < nblk; b += 256) {
-                if (b * block_size < reach && float_to_ordered_u32(block_score(b)) >= mid) ++cnt;
-            }
-            int tot = block_sum_256(cnt, tid, s_warp);
-            if (tot >= keep_b) lo = mid;
-            else hi = mid - 1u;
-        }
-    }
-    uint32_t thresh = lo;
-
-    int gt_cnt = 0;
-    if (keep_b > 0 && reach > 0) {
-        for (int b = tid; b < nblk; b += 256) {
-            if (b * block_size < reach && float_to_ordered_u32(block_score(b)) > thresh) ++gt_cnt;
-        }
-    }
-    int n_gt = block_sum_256(gt_cnt, tid, s_warp);
-    int rem_ties = (keep_b > 0 && reach > 0) ? max(0, keep_b - n_gt) : 0;
+    __shared__ int s_hist[256];
+    uint32_t thresh = 0u;
+    int rem_ties = 0;
+    csa2_radix_select_kth_u32(
+        nblk_reach, keep_b, tid, s_hist,
+        [](int) { return true; },
+        block_score_u32,
+        thresh, rem_ties);
 
     __shared__ int s_tie_used;
-    __shared__ uint8_t s_flag[256];
+    __shared__ int s_w_tie[8];
     if (tid == 0) s_tie_used = 0;
     __syncthreads();
 
     for (int b0 = 0; b0 < nblk; b0 += 256) {
         int b = b0 + tid;
-        uint8_t sel = 0;
-        uint8_t is_tie = 0;
-        if (b < nblk && keep_b > 0 && b * block_size < reach) {
-            float bs = block_score(b);
-            uint32_t u = float_to_ordered_u32(bs);
-            if (u > thresh) sel = 1;
-            else if (u == thresh) is_tie = 1;
+        bool is_gt = false, is_tie = false;
+        if (b < nblk_reach) {
+            uint32_t u = block_score_u32(b);
+            is_gt = (u > thresh);
+            is_tie = (u == thresh);
         }
-        s_flag[tid] = is_tie;
+        const uint32_t tie_ballot = __ballot_sync(0xFFFFFFFFu, is_tie);
+        const int tie_in_warp = __popc(tie_ballot & lane_mask);
+        if (lane == 0) s_w_tie[wid] = __popc(tie_ballot);
         __syncthreads();
-        if (is_tie) {
-            int rank = 0;
-            for (int i = 0; i < tid; ++i) rank += s_flag[i];
-            if (s_tie_used + rank < rem_ties) sel = 1;
+        int tie_base = 0, tie_tot = 0;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            int wc = s_w_tie[w];
+            if (w < wid) tie_base += wc;
+            tie_tot += wc;
         }
-        __syncthreads();
-        if (tid == 0) {
-            int chunk_ties = 0;
-            for (int i = 0; i < 256; ++i) chunk_ties += s_flag[i];
-            s_tie_used += chunk_ties;
-        }
+        const uint8_t sel = (is_gt || (is_tie && (s_tie_used + tie_base + tie_in_warp < rem_ties))) ? 1 : 0;
+        if (tid == 0) s_tie_used += tie_tot;
         __syncthreads();
         if (b < nblk) {
             int beg = b * block_size;
@@ -475,7 +513,7 @@ static __device__ __forceinline__ void csa2_topk_merge_body(
     int reach = (ratio > 0) ? min((cur_pos + 1) / ratio, comp_len) : 0;
     int32_t* cdst = dst + sw_topk;
 
-    if (mode == 2 || !sc_row) {
+    if (mode == 2 || !sc_row || (!cm_row && reach <= comp_topk)) {
         int start_c = max(0, reach - comp_topk);
         for (int j = tid; j < comp_topk; j += 256) {
             int cidx = start_c + j;
@@ -484,81 +522,76 @@ static __device__ __forceinline__ void csa2_topk_merge_body(
         return;
     }
 
-    __shared__ int s_warp[8];
-    uint32_t lo = 0u, hi = 0xFFFFFFFFu;
-    if (reach > 0) {
-        for (int bit = 31; bit >= 0; --bit) {
-            uint32_t mid = lo + ((hi - lo) >> 1) + 1u;
-            int cnt = 0;
-            for (int t = tid; t < comp_len; t += 256) {
-                if (t < reach && (!cm_row || cm_row[t])) {
-                    float sv = sc_row[t];
-                    if (float_to_ordered_u32(isnan(sv) ? -INFINITY : sv) >= mid) ++cnt;
-                }
-            }
-            int tot = block_sum_256(cnt, tid, s_warp);
-            if (tot >= comp_topk) lo = mid;
-            else hi = mid - 1u;
-        }
-    }
-    uint32_t thresh = lo;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const uint32_t lane_mask = (1u << lane) - 1u;
 
-    int gt_cnt = 0;
+    __shared__ int s_hist[256];
+    uint32_t thresh = 0u;
+    int rem_ties = 0;
     if (reach > 0) {
-        for (int t = tid; t < comp_len; t += 256) {
-            if (t < reach && (!cm_row || cm_row[t])) {
-                float sv = sc_row[t];
-                if (float_to_ordered_u32(isnan(sv) ? -INFINITY : sv) > thresh) ++gt_cnt;
-            }
-        }
+        csa2_radix_select_kth_u32(
+            reach, comp_topk, tid, s_hist,
+            [&](int t) { return !cm_row || cm_row[t] != 0; },
+            [&](int t) {
+                const float sv = __ldg(sc_row + t);
+                return float_to_ordered_u32(isnan(sv) ? -INFINITY : sv);
+            },
+            thresh, rem_ties);
     }
-    int n_gt = block_sum_256(gt_cnt, tid, s_warp);
-    int rem_ties = (reach > 0) ? max(0, comp_topk - n_gt) : 0;
 
     __shared__ int s_out_pos;
     __shared__ int s_tie_used;
-    __shared__ uint8_t s_sel[256];
-    __shared__ uint8_t s_tie[256];
+    __shared__ int s_w_tie[8];
+    __shared__ int s_w_sel[8];
     if (tid == 0) {
         s_out_pos = 0;
         s_tie_used = 0;
     }
     __syncthreads();
 
-    for (int t0 = 0; t0 < comp_len; t0 += 256) {
-        int t = t0 + tid;
-        uint8_t is_gt = 0, is_tie = 0;
-        bool valid = (t < reach) && (!cm_row || cm_row[t]);
+    for (int t0 = 0; t0 < reach; t0 += 256) {
+        const int t = t0 + tid;
+        bool is_gt = false, is_tie = false;
+        const bool valid = (t < reach) && (!cm_row || cm_row[t] != 0);
         if (valid) {
-            float sv = sc_row[t];
-            uint32_t u = float_to_ordered_u32(isnan(sv) ? -INFINITY : sv);
-            if (u > thresh) is_gt = 1;
-            else if (u == thresh) is_tie = 1;
+            const float sv = __ldg(sc_row + t);
+            const uint32_t u = float_to_ordered_u32(isnan(sv) ? -INFINITY : sv);
+            is_gt = (u > thresh);
+            is_tie = (u == thresh);
         }
-        s_tie[tid] = is_tie;
+        const uint32_t tie_ballot = __ballot_sync(0xFFFFFFFFu, is_tie);
+        const int tie_in_warp = __popc(tie_ballot & lane_mask);
+        if (lane == 0) s_w_tie[wid] = __popc(tie_ballot);
         __syncthreads();
 
-        uint8_t sel = is_gt;
-        if (is_tie) {
-            int trank = 0;
-            for (int i = 0; i < tid; ++i) trank += s_tie[i];
-            if (s_tie_used + trank < rem_ties) sel = 1;
+        int tie_base = 0, tie_tot = 0;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            const int wc = s_w_tie[w];
+            if (w < wid) tie_base += wc;
+            tie_tot += wc;
         }
-        s_sel[tid] = sel;
+        const bool sel = is_gt || (is_tie && (s_tie_used + tie_base + tie_in_warp < rem_ties));
+        const uint32_t sel_ballot = __ballot_sync(0xFFFFFFFFu, sel);
+        const int sel_in_warp = __popc(sel_ballot & lane_mask);
+        if (lane == 0) s_w_sel[wid] = __popc(sel_ballot);
         __syncthreads();
 
+        int sel_base = 0, sel_tot = 0;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            const int wc = s_w_sel[w];
+            if (w < wid) sel_base += wc;
+            sel_tot += wc;
+        }
         if (sel) {
-            int pos_off = 0;
-            for (int i = 0; i < tid; ++i) pos_off += s_sel[i];
-            int out_i = s_out_pos + pos_off;
-            if (out_i < comp_topk) cdst[out_i] = valid ? (sw_len + t) : -1;
+            const int out_i = s_out_pos + sel_base + sel_in_warp;
+            if (out_i < comp_topk) cdst[out_i] = sw_len + t;
         }
-        __syncthreads();
         if (tid == 0) {
-            int c_sel = 0, c_tie = 0;
-            for (int i = 0; i < 256; ++i) { c_sel += s_sel[i]; c_tie += s_tie[i]; }
-            s_out_pos += c_sel;
-            s_tie_used += c_tie;
+            s_out_pos += sel_tot;
+            s_tie_used += tie_tot;
         }
         __syncthreads();
     }

@@ -142,6 +142,11 @@ bool recv_http_header_block(int fd,
             return false;
         }
         if (n == 0) {
+            if (raw.empty()) {
+                err_status.clear();
+                err_msg.clear();
+                return false;
+            }
             err_status = "400 Bad Request";
             err_msg = "Client closed connection before sending complete HTTP headers";
             return false;

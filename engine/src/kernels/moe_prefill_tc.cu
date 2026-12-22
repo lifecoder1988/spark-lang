@@ -78,12 +78,19 @@ __global__ void moe_tc_scatter_slots_kernel(
 // Grouped MoE Prefill (TP=3 / EP=3)
 // ============================================================================
 
-static __device__ __forceinline__ uint32_t unpack_e2m1x4_to_e4m3x4(uint16_t pk2) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+static __device__ __forceinline__ uint32_t unpack_e2m1x4_for_mma(uint16_t pk2) {
+    const uint32_t p = static_cast<uint32_t>(pk2);
+    return __byte_perm((p << 2) & 0x3C3Cu, (p >> 2) & 0x3C3Cu, 0x5140u);
+}
+#else
+static __device__ __forceinline__ uint32_t unpack_e2m1x4_for_mma(uint16_t pk2) {
     const uint32_t sel = static_cast<uint32_t>(pk2) & 0x7777u;
     const uint32_t mag = __byte_perm(0x3C383000u, 0x4C484440u, sel);
     const uint32_t sgn = __byte_perm(0x00008000u, 0u, (static_cast<uint32_t>(pk2) >> 3) & 0x1111u);
     return mag | sgn;
 }
+#endif
 
 static __device__ __forceinline__ void mxfp4_shfl_unpack_k32(
     const uint4& cur_w,
@@ -110,8 +117,8 @@ static __device__ __forceinline__ void mxfp4_shfl_unpack_k32(
     const uint32_t w23 = (tid4 & 2) ? ww : wz;
     const uint16_t pk_lo = static_cast<uint16_t>((tid4 & 1) ? (w01 >> 16) : (w01 & 0xFFFFu));
     const uint16_t pk_hi = static_cast<uint16_t>((tid4 & 1) ? (w23 >> 16) : (w23 & 0xFFFFu));
-    b0 = unpack_e2m1x4_to_e4m3x4(pk_lo);
-    b1 = unpack_e2m1x4_to_e4m3x4(pk_hi);
+    b0 = unpack_e2m1x4_for_mma(pk_lo);
+    b1 = unpack_e2m1x4_for_mma(pk_hi);
     sfb = sc_raw;
 }
 
@@ -183,10 +190,10 @@ static __device__ __forceinline__ void mxfp4_tc_mma_w13_subk32(
         const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&s_a[cur][rm0][k_off + tid4 * 4 + 16]);
         const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&s_a[cur][rm0 + 8][k_off + tid4 * 4 + 16]);
         const uint32_t sfa = static_cast<uint32_t>(s_asc[cur][ks][mi * 16 + sf_row_off]);
-        moe_mma_mxf8_m16n8k32(g_acc[mi][0], g_acc[mi][1], g_acc[mi][2], g_acc[mi][3],
-                              a0, a1, a2, a3, b1_0, b1_1, sfa, sfb1);
-        moe_mma_mxf8_m16n8k32(u_acc[mi][0], u_acc[mi][1], u_acc[mi][2], u_acc[mi][3],
-                              a0, a1, a2, a3, b3_0, b3_1, sfa, sfb3);
+        moe_mma_mxf8f4_m16n8k32(g_acc[mi][0], g_acc[mi][1], g_acc[mi][2], g_acc[mi][3],
+                                a0, a1, a2, a3, b1_0, b1_1, sfa, sfb1);
+        moe_mma_mxf8f4_m16n8k32(u_acc[mi][0], u_acc[mi][1], u_acc[mi][2], u_acc[mi][3],
+                                a0, a1, a2, a3, b3_0, b3_1, sfa, sfb3);
     }
 }
 
@@ -483,10 +490,10 @@ static __device__ __forceinline__ void mxfp4_tc_mma_w2_subk32(
         const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&s_a[cur][rm0][k_off + tid4 * 4 + 16]);
         const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&s_a[cur][rm0 + 8][k_off + tid4 * 4 + 16]);
         const uint32_t sfa = static_cast<uint32_t>(s_asc[cur][ks][mi * 16 + sf_row_off]);
-        moe_mma_mxf8_m16n8k32(acc[mi][0][0], acc[mi][0][1], acc[mi][0][2], acc[mi][0][3],
-                              a0, a1, a2, a3, b00, b01, sfa, sfb0);
-        moe_mma_mxf8_m16n8k32(acc[mi][1][0], acc[mi][1][1], acc[mi][1][2], acc[mi][1][3],
-                              a0, a1, a2, a3, b10, b11, sfa, sfb1);
+        moe_mma_mxf8f4_m16n8k32(acc[mi][0][0], acc[mi][0][1], acc[mi][0][2], acc[mi][0][3],
+                                a0, a1, a2, a3, b00, b01, sfa, sfb0);
+        moe_mma_mxf8f4_m16n8k32(acc[mi][1][0], acc[mi][1][1], acc[mi][1][2], acc[mi][1][3],
+                                a0, a1, a2, a3, b10, b11, sfa, sfb1);
     }
 }
 
@@ -503,9 +510,10 @@ static __device__ __forceinline__ void mxfp4_tc_w2_scatter_epilogue(
     int wn,
     int group,
     int tid4) {
-    const int s_row_off = tid >> 7;
-    const int s_col = tid & 127;
-    const int gn = n_blk + s_col;
+    const int s_row_off = tid >> 6;
+    const int s_col2 = (tid & 63) * 2;
+    const int gn2 = n_blk + s_col2;
+    const bool y_aligned8 = ((reinterpret_cast<uintptr_t>(y_acc_f32) & 7u) == 0u);
     #pragma unroll
     for (int mi = 0; mi < RM; ++mi) {
         const int m_chunk = mi * 16;
@@ -519,14 +527,28 @@ static __device__ __forceinline__ void mxfp4_tc_w2_scatter_epilogue(
             s_y[group + 8][ln0 + 1] = acc[mi][ni][3];
         }
         __syncthreads();
-        if (gn < N) {
+        if (gn2 < N) {
             #pragma unroll
-            for (int r0 = 0; r0 < 16; r0 += 2) {
+            for (int r0 = 0; r0 < 16; r0 += 4) {
                 const int lr = r0 + s_row_off;
                 const int lm = m_chunk + lr;
                 if (lm < m_cnt) {
                     const int tok = s_tok[lm];
-                    if (tok >= 0) atomicAdd(&y_acc_f32[static_cast<size_t>(tok) * N + gn], s_y[lr][s_col]);
+                    if (tok >= 0) {
+                        const float2 v = *reinterpret_cast<const float2*>(&s_y[lr][s_col2]);
+                        float* dst = &y_acc_f32[static_cast<size_t>(tok) * N + gn2];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+                        if (y_aligned8) {
+                            atomicAdd(reinterpret_cast<float2*>(dst), v);
+                        } else {
+                            atomicAdd(dst, v.x);
+                            atomicAdd(dst + 1, v.y);
+                        }
+#else
+                        atomicAdd(dst, v.x);
+                        atomicAdd(dst + 1, v.y);
+#endif
+                    }
                 }
             }
         }
@@ -555,15 +577,15 @@ __global__ void __launch_bounds__(256, MIN_BLOCKS) mxfp4_grouped_tc_w2_kernel(
     constexpr int SA_STRIDE = 80;
 
     const int tile_idx = blockIdx.y;
+    const int n_blk = (static_cast<int>(blockIdx.z) * static_cast<int>(gridDim.x) + static_cast<int>(blockIdx.x)) * BN;
     pdl_wait_producer();
-    if (tile_idx >= *d_num_tiles) return;
+    if (tile_idx >= *d_num_tiles || n_blk >= N) return;
 
     const int tid = threadIdx.x;
     const int warp_id = tid >> 5;
     const int lane = tid & 31;
     const int group = lane >> 2;
     const int tid4 = lane & 3;
-    const int n_blk = blockIdx.x * BN;
     const int wn = warp_id * 16;
     const int sf_row_off = (tid4 & 1) ? (group + 8) : group;
 
@@ -733,7 +755,12 @@ static void dispatch_mxfp4_tc_prefill_impl(
                sc.d_tc_sorted_w, x2_fp8_buf, x2_sc_buf,
                inter_dim, hidden_size, swiglu_limit);
 
-    dim3 g2((hidden_size + 127) / 128, max_tiles);
+    const int n_tiles_w2 = (hidden_size + 127) / 128;
+    const size_t y_bytes = static_cast<size_t>(M) * hidden_size * sizeof(float);
+    const int l2_tiles = static_cast<int>((16ULL * 1024 * 1024) /
+                                          (static_cast<size_t>(std::max(1, M)) * 128 * sizeof(float)));
+    const int swz_w2 = (y_bytes > 20ULL * 1024 * 1024) ? std::clamp(l2_tiles, 4, n_tiles_w2) : n_tiles_w2;
+    dim3 g2(swz_w2, max_tiles, (n_tiles_w2 + swz_w2 - 1) / swz_w2);
     launch_pdl(mxfp4_grouped_tc_w2_kernel<BM>, g2, dim3(256), 0, stream,
                x2_fp8_buf, x2_sc_buf,
                local_experts, sc.d_tc_num_tiles,

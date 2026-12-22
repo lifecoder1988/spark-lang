@@ -22,6 +22,7 @@ namespace spark {
 
 namespace kernels {
 struct DSparkStepOut;
+struct TopKPair;
 }
 
 struct GenerationParams {
@@ -249,7 +250,9 @@ private:
     std::vector<float> forward_batch_tokens(const std::vector<BatchSlice>& slices,
                                             bool all_logits,
                                             bool capture_main_hidden_dev,
-                                            std::vector<int32_t>* out_greedy_ids);
+                                            std::vector<int32_t>* out_greedy_ids,
+                                            int gpu_topk = 0,
+                                            std::vector<kernels::TopKPair>* out_topk_pairs = nullptr);
 
     int window_ring_cap() const {
         return cfg_.sliding_window + std::max(cfg_.sliding_window, 32);
@@ -274,7 +277,9 @@ private:
                                         bool all_logits,
                                         bool capture_main_hidden_dev = false,
                                         std::vector<int32_t>* out_greedy_ids = nullptr,
-                                        const std::vector<ImageInput>* images = nullptr);
+                                        const std::vector<ImageInput>* images = nullptr,
+                                        int gpu_topk = 0,
+                                        std::vector<kernels::TopKPair>* out_topk_pairs = nullptr);
     void run_layer(int layer_id,
                    __nv_bfloat16* h_stream,
                    float* pre_mix,
@@ -324,10 +329,19 @@ private:
                                                 int rows,
                                                 int local_v,
                                                 int vocab_start);
+    std::vector<kernels::TopKPair> distributed_topk_f32(const float* logits_local_dev,
+                                                        int rows,
+                                                        int local_v,
+                                                        int vocab_start,
+                                                        int k);
     int32_t sample_logits(const float* logits_ptr,
                           int vocab_size,
                           const GenerationParams& params,
                           uint64_t& rng_state);
+    int32_t sample_topk_pairs(const kernels::TopKPair* row_pairs,
+                              int avail_k,
+                              const GenerationParams& params,
+                              uint64_t& rng_state);
 
     struct MoEPartition;
     struct GenerateCtx;
@@ -394,10 +408,13 @@ private:
                                const std::vector<BatchSlice>& slices, const std::vector<int>& offsets);
     std::vector<float> batch_run_lm_head(int total_tokens, int v_start, bool all_logits,
                                          const __nv_bfloat16* h_stream, const float* pre_mix,
-                                         std::vector<int32_t>* out_greedy_ids);
+                                         std::vector<int32_t>* out_greedy_ids,
+                                         int gpu_topk = 0,
+                                         std::vector<kernels::TopKPair>* out_topk_pairs = nullptr);
     bool batch_prefill_admitted_slot(const BatchRequest& req, BatchActiveSlot& slot, bool slot_use_radix,
                                      const std::function<bool(int)>& should_stop_slot,
                                      std::vector<float>& logits, std::vector<int32_t>& greedy_ids,
+                                     std::vector<kernels::TopKPair>& topk_pairs,
                                      bool& prefill_cancelled);
     void batch_admit_waiting_requests(const std::vector<BatchRequest>& requests,
                                       const std::function<void(int, int32_t)>& on_slot_token,
@@ -420,7 +437,9 @@ private:
                                            const std::vector<ImageInput>* images,
                                            const std::vector<uint8_t>& chunk_img_mask, int& out_v_start);
     std::vector<float> run_forward_lm_head(int seqlen, bool all_logits, int v_start,
-                                           std::vector<int32_t>* out_greedy_ids);
+                                           std::vector<int32_t>* out_greedy_ids,
+                                           int gpu_topk = 0,
+                                           std::vector<kernels::TopKPair>* out_topk_pairs = nullptr);
 
     void launch_decode_ffn_body(int layer_id, __nv_bfloat16* h_stream, float* pre_mix,
                                 const __nv_bfloat16* h_next, const float* attn_pre);
@@ -541,6 +560,7 @@ private:
     std::vector<uint8_t> engram_wkv_sharded_;
     // Per-layer captured CUDA Graphs: single-rank M=1 FFN + multi-rank segmented M=1..kMaxGraphM!
     static constexpr int kMaxGraphM = 24;
+    static constexpr int kMaxGpuSampleTopK = 256;
     int max_prefill_chunk_ = 2048;
     std::vector<cudaGraphExec_t> decode_ffn_graphs_;
     std::vector<uint8_t> decode_ffn_warmed_;
@@ -619,6 +639,7 @@ private:
     GpuBuffer last_mh_dev_;      // [n_targets, hidden] BF16
     GpuBuffer argmax_vals_dev_;  // [max_chunk] FP32
     GpuBuffer argmax_idxs_dev_;  // [max_chunk] int32
+    GpuBuffer topk_pairs_dev_;   // [max_ver_toks * kMaxGpuSampleTopK] TopKPair
     GpuBuffer pos_dev_;          // [max_chunk] int32 (uploaded once per forward_internal instead of 40x!)
     GpuBuffer image_mask_dev_;   // [max_chunk] uint8 (uploaded when chunk contains VL image tokens)
     std::unique_ptr<VisionEncoder> vision_encoder_;

@@ -669,6 +669,37 @@ int test_http_sse_loopback(const std::string& tok_path) {
         }
     }
 
+    // 9. Omitted max_tokens uses remaining context window + GPU top-k (T>0) + 0-byte TCP probe does not bump http_errors
+    {
+        std::string m_before = tcp_exchange(port, {"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n"});
+        // Perform a 0-byte TCP connect+close probe
+        (void)tcp_exchange(port, {});
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        std::string m_after = tcp_exchange(port, {"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n"});
+        auto extract_errs = [](const std::string& s) -> std::string {
+            auto p = s.find("spark_http_errors_total ");
+            if (p == std::string::npos) return "";
+            auto e = s.find('\n', p);
+            return s.substr(p, e - p);
+        };
+        if (extract_errs(m_before).empty() || extract_errs(m_before) != extract_errs(m_after)) {
+            std::cerr << "FAIL: 0-byte TCP probe incremented spark_http_errors_total ("
+                      << extract_errs(m_before) << " -> " << extract_errs(m_after) << ")\n";
+            rc = 1;
+        }
+
+        std::string body = "{\"model\":\"Spark-Test-Model\",\"stream\":false,\"temperature\":0.6,\"top_k\":20,\"seed\":77,"
+                           "\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+        std::string req = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                          "Content-Type: application/json\r\n"
+                          "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
+        std::string r = tcp_exchange(port, {req});
+        if (r.find("200 OK") == std::string::npos || r.find("\"object\":\"chat.completion\"") == std::string::npos) {
+            std::cerr << "FAIL: omitted max_tokens + T=0.6 GPU top-k chat completion failed: " << r << "\n";
+            rc = 1;
+        }
+    }
+
     srv.request_stop();
     srv_th.join();
     if (rc == 0) std::cout << "[PASS] test_http_sse_loopback (split-TCP, SSE, chunked, smuggling, /ready, /metrics, 400 validation, graceful stop)\n";

@@ -167,6 +167,56 @@ __global__ void add3_f32_inplace_scalar_kernel(
     }
 }
 
+__device__ __forceinline__ void copy_bytes_cta512(
+    const uint8_t* __restrict__ src,
+    uint8_t* __restrict__ dst,
+    size_t bytes) {
+    if (bytes == 0 || !src || !dst) return;
+    const int tid = threadIdx.x;
+    const bool aligned16 = (((reinterpret_cast<uintptr_t>(src) | reinterpret_cast<uintptr_t>(dst)) & 15u) == 0u);
+    if (aligned16) {
+        const size_t n16 = bytes >> 4;
+        const uint4* s16 = reinterpret_cast<const uint4*>(src);
+        uint4* d16 = reinterpret_cast<uint4*>(dst);
+        for (size_t i = static_cast<size_t>(tid); i < n16; i += 512) {
+            d16[i] = s16[i];
+        }
+        const size_t rem_base = n16 << 4;
+        for (size_t k = rem_base + static_cast<size_t>(tid); k < bytes; k += 512) {
+            dst[k] = src[k];
+        }
+    } else {
+        for (size_t k = static_cast<size_t>(tid); k < bytes; k += 512) {
+            dst[k] = src[k];
+        }
+    }
+}
+
+__global__ void __launch_bounds__(512, 1) stage_and_signal_sys_kernel(
+    const uint8_t* __restrict__ src0,
+    uint8_t* __restrict__ dst0,
+    size_t b0,
+    const uint8_t* __restrict__ src1,
+    uint8_t* __restrict__ dst1,
+    size_t b1,
+    uint64_t* __restrict__ doorbell_dev,
+    uint64_t seq) {
+    copy_bytes_cta512(src0, dst0, b0);
+    if (b1 > 0) {
+        copy_bytes_cta512(src1, dst1, b1);
+    }
+    __syncthreads();
+    if (threadIdx.x == 0 && doorbell_dev != nullptr) {
+        __threadfence_system();
+        const unsigned long long seq_ull = static_cast<unsigned long long>(seq);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+        asm volatile("st.release.sys.global.u64 [%0], %1;\n" :: "l"(doorbell_dev), "l"(seq_ull) : "memory");
+#else
+        atomicExch_system(reinterpret_cast<unsigned long long*>(doorbell_dev), seq_ull);
+#endif
+    }
+}
+
 }  // namespace
 
 void launch_add_bf16_inplace(
@@ -257,6 +307,28 @@ void launch_add3_f32_inplace(
         add3_f32_inplace_scalar_kernel<<<blocks, threads, 0, stream>>>(dst, p0, p1, n, dst_rank_pos);
         SPARK_KERNEL_CHECK();
     }
+}
+
+void launch_stage_and_signal_sys(
+    const void* src0,
+    void* dst0,
+    size_t b0,
+    const void* src1,
+    void* dst1,
+    size_t b1,
+    uint64_t* doorbell_dev,
+    uint64_t seq,
+    cudaStream_t stream) {
+    stage_and_signal_sys_kernel<<<1, 512, 0, stream>>>(
+        static_cast<const uint8_t*>(src0),
+        static_cast<uint8_t*>(dst0),
+        b0,
+        static_cast<const uint8_t*>(src1),
+        static_cast<uint8_t*>(dst1),
+        b1,
+        doorbell_dev,
+        seq);
+    SPARK_KERNEL_CHECK();
 }
 
 }  // namespace kernels

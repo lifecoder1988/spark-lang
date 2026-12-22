@@ -484,6 +484,7 @@ void RdmaCommunicator::alloc_and_pin_rail_mrs(RdmaRail& rl, PeerRailQp& pq) {
     }
     pq.send_buf = static_cast<uint8_t*>(sb);
     pq.recv_buf = static_cast<uint8_t*>(rb);
+    pq.send_dev = nullptr;
     pq.recv_dev = nullptr;
     pq.recv_slot = 0;
     std::memset(pq.send_buf, 0, RDMA_STAGE_BYTES);
@@ -499,6 +500,10 @@ void RdmaCommunicator::alloc_and_pin_rail_mrs(RdmaRail& rl, PeerRailQp& pq) {
     if (cudaHostRegister(pq.send_buf, RDMA_STAGE_BYTES, cudaHostRegisterMapped) == cudaSuccess) {
         if (cudaHostRegister(pq.recv_buf, 2 * RDMA_STAGE_BYTES, cudaHostRegisterMapped) == cudaSuccess) {
             pq.cuda_pinned = true;
+            if (cudaHostGetDevicePointer(&pq.send_dev, pq.send_buf, 0) != cudaSuccess) {
+                pq.send_dev = nullptr;
+                cudaGetLastError();
+            }
             if (cudaHostGetDevicePointer(&pq.recv_dev, pq.recv_buf, 0) != cudaSuccess) {
                 pq.recv_dev = nullptr;
                 cudaGetLastError();

@@ -3,6 +3,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <cstddef>
+#include <cstdint>
 
 namespace spark {
 namespace kernels {
@@ -39,6 +40,18 @@ void launch_add3_f32_inplace(
     const float* p1,
     size_t n,
     int dst_rank_pos,
+    cudaStream_t stream);
+
+// Single-CTA NVLink-C2C GPU -> mapped-pinned RDMA staging copy + system-scope release doorbell.
+void launch_stage_and_signal_sys(
+    const void* src0,
+    void* dst0,
+    size_t b0,
+    const void* src1,
+    void* dst1,
+    size_t b1,
+    uint64_t* doorbell_dev,
+    uint64_t seq,
     cudaStream_t stream);
 
 }  // namespace kernels

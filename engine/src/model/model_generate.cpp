@@ -19,6 +19,8 @@ struct DeepSeekV41Model::GenerateCtx {
     bool use_spec = false;
     bool is_greedy = false;
     bool use_gpu_greedy = false;
+    bool use_gpu_topk = false;
+    int eff_gpu_topk = 0;
     bool use_radix = false;
     bool use_copy_drafter = false;
     int block_toks = 4;
@@ -41,6 +43,7 @@ struct DeepSeekV41Model::GenerateCtx {
     float eff_conf_thresh = 0.60f;
     std::vector<float> logits;
     std::vector<int32_t> greedy_ids;
+    std::vector<kernels::TopKPair> topk_pairs;
     std::vector<int32_t> output;
 
     void init_for_request(int plen, const ModelConfig& cfg, const GenerationParams& params,
@@ -54,6 +57,8 @@ struct DeepSeekV41Model::GenerateCtx {
         use_spec = (!constrained && params.enable_dspark && has_dspark);
         is_greedy = (params.temperature <= 0.0f);
         use_gpu_greedy = (is_greedy && !constrained);
+        use_gpu_topk = (!is_greedy && !constrained && params.top_k >= 1 && params.top_k <= kMaxGpuSampleTopK);
+        eff_gpu_topk = use_gpu_topk ? std::min(cfg.vocab_size, params.top_k) : 0;
         use_radix = (!has_images && lossless_moe && model_use_radix && params.enable_radix_cache && radix_cache != nullptr);
         use_copy_drafter = (is_greedy && (params.enable_copy_drafter || RuntimeConfig::global().copy_drafter));
         block_toks = radix_cache ? radix_cache->block_tokens() : 4;
@@ -76,7 +81,10 @@ int32_t DeepSeekV41Model::sample_logits(const float* logits_ptr,
     std::vector<int32_t> idxs(V);
     std::iota(idxs.begin(), idxs.end(), 0);
     std::partial_sort(idxs.begin(), idxs.begin() + k, idxs.end(),
-                      [&](int a, int b) { return logits_ptr[a] > logits_ptr[b]; });
+                      [&](int a, int b) {
+                          return (logits_ptr[a] > logits_ptr[b]) ||
+                                 (logits_ptr[a] == logits_ptr[b] && a < b);
+                      });
 
     const float max_l = logits_ptr[idxs[0]];
     std::vector<float> probs(k);
@@ -105,6 +113,48 @@ int32_t DeepSeekV41Model::sample_logits(const float* logits_ptr,
         if (u <= acc) return idxs[i];
     }
     return idxs[0];
+}
+
+int32_t DeepSeekV41Model::sample_topk_pairs(const kernels::TopKPair* row_pairs,
+                                            int avail_k,
+                                            const GenerationParams& params,
+                                            uint64_t& rng_state) {
+    if (avail_k <= 0 || row_pairs == nullptr || row_pairs[0].idx < 0) return cfg_.eos_token_id;
+    if (params.temperature <= 0.0f || (std::isinf(row_pairs[0].val) && row_pairs[0].val > 0.0f)) {
+        return row_pairs[0].idx;
+    }
+    const int req_k = std::min(avail_k, std::max(1, params.top_k));
+    int k = 0;
+    while (k < req_k && row_pairs[k].idx >= 0) ++k;
+    if (k <= 0) return cfg_.eos_token_id;
+
+    const float max_l = row_pairs[0].val;
+    float probs[kMaxGpuSampleTopK];
+    float sum = 0.0f;
+    for (int i = 0; i < k; ++i) {
+        probs[i] = std::exp((row_pairs[i].val - max_l) / params.temperature);
+        sum += probs[i];
+    }
+    if (!(sum > 0.0f) || !std::isfinite(sum)) return row_pairs[0].idx;
+
+    float cum = 0.0f;
+    int cut = k;
+    for (int i = 0; i < k; ++i) {
+        probs[i] /= sum;
+        cum += probs[i];
+        if (cum >= params.top_p) { cut = i + 1; break; }
+    }
+    rng_state ^= rng_state >> 12;
+    rng_state ^= rng_state << 25;
+    rng_state ^= rng_state >> 27;
+    float u = static_cast<float>((rng_state * 2685821657736338717ULL) >> 40) / static_cast<float>(1ULL << 24);
+    u *= cum;
+    float acc = 0.0f;
+    for (int i = 0; i < cut; ++i) {
+        acc += probs[i];
+        if (u <= acc) return row_pairs[i].idx;
+    }
+    return row_pairs[0].idx;
 }
 
 void DeepSeekV41Model::generate_match_and_restore_radix(const std::vector<int32_t>& prompt_tokens,
@@ -186,10 +236,14 @@ bool DeepSeekV41Model::generate_run_prefill(const std::vector<int32_t>& prompt_t
                 ctx.prefill_cancelled = true;
             }
             {
-                detail::ArgmaxCancelGuard cancel_guard(ctx.use_gpu_greedy && is_last_chunk && ctx.prefill_cancelled);
+                ctx.topk_pairs.clear();
+                detail::ArgmaxCancelGuard cancel_guard((ctx.use_gpu_greedy || ctx.use_gpu_topk) &&
+                                                       is_last_chunk && ctx.prefill_cancelled);
                 ctx.logits = forward_internal(chunk, prefill_pos, false, ctx.use_spec,
                                               (ctx.use_gpu_greedy && is_last_chunk) ? &ctx.greedy_ids : nullptr,
-                                              ctx.has_images ? images : nullptr);
+                                              ctx.has_images ? images : nullptr,
+                                              (ctx.use_gpu_topk && is_last_chunk) ? ctx.eff_gpu_topk : 0,
+                                              (ctx.use_gpu_topk && is_last_chunk) ? &ctx.topk_pairs : nullptr);
             }
             if (ctx.use_spec && ctx.mh_stride > 0) {
                 run_dspark_prefill_seed_dev(main_hidden_dev_.as<__nv_bfloat16>(), prefill_pos, c_len);
@@ -233,6 +287,8 @@ int32_t DeepSeekV41Model::generate_select_next_token(std::vector<float>& step_lo
         if (already_cancelled || (should_stop && should_stop())) {
             out_cancelled = true;
             tok = cfg_.eos_token_id;
+        } else if (ctx.use_gpu_topk && static_cast<int>(ctx.topk_pairs.size()) >= ctx.eff_gpu_topk) {
+            tok = sample_topk_pairs(ctx.topk_pairs.data(), ctx.eff_gpu_topk, params, ctx.rng);
         } else {
             if (logit_processor) logit_processor(step_logits.data(), cfg_.vocab_size);
             tok = sample_logits(step_logits.data(), cfg_.vocab_size, params, ctx.rng);
@@ -308,9 +364,16 @@ void DeepSeekV41Model::generate_sample_verify_tokens(const std::vector<int32_t>&
         } else {
             const int rem_budget = ctx.eff_max_new - static_cast<int>(ctx.output.size());
             for (size_t i = 0; i <= drafts.size(); ++i) {
-                float* row_logits = all_l.data() + i * static_cast<size_t>(cfg_.vocab_size);
-                if (logit_processor) logit_processor(row_logits, cfg_.vocab_size);
-                const int32_t sampled = sample_logits(row_logits, cfg_.vocab_size, params, ctx.rng);
+                int32_t sampled = cfg_.eos_token_id;
+                if (ctx.use_gpu_topk) {
+                    sampled = sample_topk_pairs(
+                        ctx.topk_pairs.data() + i * static_cast<size_t>(ctx.eff_gpu_topk),
+                        ctx.eff_gpu_topk, params, ctx.rng);
+                } else {
+                    float* row_logits = all_l.data() + i * static_cast<size_t>(cfg_.vocab_size);
+                    if (logit_processor) logit_processor(row_logits, cfg_.vocab_size);
+                    sampled = sample_logits(row_logits, cfg_.vocab_size, params, ctx.rng);
+                }
                 verify_toks[i] = sampled;
                 if (i < drafts.size()) {
                     if (sampled != drafts[i] || sampled == cfg_.eos_token_id ||
@@ -342,11 +405,15 @@ void DeepSeekV41Model::generate_verify_and_commit_spec(
     verify_in.insert(verify_in.end(), drafts.begin(), drafts.end());
 
     ctx.greedy_ids.clear();
+    ctx.topk_pairs.clear();
     bool verify_cancelled = (comm_->rank() == 0 && should_stop && should_stop());
     std::vector<float> all_l;
     {
-        detail::ArgmaxCancelGuard cancel_guard(ctx.is_greedy && verify_cancelled);
-        all_l = forward_internal(verify_in, ctx.cur_pos, true, true, ctx.is_greedy ? &ctx.greedy_ids : nullptr);
+        detail::ArgmaxCancelGuard cancel_guard((ctx.is_greedy || ctx.use_gpu_topk) && verify_cancelled);
+        all_l = forward_internal(verify_in, ctx.cur_pos, true, true,
+                                 ctx.is_greedy ? &ctx.greedy_ids : nullptr, nullptr,
+                                 ctx.use_gpu_topk ? ctx.eff_gpu_topk : 0,
+                                 ctx.use_gpu_topk ? &ctx.topk_pairs : nullptr);
     }
 
     std::vector<int32_t> verify_toks;
@@ -485,11 +552,14 @@ bool DeepSeekV41Model::generate_run_plain_step(const GenerationParams& params,
                                                const std::function<bool()>& should_stop,
                                                GenerateCtx& ctx) {
     ctx.greedy_ids.clear();
+    ctx.topk_pairs.clear();
     const bool step_cancel = (comm_->rank() == 0 && should_stop && should_stop());
     {
-        detail::ArgmaxCancelGuard cancel_guard(ctx.use_gpu_greedy && step_cancel);
+        detail::ArgmaxCancelGuard cancel_guard((ctx.use_gpu_greedy || ctx.use_gpu_topk) && step_cancel);
         ctx.logits = forward_internal({ctx.next_tok}, ctx.cur_pos, false, ctx.use_spec,
-                                      ctx.use_gpu_greedy ? &ctx.greedy_ids : nullptr);
+                                      ctx.use_gpu_greedy ? &ctx.greedy_ids : nullptr, nullptr,
+                                      ctx.use_gpu_topk ? ctx.eff_gpu_topk : 0,
+                                      ctx.use_gpu_topk ? &ctx.topk_pairs : nullptr);
     }
     ++ctx.cur_pos;
     bool tok_cancelled = false;

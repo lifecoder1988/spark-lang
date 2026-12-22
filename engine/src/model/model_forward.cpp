@@ -125,6 +125,94 @@ std::vector<int32_t> DeepSeekV41Model::distributed_argmax_f32(const float* logit
     return h_idxs;
 }
 
+std::vector<kernels::TopKPair> DeepSeekV41Model::distributed_topk_f32(const float* logits_local_dev,
+                                                                      int rows,
+                                                                      int local_v,
+                                                                      int vocab_start,
+                                                                      int k) {
+    if (rows <= 0 || k <= 0) return {};
+    const size_t out_cnt = static_cast<size_t>(rows) * static_cast<size_t>(k);
+    if (topk_pairs_dev_.requested_bytes() < out_cnt * sizeof(kernels::TopKPair)) {
+        topk_pairs_dev_.allocate(out_cnt * sizeof(kernels::TopKPair));
+    }
+    const int num_chunks = (local_v + 4095) / 4096;
+    kernels::TopKPair* s1_scratch = (num_chunks > 1)
+        ? scratch_.alloc<kernels::TopKPair>(out_cnt * static_cast<size_t>(num_chunks))
+        : nullptr;
+    kernels::launch_topk_f32(logits_local_dev, topk_pairs_dev_.as<kernels::TopKPair>(),
+                             s1_scratch, rows, local_v, vocab_start, k, stream_);
+    std::vector<kernels::TopKPair> local_p(out_cnt);
+    SPARK_CUDA_CHECK(cudaMemcpyAsync(local_p.data(), topk_pairs_dev_.data(),
+                                     out_cnt * sizeof(kernels::TopKPair),
+                                     cudaMemcpyDeviceToHost, stream_));
+    SPARK_CUDA_CHECK(cudaStreamSynchronize(stream_));
+
+    bool cancel_all = false;
+    const std::vector<uint8_t>* cancel_rows = nullptr;
+    detail::get_argmax_cancel_state(cancel_all, cancel_rows);
+    auto is_row_cancelled = [&](int r) -> bool {
+        if (comm_->rank() != 0) return false;
+        if (cancel_all) return true;
+        return (cancel_rows != nullptr && r >= 0 && static_cast<size_t>(r) < cancel_rows->size() &&
+                (*cancel_rows)[static_cast<size_t>(r)] != 0);
+    };
+
+    const int ws = comm_->world_size();
+    if (ws <= 1) {
+        for (int r = 0; r < rows; ++r) {
+            if (is_row_cancelled(r)) {
+                local_p[static_cast<size_t>(r) * k] = kernels::TopKPair{INFINITY, cfg_.eos_token_id};
+                for (int j = 1; j < k; ++j) local_p[static_cast<size_t>(r) * k + j] = kernels::TopKPair{-INFINITY, -1};
+            }
+        }
+        return local_p;
+    }
+
+    const bool rank_active = (local_v < cfg_.vocab_size || comm_->rank() == 0);
+    for (int r = 0; r < rows; ++r) {
+        auto* rp = local_p.data() + static_cast<size_t>(r) * k;
+        if (is_row_cancelled(r)) {
+            rp[0] = kernels::TopKPair{INFINITY, cfg_.eos_token_id};
+            for (int j = 1; j < k; ++j) rp[j] = kernels::TopKPair{-INFINITY, -1};
+        } else if (!rank_active) {
+            for (int j = 0; j < k; ++j) rp[j] = kernels::TopKPair{-INFINITY, -1};
+        }
+    }
+
+    std::vector<kernels::TopKPair> all_p(static_cast<size_t>(ws) * out_cnt);
+    comm_->all_gather_bytes_host(local_p.data(), all_p.data(), out_cnt * sizeof(kernels::TopKPair));
+
+    std::vector<kernels::TopKPair> merged(out_cnt, kernels::TopKPair{-INFINITY, -1});
+    std::vector<int> cursors(static_cast<size_t>(ws), 0);
+    for (int r = 0; r < rows; ++r) {
+        auto* dst = merged.data() + static_cast<size_t>(r) * k;
+        const auto& p0 = all_p[static_cast<size_t>(r) * k];
+        if (std::isinf(p0.val) && p0.val > 0.0f && p0.idx == cfg_.eos_token_id) {
+            dst[0] = p0;
+            continue;
+        }
+        std::fill(cursors.begin(), cursors.end(), 0);
+        for (int j = 0; j < k; ++j) {
+            int best_w = -1;
+            kernels::TopKPair best{-INFINITY, -1};
+            for (int w = 0; w < ws; ++w) {
+                const int c = cursors[static_cast<size_t>(w)];
+                if (c >= k) continue;
+                const auto& cand = all_p[(static_cast<size_t>(w) * rows + r) * k + c];
+                if (cand.idx < 0) continue;
+                if (best_w < 0 || cand.val > best.val || (cand.val == best.val && cand.idx < best.idx)) {
+                    best = cand;
+                    best_w = w;
+                }
+            }
+            if (best_w < 0) break;
+            dst[j] = best;
+            ++cursors[static_cast<size_t>(best_w)];
+        }
+    }
+    return merged;
+}
+
 std::vector<float> DeepSeekV41Model::forward_logits(const std::vector<int32_t>& tokens,
                                                     int start_pos,
                                                     const std::vector<ImageInput>* images) {
@@ -370,7 +458,9 @@ const uint8_t* DeepSeekV41Model::embed_and_splice_vision(const std::vector<int32
 std::vector<float> DeepSeekV41Model::run_forward_lm_head(int seqlen,
                                                          bool all_logits,
                                                          int v_start,
-                                                         std::vector<int32_t>* out_greedy_ids) {
+                                                         std::vector<int32_t>* out_greedy_ids,
+                                                         int gpu_topk,
+                                                         std::vector<kernels::TopKPair>* out_topk_pairs) {
     const int D = cfg_.hidden_size;
     const int hc = cfg_.hc_mult;
     const auto tf_lm = profile_enabled_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -394,6 +484,14 @@ std::vector<float> DeepSeekV41Model::run_forward_lm_head(int seqlen,
     if (out_greedy_ids != nullptr) {
         const int hs = (local_v < cfg_.vocab_size) ? v_start : 0;
         *out_greedy_ids = distributed_argmax_f32(logits_local_.as<float>(), n_out, local_v, hs);
+        if (profile_enabled_) {
+            prof_.lm_head_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tf_lm).count();
+        }
+        return {};
+    }
+    if (out_topk_pairs != nullptr && gpu_topk > 0) {
+        const int hs = (local_v < cfg_.vocab_size) ? v_start : 0;
+        *out_topk_pairs = distributed_topk_f32(logits_local_.as<float>(), n_out, local_v, hs, gpu_topk);
         if (profile_enabled_) {
             prof_.lm_head_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tf_lm).count();
         }
@@ -426,7 +524,9 @@ std::vector<float> DeepSeekV41Model::forward_internal(const std::vector<int32_t>
                                                       bool all_logits,
                                                       bool capture_main_hidden_dev,
                                                       std::vector<int32_t>* out_greedy_ids,
-                                                      const std::vector<ImageInput>* images) {
+                                                      const std::vector<ImageInput>* images,
+                                                      int gpu_topk,
+                                                      std::vector<kernels::TopKPair>* out_topk_pairs) {
     if (start_pos < 0 || start_pos > rope_len_) {
         throw std::invalid_argument("DeepSeekV41Model::forward_internal: start_pos out of [0, rope_len_] bounds");
     }
@@ -436,6 +536,7 @@ std::vector<float> DeepSeekV41Model::forward_internal(const std::vector<int32_t>
     const int seqlen = static_cast<int>(tokens.size());
     if (seqlen == 0) {
         if (out_greedy_ids) out_greedy_ids->clear();
+        if (out_topk_pairs) out_topk_pairs->clear();
         return {};
     }
 
@@ -497,7 +598,7 @@ std::vector<float> DeepSeekV41Model::forward_internal(const std::vector<int32_t>
                   shared_x_norm, use_prefill_xnorm_pipe ? &x_norm_ready : nullptr, layer_base_mark);
     }
 
-    return run_forward_lm_head(seqlen, all_logits, v_start, out_greedy_ids);
+    return run_forward_lm_head(seqlen, all_logits, v_start, out_greedy_ids, gpu_topk, out_topk_pairs);
 }
 
 }  // namespace spark

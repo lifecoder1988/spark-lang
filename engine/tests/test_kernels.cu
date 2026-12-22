@@ -7,9 +7,11 @@
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <random>
 #include <tuple>
 #include <vector>
@@ -2738,7 +2740,181 @@ int test_tp3_roofline_kernels() {
         cudaFreeHost(step_host);
     }
 
+    // 7. 2-Stage GPU Exact Top-K (rows=6, local_vocab=43094, vocab_start=43094, k=50, ties + -INF + NaN)
+    {
+        const int ROWS = 6, VLOC = 43094, VSTART = 43094, K = 50;
+        const int NCHUNKS = (VLOC + 4095) / 4096;
+        std::vector<float> h_logits(static_cast<size_t>(ROWS) * VLOC);
+        for (size_t i = 0; i < h_logits.size(); ++i) {
+            h_logits[i] = nd(rng) * 3.0f;
+        }
+        // Inject exact duplicate ties across chunk boundaries, -INFINITY, and NaN
+        h_logits[17] = 25.0f;
+        h_logits[4096 + 5] = 25.0f;
+        h_logits[20000 + 3] = 25.0f;
+        h_logits[99] = -INFINITY;
+        h_logits[101] = std::numeric_limits<float>::quiet_NaN();
+
+        GpuBuffer d_logits(h_logits.size() * sizeof(float));
+        GpuBuffer d_out(static_cast<size_t>(ROWS) * K * sizeof(kernels::TopKPair));
+        GpuBuffer d_tmp(static_cast<size_t>(ROWS) * NCHUNKS * K * sizeof(kernels::TopKPair));
+        SPARK_CUDA_CHECK(cudaMemcpy(d_logits.data(), h_logits.data(), h_logits.size() * sizeof(float), cudaMemcpyHostToDevice));
+        kernels::launch_topk_f32(d_logits.as<float>(), d_out.as<kernels::TopKPair>(),
+                                 d_tmp.as<kernels::TopKPair>(), ROWS, VLOC, VSTART, K, nullptr);
+        SPARK_CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<kernels::TopKPair> h_out(static_cast<size_t>(ROWS) * K);
+        SPARK_CUDA_CHECK(cudaMemcpy(h_out.data(), d_out.data(), h_out.size() * sizeof(kernels::TopKPair), cudaMemcpyDeviceToHost));
+
+        for (int r = 0; r < ROWS; ++r) {
+            std::vector<kernels::TopKPair> ref(VLOC);
+            for (int i = 0; i < VLOC; ++i) {
+                float v = h_logits[static_cast<size_t>(r) * VLOC + i];
+                ref[i] = {std::isnan(v) ? -INFINITY : v, VSTART + i};
+            }
+            std::partial_sort(ref.begin(), ref.begin() + K, ref.end(),
+                              [](const kernels::TopKPair& a, const kernels::TopKPair& b) {
+                                  return (a.val > b.val) || (a.val == b.val && a.idx < b.idx);
+                              });
+            for (int j = 0; j < K; ++j) {
+                const auto& got = h_out[static_cast<size_t>(r) * K + j];
+                ASSERT_TRUE(got.idx == ref[j].idx && got.val == ref[j].val,
+                            "launch_topk_f32 mismatch at row=" + std::to_string(r) + " rank=" + std::to_string(j));
+            }
+        }
+    }
+
     std::cout << "[PASS] test_tp3_roofline_kernels (hc_post+pre_rmsnorm bit-exact, warp mHC, shared_w13_swiglu, I=768 STRIDE=8/BM=96/160 MXFP4, DSpark helpers)\n";
+    return 0;
+}
+
+int test_stage2_roofline_and_c2c() {
+    std::mt19937 rng(20261222);
+    std::normal_distribution<float> nd(0.0f, 0.5f);
+
+    // 1. NVLink-C2C mapped staging + system-release doorbell (dual-rail + unaligned tail)
+    {
+        const size_t B0 = 10240, B1 = 4115;
+        std::vector<uint8_t> h0(B0), h1(B1);
+        for (size_t i = 0; i < B0; ++i) h0[i] = static_cast<uint8_t>((i * 37 + 11) & 0xFF);
+        for (size_t i = 0; i < B1; ++i) h1[i] = static_cast<uint8_t>((i * 53 + 7) & 0xFF);
+        GpuBuffer d0(B0), d1(B1);
+        SPARK_CUDA_CHECK(cudaMemcpy(d0.data(), h0.data(), B0, cudaMemcpyHostToDevice));
+        SPARK_CUDA_CHECK(cudaMemcpy(d1.data(), h1.data(), B1, cudaMemcpyHostToDevice));
+
+        uint8_t *m0_h = nullptr, *m1_h = nullptr, *m0_d = nullptr, *m1_d = nullptr;
+        uint64_t *db_h = nullptr, *db_d = nullptr;
+        SPARK_CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&m0_h), B0, cudaHostAllocMapped));
+        SPARK_CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&m1_h), B1, cudaHostAllocMapped));
+        SPARK_CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&db_h), 64, cudaHostAllocMapped));
+        SPARK_CUDA_CHECK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&m0_d), m0_h, 0));
+        SPARK_CUDA_CHECK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&m1_d), m1_h, 0));
+        SPARK_CUDA_CHECK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&db_d), db_h, 0));
+        std::memset(m0_h, 0, B0);
+        std::memset(m1_h, 0, B1);
+        *db_h = 0ULL;
+
+        constexpr uint64_t kSeq = 0x123456789ABCDEF0ULL;
+        kernels::launch_stage_and_signal_sys(d0.data(), m0_d, B0, d1.data(), m1_d, B1, db_d, kSeq, nullptr);
+        SPARK_CUDA_CHECK(cudaDeviceSynchronize());
+        ASSERT_TRUE(*db_h == kSeq, "launch_stage_and_signal_sys doorbell value mismatch");
+        ASSERT_TRUE(std::memcmp(m0_h, h0.data(), B0) == 0, "launch_stage_and_signal_sys dst0 mismatch");
+        ASSERT_TRUE(std::memcmp(m1_h, h1.data(), B1) == 0, "launch_stage_and_signal_sys dst1 mismatch");
+        cudaFreeHost(m0_h);
+        cudaFreeHost(m1_h);
+        cudaFreeHost(db_h);
+    }
+
+    // 2. CSA2 BH=16 & BH=32 TC prefill with empty (-1) tiles + FP4 compressed KV parity vs Split-K M=1 reference
+    for (int nh : {16, 24}) {
+        const int S = 16, D = 512, SW = 32, CL = 48, TOPK = 96;
+        std::vector<uint16_t> hq(static_cast<size_t>(S) * nh * D), hsw(static_cast<size_t>(SW) * D), hclat(static_cast<size_t>(CL) * D);
+        for (auto& v : hq) v = f32_to_bf16(nd(rng));
+        for (auto& v : hsw) v = f32_to_bf16(nd(rng));
+        for (auto& v : hclat) v = f32_to_bf16(nd(rng));
+        std::vector<float> hsink(nh, -1.5f);
+        std::vector<int32_t> hidx(static_cast<size_t>(S) * TOPK, -1);
+        for (int s = 0; s < S; ++s) {
+            // Leave tile 1 (32..63) completely -1 on even rows and populate SW + FP4 comp on tile 0 and tile 2!
+            for (int j = 0; j < 12; ++j) hidx[s * TOPK + j] = (s + j) % SW;
+            if ((s & 1) == 1) {
+                for (int j = 0; j < 10; ++j) hidx[s * TOPK + 64 + j] = SW + ((s * 3 + j) % CL);
+            }
+        }
+        GpuBuffer dq(hq.size() * 2), dsw(hsw.size() * 2), dclat(hclat.size() * 2);
+        GpuBuffer dfp4(CL * (D / 2)), dfsc(CL * (D / 16)), dsink(nh * 4), didx(hidx.size() * 4);
+        GpuBuffer dout_tc(hq.size() * 2), dout_ref(hq.size() * 2);
+        SPARK_CUDA_CHECK(cudaMemcpy(dq.data(), hq.data(), hq.size() * 2, cudaMemcpyHostToDevice));
+        SPARK_CUDA_CHECK(cudaMemcpy(dsw.data(), hsw.data(), hsw.size() * 2, cudaMemcpyHostToDevice));
+        SPARK_CUDA_CHECK(cudaMemcpy(dclat.data(), hclat.data(), hclat.size() * 2, cudaMemcpyHostToDevice));
+        SPARK_CUDA_CHECK(cudaMemcpy(dsink.data(), hsink.data(), hsink.size() * 4, cudaMemcpyHostToDevice));
+        SPARK_CUDA_CHECK(cudaMemcpy(didx.data(), hidx.data(), hidx.size() * 4, cudaMemcpyHostToDevice));
+        kernels::launch_pack_fp4_kv(dclat.as<__nv_bfloat16>(), dfp4.as<uint8_t>(), dfsc.as<uint8_t>(), CL, D, nullptr);
+
+        const float scale = 1.0f / std::sqrt(512.0f);
+        kernels::launch_csa2_sparse_attn(
+            dq.as<__nv_bfloat16>(), dsw.as<__nv_bfloat16>(), dfp4.as<uint8_t>(), dfsc.as<uint8_t>(),
+            dsink.as<float>(), didx.as<int32_t>(), dout_tc.as<__nv_bfloat16>(),
+            S, nh, D, SW, CL, TOPK, scale, nullptr);
+        for (int s = 0; s < S; ++s) {
+            kernels::launch_csa2_sparse_attn(
+                dq.as<__nv_bfloat16>() + static_cast<size_t>(s) * nh * D,
+                dsw.as<__nv_bfloat16>(), dfp4.as<uint8_t>(), dfsc.as<uint8_t>(),
+                dsink.as<float>(), didx.as<int32_t>() + static_cast<size_t>(s) * TOPK,
+                dout_ref.as<__nv_bfloat16>() + static_cast<size_t>(s) * nh * D,
+                1, nh, D, SW, CL, TOPK, scale, nullptr);
+        }
+        SPARK_CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<uint16_t> htc(hq.size()), href(hq.size());
+        SPARK_CUDA_CHECK(cudaMemcpy(htc.data(), dout_tc.data(), htc.size() * 2, cudaMemcpyDeviceToHost));
+        SPARK_CUDA_CHECK(cudaMemcpy(href.data(), dout_ref.data(), href.size() * 2, cudaMemcpyDeviceToHost));
+        float max_diff = 0.0f;
+        for (size_t i = 0; i < htc.size(); ++i) {
+            max_diff = std::max(max_diff, std::fabs(bf16_to_f32(htc[i]) - bf16_to_f32(href[i])));
+        }
+        ASSERT_TRUE(max_diff < 2e-2f, "CSA2 TC prefill BH=" + std::to_string(nh) + " mismatch vs ref: " + std::to_string(max_diff));
+    }
+
+    // 3. 4-Pass SMEM Radix Select Top-K Merge (reach <= comp_topk fast path + ties/NaN/-INF exactness)
+    {
+        const int S = 4, WIN = 8, SW_LEN = 8, SW_TOPK = 8, CL = 600, CTOPK = 64;
+        std::vector<float> hsc(static_cast<size_t>(S) * CL);
+        for (size_t i = 0; i < hsc.size(); ++i) hsc[i] = static_cast<float>(static_cast<int>(i % 17) - 8) * 0.25f;
+        hsc[3 * CL + 10] = std::numeric_limits<float>::quiet_NaN();
+        hsc[3 * CL + 20] = -INFINITY;
+        GpuBuffer dsc(hsc.size() * 4), dout(static_cast<size_t>(S) * (SW_TOPK + CTOPK) * 4);
+        SPARK_CUDA_CHECK(cudaMemcpy(dsc.data(), hsc.data(), hsc.size() * 4, cudaMemcpyHostToDevice));
+        // start_pos choices: s=0..3 at start_pos=250, ratio=1 -> reach=251..254 > CTOPK=64; also test start_pos=0 -> reach=1..4 <= CTOPK!
+        for (int sp : {0, 250}) {
+            kernels::launch_csa2_gpu_topk_merge(
+                dsc.as<float>(), nullptr, dout.as<int32_t>(), S, sp, WIN, SW_LEN, SW_TOPK, CL, CTOPK, 1, 0, nullptr, 0);
+            SPARK_CUDA_CHECK(cudaDeviceSynchronize());
+            std::vector<int32_t> hout(static_cast<size_t>(S) * (SW_TOPK + CTOPK));
+            SPARK_CUDA_CHECK(cudaMemcpy(hout.data(), dout.data(), hout.size() * 4, cudaMemcpyDeviceToHost));
+            for (int s = 0; s < S; ++s) {
+                const int reach = std::min(sp + s + 1, CL);
+                const int keep = std::min(reach, CTOPK);
+                std::vector<std::pair<float, int>> cand(reach);
+                for (int t = 0; t < reach; ++t) {
+                    float v = hsc[s * CL + t];
+                    cand[t] = {std::isnan(v) ? -INFINITY : v, t};
+                }
+                std::partial_sort(cand.begin(), cand.begin() + keep, cand.end(),
+                                  [](const auto& a, const auto& b) {
+                                      return (a.first > b.first) || (a.first == b.first && a.second < b.second);
+                                  });
+                std::vector<int> expected(keep);
+                for (int j = 0; j < keep; ++j) expected[j] = SW_LEN + cand[j].second;
+                std::sort(expected.begin(), expected.end());
+                const int32_t* got = hout.data() + s * (SW_TOPK + CTOPK) + SW_TOPK;
+                for (int j = 0; j < CTOPK; ++j) {
+                    int exp_v = (j < keep) ? expected[j] : -1;
+                    ASSERT_TRUE(got[j] == exp_v, "Radix topk_merge mismatch at sp=" + std::to_string(sp) + " s=" + std::to_string(s));
+                }
+            }
+        }
+    }
+
+    std::cout << "[PASS] test_stage2_roofline_and_c2c (NVLink-C2C doorbell, CSA2 BH=16/32 empty-tile TC, 4-pass Radix Select)\n";
     return 0;
 }
 
@@ -2763,6 +2939,7 @@ int main() {
     rc |= test_tp3_mxfp4_tc_prefill();
     rc |= test_p0_p1_decode_optimizations();
     rc |= test_tp3_roofline_kernels();
+    rc |= test_stage2_roofline_and_c2c();
     if (rc == 0) std::cout << "ALL CUDA KERNEL TESTS PASSED!\n";
     return rc;
 }

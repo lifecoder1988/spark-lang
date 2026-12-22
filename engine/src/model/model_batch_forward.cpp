@@ -338,7 +338,9 @@ std::vector<float> DeepSeekV41Model::batch_run_lm_head(int M,
                                                        bool all_logits,
                                                        const __nv_bfloat16* h_stream,
                                                        const float* pre_mix,
-                                                       std::vector<int32_t>* out_greedy_ids) {
+                                                       std::vector<int32_t>* out_greedy_ids,
+                                                       int gpu_topk,
+                                                       std::vector<kernels::TopKPair>* out_topk_pairs) {
     const int D = cfg_.hidden_size;
     const int hc = cfg_.hc_mult;
     scratch_.reset();
@@ -358,6 +360,11 @@ std::vector<float> DeepSeekV41Model::batch_run_lm_head(int M,
     if (out_greedy_ids != nullptr) {
         const int hs = (local_v < cfg_.vocab_size) ? v_start : 0;
         *out_greedy_ids = distributed_argmax_f32(logits_local_.as<float>(), n_out, local_v, hs);
+        return {};
+    }
+    if (out_topk_pairs != nullptr && gpu_topk > 0) {
+        const int hs = (local_v < cfg_.vocab_size) ? v_start : 0;
+        *out_topk_pairs = distributed_topk_f32(logits_local_.as<float>(), n_out, local_v, hs, gpu_topk);
         return {};
     }
     std::vector<float> logits(static_cast<size_t>(n_out) * cfg_.vocab_size);
@@ -381,7 +388,9 @@ std::vector<float> DeepSeekV41Model::batch_run_lm_head(int M,
 std::vector<float> DeepSeekV41Model::forward_batch_tokens(const std::vector<BatchSlice>& slices,
                                                           bool all_logits,
                                                           bool capture_main_hidden_dev,
-                                                          std::vector<int32_t>* out_greedy_ids) {
+                                                          std::vector<int32_t>* out_greedy_ids,
+                                                          int gpu_topk,
+                                                          std::vector<kernels::TopKPair>* out_topk_pairs) {
     batch_host_off_ = 0;
     std::vector<int> offsets;
     std::vector<int32_t> flat_toks;
@@ -389,6 +398,7 @@ std::vector<float> DeepSeekV41Model::forward_batch_tokens(const std::vector<Batc
     const int M = batch_prepare_flat_inputs(slices, offsets, flat_toks, flat_pos);
     if (M == 0) {
         if (out_greedy_ids) out_greedy_ids->clear();
+        if (out_topk_pairs) out_topk_pairs->clear();
         return {};
     }
 
@@ -453,7 +463,8 @@ std::vector<float> DeepSeekV41Model::forward_batch_tokens(const std::vector<Batc
         batch_run_eager_layer(l, M, h_stream, pre_mix, slices, offsets);
     }
 
-    return batch_run_lm_head(M, v_start, all_logits, h_stream, pre_mix, out_greedy_ids);
+    return batch_run_lm_head(M, v_start, all_logits, h_stream, pre_mix,
+                             out_greedy_ids, gpu_topk, out_topk_pairs);
 }
 
 }  // namespace spark

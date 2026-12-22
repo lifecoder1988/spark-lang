@@ -510,6 +510,23 @@ void launch_argmax_f32(
     int vocab_start,
     cudaStream_t stream);
 
+struct TopKPair {
+    float val;
+    int32_t idx;
+};
+
+// Fast 2-stage GPU row-wise exact top-k (1 <= k <= 256) over [rows, local_vocab] -> sorted descending
+// TopKPair[rows, k] with deterministic tie-breaking (higher val, then lower global_idx = vocab_start + local_idx).
+void launch_topk_f32(
+    const float* logits,
+    TopKPair* out_pairs,
+    TopKPair* stage1_scratch,
+    int rows,
+    int local_vocab,
+    int vocab_start,
+    int k,
+    cudaStream_t stream);
+
 // GPU-only hc-mean capture for DSpark target layers (eliminates 3 host syncs + D2H/H2D per verify!)
 void launch_hc_mean_capture(
     const __nv_bfloat16* h,

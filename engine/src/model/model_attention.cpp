@@ -216,7 +216,7 @@ void DeepSeekV41Model::attn_update_kv_source_compressor(int layer_id, const __nv
     if (ratio == 1) {
         kernels::launch_linear(x_norm, *comp_wkv, comp_lat, seqlen, cfg_.head_dim, cfg_.hidden_size, false, stream_);
         new_groups = seqlen;
-    } else if (ratio == 2 && seqlen <= 31 && kc.comp_kv_ring_dev.bytes() > 0) {
+    } else if (ratio == 2 && kc.comp_kv_ring_dev.bytes() > 0) {
         auto* raw_kv = scratch_.alloc<float>(static_cast<size_t>(seqlen) * cfg_.head_dim);
         auto* raw_sc = scratch_.alloc<float>(static_cast<size_t>(seqlen) * cfg_.head_dim);
         kernels::launch_linear_f32_out(x_norm, *comp_wkv, raw_kv, seqlen, cfg_.head_dim, cfg_.hidden_size, false, stream_);
@@ -336,6 +336,8 @@ void DeepSeekV41Model::run_attention_kv_slice(int layer_id, const __nv_bfloat16*
                                       comp_len, comp_topk, merge_mode, idx_sc_ptr, cand_mask_ptr);
     }
     const int total_topk = sw_topk + comp_topk;
+    const size_t need_topk_b = static_cast<size_t>(seqlen) * std::max(1, total_topk) * sizeof(int32_t);
+    if (shared_topk_idxs_dev_.bytes() < need_topk_b) shared_topk_idxs_dev_.allocate(need_topk_b);
     kernels::launch_csa2_gpu_topk_merge(idx_sc_ptr, cand_mask_ptr, shared_topk_idxs_dev_.as<int32_t>(),
                                         seqlen, start_pos, win, sw_len, sw_topk, comp_len, comp_topk,
                                         ratio, merge_mode, stream_, sw_hist_len);
@@ -370,7 +372,7 @@ int DeepSeekV41Model::attn_batch_check_fast_path(int layer_id, int total_tokens,
             return 0;
         }
         seen_slots_lo |= (1ULL << sl.slot_idx);
-        if (is_kv_src && ratio == 2 && (len > 31 || batch_slots_[sl.slot_idx].kv_caches[layer_id].comp_kv_ring_dev.bytes() == 0)) {
+        if (len >= 16 || (is_kv_src && ratio == 2 && batch_slots_[sl.slot_idx].kv_caches[layer_id].comp_kv_ring_dev.bytes() == 0)) {
             return 0;
         }
         check_cursor += len;

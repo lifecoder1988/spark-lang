@@ -97,6 +97,21 @@ RdmaCommunicator::RdmaCommunicator(const TopologyConfig& topo)
             setup_peer_rails(p);
         }
 
+        void* db_mem = nullptr;
+        if (posix_memalign(&db_mem, 4096, 4096) == 0 && db_mem != nullptr) {
+            std::memset(db_mem, 0, 4096);
+            doorbell_host_ = static_cast<uint64_t*>(db_mem);
+            if (cudaHostRegister(doorbell_host_, 4096, cudaHostRegisterMapped) == cudaSuccess) {
+                doorbell_pinned_ = true;
+                if (cudaHostGetDevicePointer(&doorbell_dev_, doorbell_host_, 0) != cudaSuccess) {
+                    doorbell_dev_ = nullptr;
+                    cudaGetLastError();
+                }
+            } else {
+                cudaGetLastError();
+            }
+        }
+
         // On 3-node switchless triangle (world_size == 3), cross-register q_lo.send_buf onto q_hi.qp->pd
         // so both peers' ConnectX-7 HCAs DMA-read the single GPU->pinned D2H staging buffer with zero host memcpy.
         if (world_size_ == 3) {
@@ -156,11 +171,27 @@ void RdmaCommunicator::cleanup() noexcept {
                 cudaGetLastError();
                 pq.cuda_pinned = false;
             }
+            pq.send_dev = nullptr;
+            pq.recv_dev = nullptr;
             if (pq.send_buf) { std::free(pq.send_buf); pq.send_buf = nullptr; }
             if (pq.recv_buf) { std::free(pq.recv_buf); pq.recv_buf = nullptr; }
         }
         pc.n_rails = 0;
         if (pc.ctrl_fd >= 0) { ::close(pc.ctrl_fd); pc.ctrl_fd = -1; }
+    }
+    if (d2h_done_ev_[0]) { cudaEventDestroy(d2h_done_ev_[0]); d2h_done_ev_[0] = nullptr; }
+    if (d2h_done_ev_[1]) { cudaEventDestroy(d2h_done_ev_[1]); d2h_done_ev_[1] = nullptr; }
+    if (pipe_ready_ev_) { cudaEventDestroy(pipe_ready_ev_); pipe_ready_ev_ = nullptr; }
+    if (d2h_stream_) { cudaStreamDestroy(d2h_stream_); d2h_stream_ = nullptr; }
+    if (doorbell_pinned_ && doorbell_host_) {
+        cudaHostUnregister(doorbell_host_);
+        cudaGetLastError();
+        doorbell_pinned_ = false;
+    }
+    doorbell_dev_ = nullptr;
+    if (doorbell_host_) {
+        std::free(doorbell_host_);
+        doorbell_host_ = nullptr;
     }
     for (auto& rl : rails_) {
         if (rl.pd) { ibv_dealloc_pd(rl.pd); rl.pd = nullptr; }
@@ -171,8 +202,14 @@ void RdmaCommunicator::cleanup() noexcept {
 
 void RdmaCommunicator::ensure_slot_idle(PeerRailQp& pq, uint32_t slot) {
     if (pq.recv_slot_busy[slot]) {
-        SPARK_CUDA_CHECK(cudaEventSynchronize(pq.recv_slot_ev[slot]));
+        if (pq.recv_slot_has_ev[slot]) {
+            SPARK_CUDA_CHECK(cudaEventSynchronize(pq.recv_slot_ev[slot]));
+        } else {
+            SPARK_CUDA_CHECK(cudaStreamSynchronize(pq.recv_slot_stream[slot]));
+        }
         pq.recv_slot_busy[slot] = false;
+        pq.recv_slot_has_ev[slot] = false;
+        pq.recv_slot_stream[slot] = nullptr;
     }
 }
 
@@ -182,6 +219,28 @@ void RdmaCommunicator::mark_slot_busy(PeerRailQp& pq, uint32_t slot, cudaStream_
     }
     SPARK_CUDA_CHECK(cudaEventRecord(pq.recv_slot_ev[slot], stream));
     pq.recv_slot_busy[slot] = true;
+    pq.recv_slot_has_ev[slot] = true;
+    pq.recv_slot_stream[slot] = stream;
+}
+
+void RdmaCommunicator::mark_slot_busy_stream(PeerRailQp& pq, uint32_t slot, cudaStream_t stream) noexcept {
+    pq.recv_slot_busy[slot] = true;
+    pq.recv_slot_has_ev[slot] = false;
+    pq.recv_slot_stream[slot] = stream;
+}
+
+void RdmaCommunicator::retire_slots_for_stream(cudaStream_t stream) noexcept {
+    for (auto& pc : peers_) {
+        for (int r = 0; r < pc.n_rails; ++r) {
+            auto& pq = pc.rails[r];
+            for (uint32_t s = 0; s < 2; ++s) {
+                if (pq.recv_slot_busy[s] && !pq.recv_slot_has_ev[s] && pq.recv_slot_stream[s] == stream) {
+                    pq.recv_slot_busy[s] = false;
+                    pq.recv_slot_stream[s] = nullptr;
+                }
+            }
+        }
+    }
 }
 
 void RdmaCommunicator::ensure_send_idle(PeerRailQp& pq) {
@@ -499,7 +558,11 @@ void RdmaCommunicator::rdma_exchange_two_peers_dual_rail_inplace(int p_lo,
                                                                  size_t& o_hi0,
                                                                  uint32_t& s_hi1,
                                                                  size_t& o_hi1,
-                                                                 bool share_lo_send) {
+                                                                 bool share_lo_send,
+                                                                 size_t tx_offset) {
+    if (tx_offset + b0 > RDMA_STAGE_BYTES || tx_offset + b1 > RDMA_STAGE_BYTES) {
+        throw std::runtime_error("4-rail 3-node RDMA slice exceeds persistent MR size");
+    }
     PeerRailQp& lo0 = pc_lo.rails[0]; PeerRailQp& lo1 = pc_lo.rails[1];
     PeerRailQp& hi0 = pc_hi.rails[0]; PeerRailQp& hi1 = pc_hi.rails[1];
     s_lo0 = lo0.recv_slot; s_lo1 = lo1.recv_slot;
@@ -534,12 +597,12 @@ void RdmaCommunicator::rdma_exchange_two_peers_dual_rail_inplace(int p_lo,
     };
     const bool use_sh0 = share_lo_send && (hi0.shared_lo_send_mr != nullptr);
     const bool use_sh1 = share_lo_send && (hi1.shared_lo_send_mr != nullptr);
-    post_one(lo0, lo0.send_buf, lo0.send_mr->lkey, s_lo0, b0, static_cast<uint64_t>(p_lo) * 16 + 0);
-    post_one(lo1, lo1.send_buf, lo1.send_mr->lkey, s_lo1, b1, static_cast<uint64_t>(p_lo) * 16 + 4);
-    post_one(hi0, use_sh0 ? lo0.send_buf : hi0.send_buf,
+    post_one(lo0, lo0.send_buf + tx_offset, lo0.send_mr->lkey, s_lo0, b0, static_cast<uint64_t>(p_lo) * 16 + 0);
+    post_one(lo1, lo1.send_buf + tx_offset, lo1.send_mr->lkey, s_lo1, b1, static_cast<uint64_t>(p_lo) * 16 + 4);
+    post_one(hi0, (use_sh0 ? lo0.send_buf : hi0.send_buf) + tx_offset,
              use_sh0 ? hi0.shared_lo_send_mr->lkey : hi0.send_mr->lkey,
              s_hi0, b0, static_cast<uint64_t>(p_hi) * 16 + 0);
-    post_one(hi1, use_sh1 ? lo1.send_buf : hi1.send_buf,
+    post_one(hi1, (use_sh1 ? lo1.send_buf : hi1.send_buf) + tx_offset,
              use_sh1 ? hi1.shared_lo_send_mr->lkey : hi1.send_mr->lkey,
              s_hi1, b1, static_cast<uint64_t>(p_hi) * 16 + 4);
 

@@ -3,6 +3,7 @@
 #include "http_server_internal.hpp"
 #include "spark/constrained_decoder.hpp"
 #include "spark/json_lite.hpp"
+#include "spark/log.hpp"
 #include "spark/vision.hpp"
 
 #include <algorithm>
@@ -358,6 +359,7 @@ void OpenAIServer::send_error_resp(int client_fd,
                                    const std::string& type,
                                    const std::string& code) {
     metrics_http_errors_.fetch_add(1, std::memory_order_relaxed);
+    SPARK_LOG_DEBUG("HTTP error response (" << status << "): " << message);
     http::send_openai_error(client_fd, status, message, type, code);
 }
 
@@ -406,6 +408,8 @@ bool OpenAIServer::parse_common_sampling_params(int client_fd,
         if (!max_tok_v->is_strict_int(mt)) return fail("'max_tokens' must be an integer");
         if (mt <= 0) return fail("'max_tokens' must be >= 1");
         pr.params.max_new_tokens = static_cast<int>(std::min<int64_t>(mt, model_.config().runtime_max_seq_len));
+    } else {
+        pr.params.max_new_tokens = model_.config().runtime_max_seq_len;
     }
     if (const auto* v = root.find("temperature"); v && !v->is_null()) {
         if (!v->is_number()) return fail("'temperature' must be a number");

@@ -319,6 +319,9 @@ void test_http_rfc9112_smuggling_guards() {
                               "Transfer-Encoding: chunked\r\n\r\n0x2\r\n{}\r\n0\r\n\r\n",
                               req, st),
                "0x chunked prefix rejected");
+    // 5. Zero-byte TCP liveness probe (EOF before any byte) must return empty err_status, whereas truncated header returns 400.
+    CHECK_TRUE(!feed_raw_http("", req, st) && st.empty(), "0-byte TCP probe closes quietly without 400");
+    CHECK_TRUE(!feed_raw_http("GET /health", req, st) && st == "400 Bad Request", "truncated HTTP header rejected with 400");
 }
 
 void test_engram_hasher_and_spke_nvme() {

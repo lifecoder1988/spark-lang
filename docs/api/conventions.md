@@ -30,7 +30,7 @@ applies_to:
 - **HTTP/1.1 读帧限制**：请求头上限 `64 KiB`（超限返回 `431`），请求体上限 `32 MiB`（超限返回 `413`，适配多模态 Base64 图片），支持 `Content-Length` 与 `Transfer-Encoding: chunked` 以及 `Expect: 100-continue`；同时携带 `Content-Length` 与 `Transfer-Encoding` 或重复冲突 `Content-Length` 一律返回 `400`。
 - **严格 JSON 解析**：采用零依赖 RFC 8259 递归下降解析器（最大嵌套深度 64，支持 `\uXXXX` 与 UTF-16 代理对），解析失败或缺少必填字段返回 `400 Bad Request`，绝不静默回退默认 prompt。
 - **参数范围校验**：
-  - `max_tokens` / `max_completion_tokens`：整数 `>= 1`，自动裁剪至 `runtime_max_seq_len - prompt_len + 1`。
+  - `max_tokens` / `max_completion_tokens`：整数 `>= 1`，自动裁剪至 `runtime_max_seq_len - prompt_len + 1`；省略或为 `null` 时默认使用剩余上下文窗口 `runtime_max_seq_len - prompt_len + 1`。
   - `temperature`：有限浮点数 `[0.0, 2.0]`；`top_p`：`(0.0, 1.0]`；`top_k`：`>= 1`；`expert_topp`：`(0.0, 1.0]`；`reasoning_effort`：整数 `[1, 100]` 或 `"low"`/`"medium"`/`"high"`/`"max"`。
   - `messages`：非空数组，支持 `system`/`developer`/`user`/`assistant`/`tool` 角色（含 `assistant.tool_calls`、`tool.tool_call_id` 自动按调用顺序归并 `<tool_result>`），`content` 支持字符串、`null` 或多模态数组（`text`、`image_url`、`image`）。
   - `tools` & `tool_choice`：支持官方 DeepSeek-V4.1 `<｜DSML｜ calls>` / `<｜DSML｜ invoke>` / `<｜DSML｜ parameter>` 模板渲染与解析，支持 `tool_choice`（`"auto"` / `"none"` / `"required"` / `{"type":"function","function":{"name":...}}`），解析输出 `choices[0].message.tool_calls`、`reasoning_content` 与 `finish_reason: "tool_calls"`。

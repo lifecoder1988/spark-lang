@@ -20,6 +20,7 @@ namespace spark {
 namespace rdma_internal {
 
 constexpr size_t RDMA_STAGE_BYTES = 8 * 1024 * 1024;  // 8 MiB persistent MR per peer per rail
+constexpr size_t RDMA_C2C_DOORBELL_MAX_BYTES = 256 * 1024;  // <= 256 KiB uses NVLink-C2C mapped kernel doorbell
 constexpr int MAX_RDMA_RAILS = 4;                     // Up to 4 ConnectX-7 HCAs per DGX Spark (2x dual-rail per edge in 3-node mesh)
 constexpr int MAX_PEER_RAILS = 2;                     // Up to 2 parallel rails per peer edge (400GbE)
 
@@ -118,6 +119,7 @@ struct PeerRailQp {
     ibv_mr* shared_lo_send_mr = nullptr;  // 3-node triangle: q_lo.send_buf registered on q_hi.qp->pd for zero-memcpy TX
     uint8_t* send_buf = nullptr;
     uint8_t* recv_buf = nullptr;  // 2 * RDMA_STAGE_BYTES ping-pong buffer for safe async GPU reduction
+    void* send_dev = nullptr;     // Mapped GPU device pointer to send_buf (cudaHostGetDevicePointer)
     void* recv_dev = nullptr;     // Mapped GPU device pointer to recv_buf (cudaHostGetDevicePointer)
     uint32_t recv_slot = 0;
     bool cuda_pinned = false;
@@ -125,7 +127,9 @@ struct PeerRailQp {
     uint32_t remote_rkey = 0;
     uint64_t remote_vaddr = 0;
     cudaEvent_t recv_slot_ev[2] = {nullptr, nullptr};
+    cudaStream_t recv_slot_stream[2] = {nullptr, nullptr};
     bool recv_slot_busy[2] = {false, false};
+    bool recv_slot_has_ev[2] = {false, false};
     cudaEvent_t send_h2d_ev = nullptr;
     bool send_h2d_busy = false;
 };
@@ -171,6 +175,7 @@ public:
 
     static void ensure_slot_idle(PeerRailQp& pq, uint32_t slot);
     static void mark_slot_busy(PeerRailQp& pq, uint32_t slot, cudaStream_t stream);
+    static void mark_slot_busy_stream(PeerRailQp& pq, uint32_t slot, cudaStream_t stream) noexcept;
     static void ensure_send_idle(PeerRailQp& pq);
     static void mark_send_busy(PeerRailQp& pq, cudaStream_t stream);
 
@@ -209,9 +214,18 @@ public:
                                                    size_t& o_hi0,
                                                    uint32_t& s_hi1,
                                                    size_t& o_hi1,
-                                                   bool share_lo_send = false);
+                                                   bool share_lo_send = false,
+                                                   size_t tx_offset = 0);
 
 private:
+    void retire_slots_for_stream(cudaStream_t stream) noexcept;
+    void stage_gpu_to_send(const void* src0, PeerRailQp& dst0, size_t b0,
+                           const void* src1, PeerRailQp* dst1, size_t b1,
+                           cudaStream_t stream);
+    void ensure_d2h_pipeline();
+    template <typename ElemT, typename LaunchAdd3Fn, typename TailFn>
+    bool try_all_reduce_3node_pipelined(ElemT* buf, size_t count, cudaStream_t stream,
+                                        LaunchAdd3Fn&& launch_add3, TailFn&& run_tail);
     void try_add_rdma_device(ibv_device* dev);
     void discover_roce_rails(const TopologyConfig& topo);
     void bootstrap_tcp_mesh(const TopologyConfig& topo);
@@ -236,6 +250,13 @@ private:
     std::vector<PeerConn> peers_;
     std::vector<float> stage_local_;
     std::vector<float> stage_peer_;
+    uint64_t* doorbell_host_ = nullptr;
+    uint64_t* doorbell_dev_ = nullptr;
+    uint64_t doorbell_seq_ = 0;
+    bool doorbell_pinned_ = false;
+    cudaStream_t d2h_stream_ = nullptr;
+    cudaEvent_t pipe_ready_ev_ = nullptr;
+    cudaEvent_t d2h_done_ev_[2] = {nullptr, nullptr};
 };
 
 }  // namespace rdma_internal
