@@ -17,9 +17,21 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install -e ".[dev]"
-      - name: Run architecture & dependency hard gate (8/8)
+      - name: Run architecture & dependency hard gate (11/11)
         run: python3 scripts/arch_gate.py
+      - name: Run L3 code style & monotonic debt ratchet gate
+        run: python3 scripts/code_style_gate.py
       - name: Run Python unit tests
         run: pytest tools/tests -v
       - name: Check Python syntax & lint
         run: ruff check tools/ scripts/
+
+  pure-cpu-cpp-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and run Pure-CPU C++20 ASan + UBSan tests
+        run: |
+          cmake -S engine -B engine/build-cpu -DSPARK_PURE_CPU_ONLY=ON -DSPARK_ENABLE_ASAN=ON -DCMAKE_BUILD_TYPE=Debug
+          cmake --build engine/build-cpu -j
+          ctest --test-dir engine/build-cpu --output-on-failure
