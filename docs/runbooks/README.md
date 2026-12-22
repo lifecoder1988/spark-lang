@@ -75,10 +75,13 @@ curl -sf http://127.0.0.1:8888/metrics
 | `SPARK_EXL3_TC_PREFILL_MIN_M` | `192` | **是** | EXL3 硬件 MXFP8 TC Prefill 启用 token 阈值 |
 | `SPARK_EXL3_DEQUANT_MIN_M` | `4096` | **是** | Legacy EXL3 解压回退阈值 |
 | `SPARK_OPTIMAL_STOP` | `0` | **是** | DSpark 累积置信度最优早停开关 |
-| `SPARK_COPY_DRAFTER` | `0` | **是** | 启用无损 6-gram 后缀 Copy-Drafter |
+| `SPARK_COPY_DRAFTER` | `0` | **是** | 启用无损多阶 SuffixDecoding 语料与历史草稿器（最高 15 token） |
+| `SPARK_SUFFIX_DECODING` | `0` | **是** | 启用 SuffixDecoding 跨请求语料环与 DSpark 尾部嫁接加速 |
+| `SPARK_TREE_DSPARK` | `0` | **是** | 启用双分支 Tree-DSpark（DSpark + SuffixDecoding / Top-2 Markov 并行树验证） |
 | `SPARK_BATCH_MAX_DRAFT` | `-1` | **是** | 批处理 DSpark 最大草稿长度（`-1` 自适应） |
 | `SPARK_RDMA_FP32` | `0` | **是** | 设为 `1` 将 RDMA 线缆归约切回 FP32（默认 BF16） |
 | `SPARK_RDMA_DUAL_KB` | `32` | **是** | CX7 双轨条带化载荷阈值（KiB，`>= 4`） |
+| `SPARK_RDMA_ASYNC_DOORBELL` | `1` | **是** | 启用 ConnectX-7 NVLink-C2C 零主机阻塞异步 GPU 门铃代理与 GPU 端等待归约 |
 | `SPARK_KEEP_FULL_ENGRAM_WKV` | `0` | **是** | 设为 `1` 禁止 2× Spark 对 `engram.wkv` 列分片 |
 | `SPARK_KEEP_FULL_ATTN` | `0` | **是** | 设为 `1` 禁止 2× Spark 在线对注意力投影张量按头分片 |
 | `SPARK_ATTN_SMALL_RANK` | `-1` | **是** | 调试小秩注意力头数上限 `[-1, 15]`（`-1` 为不限制） |

@@ -222,7 +222,9 @@ void DeepSeekV41Model::batch_admit_waiting_requests(const std::vector<BatchReque
                                            std::max(1, cfg_.runtime_max_seq_len - a.prompt_len + 1));
         a.use_spec = (req.params.enable_dspark && has_dspark_);
         a.use_copy_drafter = (req.params.temperature <= 0.0f) &&
-                             (req.params.enable_copy_drafter || RuntimeConfig::global().copy_drafter);
+                             (req.params.enable_copy_drafter ||
+                              RuntimeConfig::global().copy_drafter ||
+                              RuntimeConfig::global().suffix_decoding);
         a.rng = req.params.seed ? req.params.seed : 42ULL;
         a.eff_conf_thresh = detail::init_adaptive_dspark_thresh(req.params.dspark_conf_threshold, req.params.temperature);
 
@@ -310,7 +312,9 @@ void DeepSeekV41Model::batch_draft_active_slots(BatchSchedulerCtx& ctx,
                                       a.params.max_new_tokens - static_cast<int>(a.output.size()) - 1});
         if (a.use_spec) any_spec = true;
         if ((a.use_spec || a.use_copy_drafter) && a.use_copy_drafter && a.copy_cooldown == 0 && rem_fit > 0) {
-            const int copy_cap = (kEnvBatchMaxDraft >= 0) ? kEnvBatchMaxDraft : (n_act <= 1 ? 7 : conc_draft_cap);
+            const int copy_cap = (kEnvBatchMaxDraft >= 0)
+                                     ? kEnvBatchMaxDraft
+                                     : (n_act <= 1 ? 7 : std::min(7, conc_draft_cap * 2));
             a.drafts = try_copy_draft_suffix_hist(
                 batch_slots_[a.slot_idx].token_history, a.cur_pos, a.next_tok, std::min(copy_cap, rem_fit));
             if (!a.drafts.empty()) {

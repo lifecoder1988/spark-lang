@@ -633,7 +633,8 @@ __global__ void csa2_batched_sw_kv_kernel(
     }
     __syncthreads();
 
-    const int write_start = max(0, d.seqlen - win);
+    const int keep_cap = (d.seqlen <= 24) ? max(win, win_cap - d.hist_len) : win;
+    const int write_start = max(0, d.seqlen - keep_cap);
     const int write_n = d.seqlen - write_start;
     for (int r = 0; r < write_n; ++r) {
         const int dst_slot = (d.start_pos + write_start + r) % win_cap;

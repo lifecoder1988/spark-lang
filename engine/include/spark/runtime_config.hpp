@@ -36,11 +36,14 @@ struct RuntimeConfig {
     int exl3_dequant_min_m = 4096;       // SPARK_EXL3_DEQUANT_MIN_M
     bool optimal_stop = false;           // SPARK_OPTIMAL_STOP
     bool copy_drafter = false;           // SPARK_COPY_DRAFTER
+    bool suffix_decoding = false;        // SPARK_SUFFIX_DECODING
+    bool tree_dspark = false;            // SPARK_TREE_DSPARK
     int batch_max_draft = -1;            // SPARK_BATCH_MAX_DRAFT (-1 = adaptive)
 
     // Multi-rank collectives & RDMA
     bool rdma_fp32 = false;              // SPARK_RDMA_FP32
     size_t rdma_dual_kb = 32;            // SPARK_RDMA_DUAL_KB (>= 4)
+    bool rdma_async_doorbell = true;     // SPARK_RDMA_ASYNC_DOORBELL
     int ctrl_timeout_sec = 30;           // SPARK_CTRL_TIMEOUT_SEC [0, 86400] (0 = infinite)
 
     // HTTP/SSE OpenAI server (rank 0)

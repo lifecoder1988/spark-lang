@@ -130,7 +130,8 @@ void DeepSeekV41Model::attn_update_sliding_window(LayerKVCache& kc, const __nv_b
     SPARK_CUDA_CHECK(cudaMemcpyAsync(sw_lin + static_cast<size_t>(hist_len) * cfg_.head_dim,
                                      kv_norm, static_cast<size_t>(seqlen) * row_bytes, cudaMemcpyDeviceToDevice, stream_));
 
-    const int write_start = std::max(0, seqlen - win);
+    const int keep_cap = (seqlen <= kMaxGraphM) ? std::max(win, win_cap - hist_len) : win;
+    const int write_start = std::max(0, seqlen - keep_cap);
     write_ring_tail(write_start, seqlen - write_start, (start_pos + write_start) % win_cap);
     out_sw_kv = sw_lin;
     out_sw_len = hist_len + seqlen;
@@ -311,6 +312,10 @@ void DeepSeekV41Model::run_attention_kv_slice(int layer_id, const __nv_bfloat16*
                                               const __nv_bfloat16* q, const __nv_bfloat16* kv_norm,
                                               const int32_t* pos_dev, __nv_bfloat16* attn_o,
                                               int seqlen, int start_pos, int n_local_heads) {
+    if (is_tree_spec_active()) {
+        run_tree_attention_kv_slice(layer_id, x_norm, qr_norm, q, kv_norm, pos_dev, attn_o, seqlen, n_local_heads);
+        return;
+    }
     const std::string pfx = "layers." + std::to_string(layer_id) + ".attn.";
     const int ratio = cfg_.compress_ratio(layer_id);
     const float* cos_tbl = (ratio > 0) ? rope_cos_comp_.as<float>() : rope_cos_sw_.as<float>();

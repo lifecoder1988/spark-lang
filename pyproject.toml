@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "spark-lang-tools"
-version = "0.2.0"
+version = "1.0.0"
 description = "EXL3/QTIP Trellis EAQ quantizer, .spkw/.spko/.spke packers, and norm-preserving abliteration toolkit for DeepSeek-V4.1-Flash-1214 on DGX Spark"
 readme = "README.md"
 requires-python = ">=3.10"

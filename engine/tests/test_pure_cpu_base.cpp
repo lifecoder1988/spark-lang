@@ -9,6 +9,7 @@
 #include "spark/radix_cache.hpp"
 #include "spark/runtime_config.hpp"
 #include "spark/spkw_abi.hpp"
+#include "spark/suffix_cache.hpp"
 #include "spark/tokenizer.hpp"
 #include "spark/tool_parser.hpp"
 
@@ -375,6 +376,55 @@ void test_engram_hasher_and_spke_nvme() {
     std::remove(spke_path.c_str());
 }
 
+void test_suffix_corpus_cache_and_sota_hash() {
+    SuffixCorpusCache cache(/*capacity_tokens=*/256);
+
+    // 1. Multi-order in-history longest-suffix match (L=12 -> drafts up to 15 tokens) + noisy 3-gram rejection.
+    std::vector<int32_t> hist;
+    for (int i = 0; i < 12; ++i) hist.push_back(10 + i);   // pattern [10..21]
+    for (int i = 0; i < 16; ++i) hist.push_back(30 + i);   // continuation [30..45]
+    hist.insert(hist.end(), {90, 91, 92, 99});             // single isolated 3-gram
+    for (int i = 0; i < 11; ++i) hist.push_back(10 + i);   // prefix [10..20], next_tok=21
+
+    auto m_long = cache.match_history(hist.data(), static_cast<int>(hist.size()), 21, 15, /*eos=*/1);
+    CHECK_TRUE(m_long.matched_suffix_len == 12, "12-gram longest suffix matched");
+    CHECK_TRUE(m_long.tokens.size() == 15 && m_long.tokens.front() == 30 && m_long.tokens.back() == 44,
+               "SuffixCorpusCache drafts full 15-token continuation");
+
+    std::vector<int32_t> noisy_q = hist;
+    noisy_q.push_back(90);
+    noisy_q.push_back(91);
+    auto m_noisy = cache.match_history(noisy_q.data(), static_cast<int>(noisy_q.size()), 92, 15, /*eos=*/1);
+    CHECK_TRUE(m_noisy.tokens.empty(), "isolated single-hit 3-gram rejected by adaptive confidence gate");
+
+    // 2. Cross-request corpus ring ingestion, boundary sentinel isolation, and ring wraparound eviction.
+    cache.ingest_sequence({50, 51, 52, 53, 54, 60, 61, 62, 63});
+    cache.ingest_sequence({70, 71, 72, 73});
+    std::vector<int32_t> req2 = {50, 51, 52, 53};
+    auto m_corp = cache.query(req2, static_cast<int>(req2.size()), 54, 15, /*eos=*/1);
+    CHECK_TRUE(m_corp.from_corpus && m_corp.matched_suffix_len == 5, "cross-request 5-gram corpus hit");
+    CHECK_TRUE((m_corp.tokens == std::vector<int32_t>{60, 61, 62, 63}),
+               "kBoundarySentinel stops drafting across sequence boundary");
+
+    std::vector<int32_t> filler(300, 0);
+    for (int i = 0; i < 300; ++i) filler[i] = 100 + (i % 97);
+    cache.ingest_sequence(filler);
+    auto m_evicted = cache.match_corpus(req2.data(), static_cast<int>(req2.size()), 54, 15, /*eos=*/1);
+    CHECK_TRUE(m_evicted.tokens.empty(), "ring wraparound evicts stale sequence cleanly");
+
+    // 3. SOTA cluster lockstep knobs must perturb cluster_consistency_hash().
+    RuntimeConfig rc0;
+    RuntimeConfig rc1 = rc0;
+    rc1.suffix_decoding = !rc0.suffix_decoding;
+    CHECK_TRUE(rc0.cluster_consistency_hash() != rc1.cluster_consistency_hash(), "suffix_decoding in cluster hash");
+    RuntimeConfig rc2 = rc0;
+    rc2.tree_dspark = !rc0.tree_dspark;
+    CHECK_TRUE(rc0.cluster_consistency_hash() != rc2.cluster_consistency_hash(), "tree_dspark in cluster hash");
+    RuntimeConfig rc3 = rc0;
+    rc3.rdma_async_doorbell = !rc0.rdma_async_doorbell;
+    CHECK_TRUE(rc0.cluster_consistency_hash() != rc3.cluster_consistency_hash(), "rdma_async_doorbell in cluster hash");
+}
+
 }  // namespace
 
 int main() {
@@ -393,8 +443,9 @@ int main() {
     test_radix_cache_lru_and_threads();
     test_http_rfc9112_smuggling_guards();
     test_engram_hasher_and_spke_nvme();
+    test_suffix_corpus_cache_and_sota_hash();
 
     std::cout << "[PASS] test_pure_cpu_base (ABI, RuntimeConfig, BPE/UTF-8, DSML 1-byte, "
-                 "JSON Schema PDA, RadixCache, RFC 9112 HTTP, Engram NVMe)\n";
+                 "JSON Schema PDA, RadixCache, SuffixCorpusCache, RFC 9112 HTTP, Engram NVMe)\n";
     return 0;
 }

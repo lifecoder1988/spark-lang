@@ -2,6 +2,7 @@
 
 #include "spark/kernels.cuh"
 #include "spark/model.hpp"
+#include "spark/runtime_config.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -203,6 +204,68 @@ struct DeepSeekV41Model::EngramPrefetchWorker {
         }
         cv.notify_all();
         if (th.joinable()) th.join();
+    }
+};
+
+struct DeepSeekV41Model::GenerateCtx {
+    int prompt_len = 0;
+    int eff_max_new = 0;
+    int prefix_hint_len = 0;
+    uint64_t rng = 42ULL;
+    bool has_images = false;
+    bool use_spec = false;
+    bool is_greedy = false;
+    bool use_gpu_greedy = false;
+    bool use_gpu_topk = false;
+    int eff_gpu_topk = 0;
+    bool use_radix = false;
+    bool use_copy_drafter = false;
+    bool use_tree_dspark = false;
+    int block_toks = 4;
+    size_t mh_stride = 0;
+    bool has_last_mh = false;
+    int matched_len = 0;
+    bool prefill_cancelled = false;
+    bool cancelled_any = false;
+    int cur_pos = 0;
+    int32_t next_tok = 0;
+    int total_drafted = 0;
+    int total_accepted = 0;
+    int skipped_steps = 0;
+    int total_copy_drafted = 0;
+    int total_copy_accepted = 0;
+    int copy_cooldown = 0;
+    double conf_sum = 0.0;
+    int conf_cnt = 0;
+    float ema_accept_rate = 0.65f;
+    float eff_conf_thresh = 0.60f;
+    std::vector<float> logits;
+    std::vector<int32_t> greedy_ids;
+    std::vector<kernels::TopKPair> topk_pairs;
+    std::vector<int32_t> output;
+
+    void init_for_request(int plen, const ModelConfig& cfg, const GenerationParams& params,
+                          bool constrained, bool lossless_moe, bool model_use_radix,
+                          bool has_dspark, const RadixPrefixCache* radix_cache, bool has_imgs) {
+        prompt_len = plen;
+        eff_max_new = std::min(params.max_new_tokens, std::max(1, cfg.runtime_max_seq_len - plen + 1));
+        prefix_hint_len = params.prefix_hint_len;
+        rng = params.seed ? params.seed : 42ULL;
+        has_images = has_imgs;
+        use_spec = (!constrained && params.enable_dspark && has_dspark);
+        is_greedy = (params.temperature <= 0.0f);
+        use_gpu_greedy = (is_greedy && !constrained);
+        use_gpu_topk = (!is_greedy && !constrained && params.top_k >= 1 && params.top_k <= kMaxGpuSampleTopK);
+        eff_gpu_topk = use_gpu_topk ? std::min(cfg.vocab_size, params.top_k) : 0;
+        const auto& rcfg = RuntimeConfig::global();
+        use_radix = (!has_images && lossless_moe && model_use_radix && params.enable_radix_cache && radix_cache != nullptr);
+        use_copy_drafter = (is_greedy && !constrained &&
+                            (params.enable_copy_drafter || rcfg.copy_drafter || rcfg.suffix_decoding));
+        use_tree_dspark = (is_greedy && !constrained && !has_images &&
+                           (params.enable_tree_dspark || rcfg.tree_dspark));
+        block_toks = radix_cache ? radix_cache->block_tokens() : 4;
+        mh_stride = static_cast<size_t>(cfg.dspark_target_layer_ids.size()) * cfg.hidden_size;
+        eff_conf_thresh = detail::init_adaptive_dspark_thresh(params.dspark_conf_threshold, params.temperature);
     }
 };
 

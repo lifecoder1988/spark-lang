@@ -775,7 +775,8 @@ struct MoeGroupScratch {
             SPARK_CUDA_CHECK(cudaMalloc(&d_tc_counts, new_cap * sizeof(int32_t)));
             SPARK_CUDA_CHECK(cudaMalloc(&d_tc_offsets, (new_cap + 1) * sizeof(int32_t)));
             SPARK_CUDA_CHECK(cudaMalloc(&d_tc_cursor, new_cap * sizeof(int32_t)));
-            SPARK_CUDA_CHECK(cudaMalloc(&d_tc_num_tiles, sizeof(int32_t)));
+            // [0]=num_tiles, [1]=w13 persistent work-steal idx, [2]=w2 persistent work-steal idx, [3]=reserved
+            SPARK_CUDA_CHECK(cudaMalloc(&d_tc_num_tiles, 4 * sizeof(int32_t)));
             tc_exp_cap = new_cap;
         }
         if (n_slots > tc_slot_cap) {

@@ -17,6 +17,7 @@ namespace rdma_internal {
 void RdmaCommunicator::stage_gpu_to_send(const void* src0, PeerRailQp& dst0, size_t b0,
                                          const void* src1, PeerRailQp* dst1, size_t b1,
                                          cudaStream_t stream) {
+    drain_async_c2c(std::max(b0, b1) > RDMA_ASYNC_TX_BASE);
     ensure_send_idle(dst0);
     if (b1 > 0 && dst1 != nullptr) ensure_send_idle(*dst1);
 
@@ -80,6 +81,7 @@ void RdmaCommunicator::all_reduce_sum_f32_host(float* buf, size_t count) {
         return;
     }
     const size_t bytes = count * sizeof(float);
+    if (bytes > RDMA_ASYNC_TX_BASE) drain_async_c2c(true);
     if (world_size_ == 3 && bytes <= RDMA_STAGE_BYTES) {
         const int p_lo = (rank_ == 0) ? 1 : 0;
         const int p_hi = (rank_ == 2) ? 1 : 2;
@@ -323,6 +325,7 @@ bool RdmaCommunicator::try_all_reduce_3node_pipelined(ElemT* buf, size_t count, 
     if (total_pipe < 2) return false;
 
     const bool share_lo = (hi0.shared_lo_send_mr != nullptr && hi1.shared_lo_send_mr != nullptr);
+    drain_async_c2c(true);
     ensure_d2h_pipeline();
     ensure_send_idle(lo0); ensure_send_idle(lo1);
     if (!share_lo) { ensure_send_idle(hi0); ensure_send_idle(hi1); }
@@ -396,6 +399,9 @@ void RdmaCommunicator::all_reduce_sum_f32(float* buf, size_t count, cudaStream_t
         return;
     }
     const size_t bytes = count * sizeof(float);
+    if (try_all_reduce_c2c_async(buf, count, bytes, /*is_bf16=*/false, stream)) {
+        return;
+    }
     if (world_size_ == 2 && bytes <= RDMA_STAGE_BYTES) {
         all_reduce_f32_2node(buf, count, bytes, stream);
         return;
@@ -598,6 +604,9 @@ void RdmaCommunicator::all_reduce_sum_bf16(uint16_t* buf, size_t count, cudaStre
         return;
     }
     const size_t bytes = count * sizeof(uint16_t);
+    if (try_all_reduce_c2c_async(buf, count, bytes, /*is_bf16=*/true, stream)) {
+        return;
+    }
     if (world_size_ == 2 && bytes <= RDMA_STAGE_BYTES) {
         all_reduce_bf16_2node(buf, count, bytes, stream);
         return;
@@ -685,6 +694,7 @@ void RdmaCommunicator::all_gather_f32(const float* sendbuf, float* recvbuf, size
 
 void RdmaCommunicator::all_gather_bytes_host(const void* sendbuf, void* recvbuf, size_t local_bytes) {
     if (local_bytes == 0) return;
+    if (local_bytes > RDMA_ASYNC_TX_BASE) drain_async_c2c(true);
     const uint8_t* src = static_cast<const uint8_t*>(sendbuf);
     uint8_t* dst_base = static_cast<uint8_t*>(recvbuf);
     std::memcpy(dst_base + static_cast<size_t>(rank_) * local_bytes, src, local_bytes);

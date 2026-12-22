@@ -357,8 +357,8 @@ std::future<void> DeepSeekV41Model::start_single_engram_prefetch(
             if (!engram_tables_[ei] || !engram_tables_[ei]->is_open()) continue;
             try {
                 std::vector<int64_t> hash_ids;
-                engram_hasher_.compute_hashes(static_cast<int>(ei), hist_snap, local_start, seqlen, hash_ids,
-                                              img_mask_snap.empty() ? nullptr : &img_mask_snap);
+                compute_active_engram_hashes(static_cast<int>(ei), hist_snap, local_start, seqlen,
+                                             img_mask_snap.empty() ? nullptr : &img_mask_snap, hash_ids);
                 const bool wkv_sharded = (ei < engram_wkv_sharded_.size() && engram_wkv_sharded_[ei] != 0);
                 std::vector<uint16_t> rows_bf16;
                 if (wkv_sharded) {
@@ -597,8 +597,8 @@ std::vector<float> DeepSeekV41Model::forward_internal(const std::vector<int32_t>
         pos_dev_.allocate(static_cast<size_t>(seqlen) * sizeof(int32_t));
     }
     {
-        std::vector<int32_t> pos_h(seqlen);
-        for (int s = 0; s < seqlen; ++s) pos_h[s] = start_pos + s;
+        std::vector<int32_t> pos_h;
+        fill_active_positions(start_pos, seqlen, pos_h);
         SPARK_CUDA_CHECK(cudaMemcpyAsync(pos_dev_.data(), pos_h.data(),
                                          static_cast<size_t>(seqlen) * sizeof(int32_t),
                                          cudaMemcpyHostToDevice, stream_));

@@ -479,7 +479,9 @@ void DeepSeekV41Model::dspark_run_mtp_ffn_stage(int m, DSparkDraftWorkspace& ws)
 std::vector<int32_t> DeepSeekV41Model::dspark_sample_markov_gpu(int32_t last_tok,
                                                                 float conf_threshold,
                                                                 std::vector<float>* out_conf,
-                                                                const DSparkDraftWorkspace& ws) {
+                                                                const DSparkDraftWorkspace& ws,
+                                                                int32_t* out_step0_alt_tok) {
+    if (out_step0_alt_tok) *out_step0_alt_tok = -1;
     const std::string last_p = "mtp." + std::to_string(cfg_.num_nextn_predict_layers - 1) + ".";
     const auto* mk_emb = weights_->find(last_p + "markov_head.embed.weight");
     const auto* mk_head = weights_->find(last_p + "markov_head.head.weight");
@@ -519,12 +521,14 @@ std::vector<int32_t> DeepSeekV41Model::dspark_sample_markov_gpu(int32_t last_tok
             ws.x_col + static_cast<size_t>(i) * ws.D, mk_e_dev, ws.D, mr,
             has_conf ? conf_proj : nullptr, dspark_step_dev_, stream_, target_seq);
         detail::wait_c2c_doorbell_u64(&dspark_step_host_->seq, target_seq, stream_);
-        const float local_val = dspark_step_host_->best_val;
+        float best_val = dspark_step_host_->best_val;
         int32_t tok = dspark_step_host_->best_idx;
+        float sec_val = dspark_step_host_->second_val;
+        int32_t sec_tok = dspark_step_host_->second_idx;
         float clogit = has_conf ? dspark_step_host_->clogit : 0.0f;
-        if (comm_->world_size() > 1 && (ws.local_v < cfg_.vocab_size || has_conf)) {
-            struct DraftArgConf { float val; int32_t idx; float clogit; };
-            DraftArgConf my_ac{local_val, tok, clogit};
+        if (comm_->world_size() > 1) {
+            struct DraftArgConf { float val; int32_t idx; float sval; int32_t sidx; float clogit; };
+            DraftArgConf my_ac{best_val, tok, sec_val, sec_tok, clogit};
             DraftArgConf all_ac[16];
             std::vector<DraftArgConf> all_ac_vec;
             DraftArgConf* ac_ptr = (comm_->world_size() <= 16)
@@ -532,18 +536,37 @@ std::vector<int32_t> DeepSeekV41Model::dspark_sample_markov_gpu(int32_t last_tok
                                        : (all_ac_vec.resize(static_cast<size_t>(comm_->world_size())), all_ac_vec.data());
             comm_->all_gather_bytes_host(&my_ac, ac_ptr, sizeof(DraftArgConf));
             if (ws.local_v < cfg_.vocab_size) {
-                float bv = ac_ptr[0].val;
-                int32_t bi = ac_ptr[0].idx;
-                for (int w = 1; w < comm_->world_size(); ++w) {
-                    const auto& cand = ac_ptr[w];
-                    if (cand.val > bv || (cand.val == bv && cand.idx < bi)) {
-                        bv = cand.val;
-                        bi = cand.idx;
+                float bv = -INFINITY, sv = -INFINITY;
+                int32_t bi = 0, si = -1;
+                auto push_cand = [&](float v, int32_t id) {
+                    if (id < 0) return;
+                    if (v > bv || (v == bv && id < bi)) {
+                        if (id != bi) { sv = bv; si = bi; }
+                        bv = v; bi = id;
+                    } else if (id != bi && (v > sv || (v == sv && id < si))) {
+                        sv = v; si = id;
                     }
+                };
+                for (int w = 0; w < comm_->world_size(); ++w) {
+                    push_cand(ac_ptr[w].val, ac_ptr[w].idx);
+                    push_cand(ac_ptr[w].sval, ac_ptr[w].sidx);
                 }
+                best_val = bv;
                 tok = bi;
+                sec_val = sv;
+                sec_tok = si;
+            } else {
+                best_val = ac_ptr[0].val;
+                tok = ac_ptr[0].idx;
+                sec_val = ac_ptr[0].sval;
+                sec_tok = ac_ptr[0].sidx;
             }
             if (has_conf) clogit = ac_ptr[0].clogit;
+        }
+        if (i == 0 && out_step0_alt_tok && sec_tok >= 0 && sec_tok != tok &&
+            sec_tok != cfg_.eos_token_id && std::isfinite(sec_val) &&
+            (!std::isfinite(best_val) || (best_val - sec_val) <= 2.5f)) {
+            *out_step0_alt_tok = sec_tok;
         }
         const float conf_prob = has_conf ? (1.0f / (1.0f + std::exp(-clogit))) : 1.0f;
         if (out_conf) out_conf->push_back(conf_prob);
@@ -564,7 +587,9 @@ std::vector<int32_t> DeepSeekV41Model::dspark_sample_markov_gpu(int32_t last_tok
 std::vector<int32_t> DeepSeekV41Model::dspark_sample_markov_fallback(int32_t last_tok,
                                                                      float conf_threshold,
                                                                      std::vector<float>* out_conf,
-                                                                     const DSparkDraftWorkspace& ws) {
+                                                                     const DSparkDraftWorkspace& ws,
+                                                                     int32_t* out_step0_alt_tok) {
+    if (out_step0_alt_tok) *out_step0_alt_tok = -1;
     const std::string last_p = "mtp." + std::to_string(cfg_.num_nextn_predict_layers - 1) + ".";
     const auto* mk_emb = weights_->find(last_p + "markov_head.embed.weight");
     const auto* mk_head = weights_->find(last_p + "markov_head.head.weight");
@@ -621,6 +646,14 @@ std::vector<int32_t> DeepSeekV41Model::dspark_sample_markov_fallback(int32_t las
         }
 
         int32_t tok = static_cast<int32_t>(std::max_element(row_l, row_l + cfg_.vocab_size) - row_l);
+        if (i == 0 && out_step0_alt_tok && cfg_.vocab_size >= 2) {
+            float bv = row_l[tok], sv = -INFINITY;
+            int32_t si = -1;
+            for (int v = 0; v < cfg_.vocab_size; ++v) {
+                if (v != tok && row_l[v] > sv) { sv = row_l[v]; si = v; }
+            }
+            if (si >= 0 && si != cfg_.eos_token_id && (bv - sv) <= 2.5f) *out_step0_alt_tok = si;
+        }
         float conf_prob = 1.0f;
         if (conf_proj && mk_e_dev) {
             const int mr = cfg_.dspark_markov_rank;
@@ -635,10 +668,12 @@ std::vector<int32_t> DeepSeekV41Model::dspark_sample_markov_fallback(int32_t las
             conf_prob = 1.0f / (1.0f + std::exp(-clogit));
         }
         if (comm_->world_size() > 1) {
-            struct DraftStepSync { int32_t tok; float conf_prob; } local_sync{tok, conf_prob};
+            const int32_t cur_alt = (i == 0 && out_step0_alt_tok) ? *out_step0_alt_tok : -1;
+            struct DraftStepSync { int32_t tok; int32_t alt_tok; float conf_prob; } local_sync{tok, cur_alt, conf_prob};
             std::vector<DraftStepSync> all_sync(static_cast<size_t>(comm_->world_size()));
             comm_->all_gather_bytes_host(&local_sync, all_sync.data(), sizeof(DraftStepSync));
             tok = all_sync[0].tok;
+            if (i == 0 && out_step0_alt_tok) *out_step0_alt_tok = all_sync[0].alt_tok;
             conf_prob = all_sync[0].conf_prob;
         }
         if (out_conf) out_conf->push_back(conf_prob);
@@ -654,7 +689,9 @@ std::vector<int32_t> DeepSeekV41Model::run_dspark_draft_dev(int32_t last_tok,
                                                             int cur_pos,
                                                             float conf_threshold,
                                                             std::vector<float>* out_conf,
-                                                            bool main_kv_already_seeded) {
+                                                            bool main_kv_already_seeded,
+                                                            int32_t* out_step0_alt_tok) {
+    if (out_step0_alt_tok) *out_step0_alt_tok = -1;
     if (!has_dspark_ || (!main_kv_already_seeded && mh_last_dev == nullptr)) return {};
     scratch_.reset();
 
@@ -691,9 +728,9 @@ std::vector<int32_t> DeepSeekV41Model::run_dspark_draft_dev(int32_t last_tok,
     const auto* mk_head = weights_->find(last_p + "markov_head.head.weight");
     const bool gpu_markov_fast = (!mk_head || static_cast<int>(mk_head->shape[0]) == ws.local_v);
     if (gpu_markov_fast && dspark_step_host_ != nullptr && dspark_step_dev_ != nullptr) {
-        return dspark_sample_markov_gpu(last_tok, conf_threshold, out_conf, ws);
+        return dspark_sample_markov_gpu(last_tok, conf_threshold, out_conf, ws, out_step0_alt_tok);
     }
-    return dspark_sample_markov_fallback(last_tok, conf_threshold, out_conf, ws);
+    return dspark_sample_markov_fallback(last_tok, conf_threshold, out_conf, ws, out_step0_alt_tok);
 }
 
 }  // namespace spark

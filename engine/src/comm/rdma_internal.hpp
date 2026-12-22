@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -21,6 +22,21 @@ namespace rdma_internal {
 
 constexpr size_t RDMA_STAGE_BYTES = 8 * 1024 * 1024;  // 8 MiB persistent MR per peer per rail
 constexpr size_t RDMA_C2C_DOORBELL_MAX_BYTES = 256 * 1024;  // <= 256 KiB uses NVLink-C2C mapped kernel doorbell
+constexpr size_t RDMA_ASYNC_RING_SLOTS = 16;          // 16 x 256 KiB = 4 MiB lock-free C2C ring
+constexpr size_t RDMA_ASYNC_TX_BASE = 4 * 1024 * 1024;   // [4..8 MiB) in send_buf (disjoint from [0..4 MiB) sync)
+constexpr size_t RDMA_ASYNC_RX_BASE = 12 * 1024 * 1024;  // [12..16 MiB) in recv_buf (disjoint from [0..4/8..12 MiB) sync)
+
+struct alignas(64) C2cRdmaMailbox {
+    uint64_t sync_tx_seq;
+    uint8_t  pad0[56];
+    uint64_t async_tx_seq;
+    uint8_t  pad1[56];
+    uint64_t async_rx_seq;
+    uint8_t  pad2[56];
+    uint32_t async_abort;
+    uint8_t  pad3[60];
+};
+static_assert(sizeof(C2cRdmaMailbox) == 256, "C2cRdmaMailbox must occupy 4 x 64B cachelines");
 constexpr int MAX_RDMA_RAILS = 4;                     // Up to 4 ConnectX-7 HCAs per DGX Spark (2x dual-rail per edge in 3-node mesh)
 constexpr int MAX_PEER_RAILS = 2;                     // Up to 2 parallel rails per peer edge (400GbE)
 
@@ -218,6 +234,25 @@ public:
                                                    size_t tx_offset = 0);
 
 private:
+    struct RdmaC2cProxyState;
+    struct RdmaC2cProxyDeleter {
+        void operator()(RdmaC2cProxyState* p) const noexcept;
+    };
+
+    void init_c2c_async_proxy();
+    void stop_c2c_async_proxy() noexcept;
+    void drain_async_c2c(bool sync_gpu_stream = false);
+    void c2c_proxy_worker_loop();
+    void c2c_proxy_exec_2node(uint64_t seq, size_t b0, size_t b1, bool dual_rail);
+    void c2c_proxy_exec_3node(uint64_t seq, size_t b0, size_t b1, bool dual_rail, bool share_lo);
+    void enqueue_c2c_async_2node(void* buf, uint64_t seq, size_t tx_off, size_t rx_off,
+                                 size_t b0, size_t b1, size_t c0, size_t c1,
+                                 bool use_dual, bool is_bf16, cudaStream_t stream);
+    void enqueue_c2c_async_3node(void* buf, uint64_t seq, size_t tx_off, size_t rx_off,
+                                 size_t b0, size_t b1, size_t c0, size_t c1,
+                                 bool use_dual, bool is_bf16, cudaStream_t stream);
+    bool try_all_reduce_c2c_async(void* buf, size_t count, size_t bytes, bool is_bf16, cudaStream_t stream);
+
     void retire_slots_for_stream(cudaStream_t stream) noexcept;
     void stage_gpu_to_send(const void* src0, PeerRailQp& dst0, size_t b0,
                            const void* src1, PeerRailQp* dst1, size_t b1,
@@ -254,6 +289,9 @@ private:
     uint64_t* doorbell_dev_ = nullptr;
     uint64_t doorbell_seq_ = 0;
     bool doorbell_pinned_ = false;
+    bool cluster_c2c_async_ok_ = false;
+    bool cluster_dual_rail_ok_ = false;
+    std::unique_ptr<RdmaC2cProxyState, RdmaC2cProxyDeleter> c2c_proxy_;
     cudaStream_t d2h_stream_ = nullptr;
     cudaEvent_t pipe_ready_ev_ = nullptr;
     cudaEvent_t d2h_done_ev_[2] = {nullptr, nullptr};

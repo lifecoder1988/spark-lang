@@ -10,63 +10,6 @@
 
 namespace spark {
 
-struct DeepSeekV41Model::GenerateCtx {
-    int prompt_len = 0;
-    int eff_max_new = 0;
-    int prefix_hint_len = 0;
-    uint64_t rng = 42ULL;
-    bool has_images = false;
-    bool use_spec = false;
-    bool is_greedy = false;
-    bool use_gpu_greedy = false;
-    bool use_gpu_topk = false;
-    int eff_gpu_topk = 0;
-    bool use_radix = false;
-    bool use_copy_drafter = false;
-    int block_toks = 4;
-    size_t mh_stride = 0;
-    bool has_last_mh = false;
-    int matched_len = 0;
-    bool prefill_cancelled = false;
-    bool cancelled_any = false;
-    int cur_pos = 0;
-    int32_t next_tok = 0;
-    int total_drafted = 0;
-    int total_accepted = 0;
-    int skipped_steps = 0;
-    int total_copy_drafted = 0;
-    int total_copy_accepted = 0;
-    int copy_cooldown = 0;
-    double conf_sum = 0.0;
-    int conf_cnt = 0;
-    float ema_accept_rate = 0.65f;
-    float eff_conf_thresh = 0.60f;
-    std::vector<float> logits;
-    std::vector<int32_t> greedy_ids;
-    std::vector<kernels::TopKPair> topk_pairs;
-    std::vector<int32_t> output;
-
-    void init_for_request(int plen, const ModelConfig& cfg, const GenerationParams& params,
-                          bool constrained, bool lossless_moe, bool model_use_radix,
-                          bool has_dspark, const RadixPrefixCache* radix_cache, bool has_imgs) {
-        prompt_len = plen;
-        eff_max_new = std::min(params.max_new_tokens, std::max(1, cfg.runtime_max_seq_len - plen + 1));
-        prefix_hint_len = params.prefix_hint_len;
-        rng = params.seed ? params.seed : 42ULL;
-        has_images = has_imgs;
-        use_spec = (!constrained && params.enable_dspark && has_dspark);
-        is_greedy = (params.temperature <= 0.0f);
-        use_gpu_greedy = (is_greedy && !constrained);
-        use_gpu_topk = (!is_greedy && !constrained && params.top_k >= 1 && params.top_k <= kMaxGpuSampleTopK);
-        eff_gpu_topk = use_gpu_topk ? std::min(cfg.vocab_size, params.top_k) : 0;
-        use_radix = (!has_images && lossless_moe && model_use_radix && params.enable_radix_cache && radix_cache != nullptr);
-        use_copy_drafter = (is_greedy && !constrained && (params.enable_copy_drafter || RuntimeConfig::global().copy_drafter));
-        block_toks = radix_cache ? radix_cache->block_tokens() : 4;
-        mh_stride = static_cast<size_t>(cfg.dspark_target_layer_ids.size()) * cfg.hidden_size;
-        eff_conf_thresh = detail::init_adaptive_dspark_thresh(params.dspark_conf_threshold, params.temperature);
-    }
-};
-
 int32_t DeepSeekV41Model::sample_logits(const float* logits_ptr,
                                         int V,
                                         const GenerationParams& params,
@@ -299,57 +242,6 @@ int32_t DeepSeekV41Model::generate_select_next_token(std::vector<float>& step_lo
     return tok;
 }
 
-std::vector<int32_t> DeepSeekV41Model::try_copy_draft_suffix_hist(const std::vector<int32_t>& hist,
-                                                                  int cur_pos,
-                                                                  int32_t next_tok,
-                                                                  int max_draft_fit) const {
-    std::vector<int32_t> drafts;
-    if (cur_pos < 6 || static_cast<int>(hist.size()) < cur_pos) return drafts;
-    const int cap_k = std::min(7, max_draft_fit);
-    if (cap_k < 2) return drafts;
-
-    const int32_t s1 = hist[cur_pos - 1];
-    const int32_t s2 = hist[cur_pos - 2];
-    const int32_t s3 = hist[cur_pos - 3];
-    const int32_t s4 = hist[cur_pos - 4];
-    const int32_t s5 = hist[cur_pos - 5];
-    const int min_j = std::max(5, cur_pos - 4096);
-    int best_j = -1;
-    int best_len = 0;
-    for (int j = cur_pos - 3; j >= min_j; --j) {
-        if (hist[j] == next_tok && hist[j - 1] == s1 &&
-            hist[j - 2] == s2 && hist[j - 3] == s3 &&
-            hist[j - 4] == s4 && hist[j - 5] == s5) {
-            int mlen = 6;
-            while (mlen < 12 && j - mlen >= 0 && cur_pos - mlen >= 0 &&
-                   hist[j - mlen] == hist[cur_pos - mlen]) {
-                ++mlen;
-            }
-            if (mlen > best_len) {
-                best_len = mlen;
-                best_j = j;
-                if (best_len >= 10) break;
-            }
-        }
-    }
-    if (best_j >= 0) {
-        const int max_k = std::min(cap_k, (best_len >= 8) ? 7 : 5);
-        for (int t = 1; t <= max_k && best_j + t < cur_pos; ++t) {
-            const int32_t cand = hist[best_j + t];
-            if (cand == cfg_.eos_token_id) break;
-            drafts.push_back(cand);
-        }
-        if (drafts.size() < 2) drafts.clear();
-    }
-    return drafts;
-}
-
-std::vector<int32_t> DeepSeekV41Model::try_copy_draft_suffix(int cur_pos,
-                                                             int32_t next_tok,
-                                                             int max_draft_fit) const {
-    return try_copy_draft_suffix_hist(token_history_, cur_pos, next_tok, max_draft_fit);
-}
-
 void DeepSeekV41Model::generate_sample_verify_tokens(const std::vector<int32_t>& drafts,
                                                      std::vector<float>& all_l,
                                                      const GenerationParams& params,
@@ -512,21 +404,34 @@ bool DeepSeekV41Model::generate_try_spec_step(const GenerationParams& params,
                                  ctx.eff_max_new - static_cast<int>(ctx.output.size()) - 1);
     if ((!ctx.use_spec && !ctx.use_copy_drafter) || rem_fit <= 0) return false;
 
-    std::vector<int32_t> drafts;
-    bool used_copy = false;
-    if (ctx.use_copy_drafter && ctx.copy_cooldown == 0) {
-        drafts = try_copy_draft_suffix(ctx.cur_pos, ctx.next_tok, std::min(7, rem_fit));
-        used_copy = !drafts.empty();
+    std::vector<int32_t> copy_drafts;
+    if ((ctx.use_copy_drafter || ctx.use_tree_dspark) && ctx.copy_cooldown == 0) {
+        copy_drafts = try_copy_draft_suffix(ctx.cur_pos, ctx.next_tok, std::min(7, rem_fit));
     }
     if (ctx.copy_cooldown > 0) --ctx.copy_cooldown;
 
-    if (!used_copy) {
+    const bool can_neural = (ctx.use_spec && ctx.has_last_mh && std::min(cfg_.dspark_block_size, rem_fit) > 0);
+    std::vector<int32_t> drafts;
+    bool used_copy = false;
+    int32_t step0_alt = -1;
+
+    if (!can_neural) {
+        if (ctx.use_copy_drafter && !copy_drafts.empty()) {
+            drafts = std::move(copy_drafts);
+            used_copy = true;
+        } else {
+            return false;
+        }
+    } else if (!ctx.use_tree_dspark && ctx.use_copy_drafter && copy_drafts.size() >= 6) {
+        drafts = std::move(copy_drafts);
+        used_copy = true;
+    } else {
         const int max_draft_fit = std::min(cfg_.dspark_block_size, rem_fit);
-        if (!ctx.use_spec || !ctx.has_last_mh || max_draft_fit <= 0) return false;
         const auto td0 = profile_enabled_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         std::vector<float> step_confs;
         drafts = run_dspark_draft_dev(ctx.next_tok, last_mh_dev_.as<__nv_bfloat16>(),
-                                      ctx.cur_pos - 1, ctx.eff_conf_thresh, &step_confs, true);
+                                      ctx.cur_pos - 1, ctx.eff_conf_thresh, &step_confs, true,
+                                      ctx.use_tree_dspark ? &step0_alt : nullptr);
         if (profile_enabled_) {
             prof_.dspark_draft_ms += std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - td0).count();
@@ -536,6 +441,33 @@ bool DeepSeekV41Model::generate_try_spec_step(const GenerationParams& params,
             ++ctx.conf_cnt;
         }
         if (static_cast<int>(drafts.size()) > max_draft_fit) drafts.resize(max_draft_fit);
+
+        if (drafts.empty() && !copy_drafts.empty()) {
+            drafts = std::move(copy_drafts);
+            used_copy = true;
+        } else if (!drafts.empty() && !copy_drafts.empty()) {
+            const bool prefix_matches = (copy_drafts.size() > drafts.size()) &&
+                                        std::equal(drafts.begin(), drafts.end(), copy_drafts.begin());
+            if (prefix_matches) {
+                const int graft_cap = std::min({static_cast<int>(copy_drafts.size()), 7, rem_fit});
+                drafts.insert(drafts.end(), copy_drafts.begin() + drafts.size(), copy_drafts.begin() + graft_cap);
+            } else if (ctx.use_tree_dspark &&
+                       generate_verify_and_commit_tree_2branch(
+                           drafts, copy_drafts, /*branch_b_is_copy=*/true, params, on_token,
+                           should_stop, ctx, stop_decode_loop)) {
+                return true;
+            } else if (ctx.use_copy_drafter && copy_drafts.size() >= 6) {
+                drafts = std::move(copy_drafts);
+                used_copy = true;
+            }
+        } else if (!drafts.empty() && ctx.use_tree_dspark && step0_alt >= 0 && step0_alt != drafts[0]) {
+            std::vector<int32_t> alt_branch{step0_alt};
+            if (generate_verify_and_commit_tree_2branch(
+                    drafts, alt_branch, /*branch_b_is_copy=*/false, params, on_token,
+                    should_stop, ctx, stop_decode_loop)) {
+                return true;
+            }
+        }
     }
     if (drafts.empty()) {
         ++ctx.skipped_steps;
@@ -687,7 +619,18 @@ std::vector<int32_t> DeepSeekV41Model::generate(
         if (!generate_run_plain_step(params, on_token, logit_processor, should_stop, ctx)) break;
     }
 
+    if (comm_->world_size() > 1) {
+        int32_t local_commit = ctx.cancelled_any ? -1 : ctx.cur_pos;
+        std::vector<int32_t> all_commits(static_cast<size_t>(comm_->world_size()), -1);
+        comm_->all_gather_bytes_host(&local_commit, all_commits.data(), sizeof(int32_t));
+        for (int32_t c : all_commits) {
+            if (c != ctx.cur_pos || c < 0) ctx.cancelled_any = true;
+        }
+    }
     generate_commit_final_radix(ctx);
+    if (!ctx.cancelled_any && (ctx.use_copy_drafter || ctx.use_tree_dspark)) {
+        ingest_suffix_corpus(token_history_, ctx.cur_pos);
+    }
     const auto t2 = std::chrono::steady_clock::now();
     if (stats) {
         *stats = GenerationStats{

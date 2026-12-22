@@ -85,6 +85,7 @@ add_library(spark_base STATIC
     src/runtime_config.cpp
     src/engram/engram.cpp
     src/model/radix_cache.cpp
+    src/model/suffix_cache.cpp
     src/server/tokenizer.cpp
     src/server/tokenizer_chat.cpp
     src/server/tool_parser.cpp
@@ -133,6 +134,7 @@ add_library(spark_comm STATIC
     src/comm/rdma_comm.cpp
     src/comm/rdma_control.cpp
     src/comm/rdma_collectives.cpp
+    src/comm/rdma_c2c_proxy.cpp
 )
 target_include_directories(spark_comm PUBLIC ${CUDAToolkit_INCLUDE_DIRS})
 target_link_libraries(spark_comm PUBLIC spark_base CUDA::cudart)
@@ -151,6 +153,7 @@ add_library(spark_kernels STATIC
     src/kernels/quant_gemv.cu
     src/kernels/quant_gemv_exl3.cu
     src/kernels/tc_gemm.cu
+    src/kernels/tc_shared_w13.cu
     src/kernels/tc_gemm_mxfp4.cu
     src/kernels/grouped_wo_a.cu
     src/kernels/moe_router.cu
@@ -162,6 +165,7 @@ add_library(spark_kernels STATIC
     src/kernels/csa2_attn.cu
     src/kernels/csa2_prefill_tc.cu
     src/kernels/csa2_indexer.cu
+    src/kernels/csa2_tree.cu
     src/kernels/vision_kernels.cu
 )
 target_include_directories(spark_kernels PUBLIC ${CUDAToolkit_INCLUDE_DIRS})
@@ -185,6 +189,7 @@ add_library(spark_model STATIC
     src/model/model_dspark.cpp
     src/model/model_dspark_batch.cpp
     src/model/model_generate.cpp
+    src/model/model_tree_spec.cpp
     src/model/model_batch_forward.cpp
     src/model/model_batch.cpp
 )

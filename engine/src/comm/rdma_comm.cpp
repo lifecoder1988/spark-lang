@@ -127,6 +127,7 @@ RdmaCommunicator::RdmaCommunicator(const TopologyConfig& topo)
                 }
             }
         }
+        init_c2c_async_proxy();
 
         std::string names;
         for (size_t i = 0; i < rails_.size(); ++i) {
@@ -147,6 +148,7 @@ RdmaCommunicator::~RdmaCommunicator() {
 }
 
 void RdmaCommunicator::cleanup() noexcept {
+    stop_c2c_async_proxy();
     // Pre-pass: destroy all QPs/CQs and deregister cross-PD shared_lo_send_mr BEFORE any peer frees send_buf.
     for (auto& pc : peers_) {
         for (int r = 0; r < MAX_PEER_RAILS; ++r) {
@@ -270,6 +272,7 @@ void RdmaCommunicator::rdma_exchange_dual_rail_inplace(int peer,
     if (b0 > RDMA_STAGE_BYTES || b1 > RDMA_STAGE_BYTES) {
         throw std::runtime_error("RDMA dual-rail slice exceeds persistent MR size");
     }
+    drain_async_c2c(std::max(b0, b1) > RDMA_ASYNC_TX_BASE);
     PeerRailQp& q0 = pc.rails[0];
     PeerRailQp& q1 = pc.rails[1];
     ensure_slot_idle(q0, q0.recv_slot);
@@ -350,6 +353,7 @@ void RdmaCommunicator::rdma_exchange_dual_rail_inplace(int peer,
 }
 
 void RdmaCommunicator::rdma_exchange(int peer, const void* send_src, void* recv_dst, size_t bytes) {
+    if (bytes > RDMA_ASYNC_TX_BASE) drain_async_c2c(true);
     PeerConn& pc = peers_[peer];
     if (pc.n_rails >= 2 && bytes >= dual_rail_threshold_bytes()) {
         size_t b0 = (bytes / 2) & ~static_cast<size_t>(63);
@@ -384,6 +388,7 @@ void RdmaCommunicator::rdma_exchange(int peer, const void* send_src, void* recv_
 }
 
 size_t RdmaCommunicator::rdma_exchange_inplace(PeerRailQp& pq, int peer, size_t bytes) {
+    drain_async_c2c(bytes > RDMA_ASYNC_TX_BASE);
     ensure_slot_idle(pq, pq.recv_slot);
     ensure_slot_idle(pq, pq.recv_slot ^ 1u);
     const size_t slot_off = static_cast<size_t>(pq.recv_slot) * RDMA_STAGE_BYTES;
@@ -463,6 +468,7 @@ void RdmaCommunicator::rdma_exchange_two_peers_inplace(int p_lo,
     if (bytes > RDMA_STAGE_BYTES) {
         throw std::runtime_error("3-node RDMA exchange exceeds persistent MR size");
     }
+    drain_async_c2c(bytes > RDMA_ASYNC_TX_BASE);
     out_slot_lo = q_lo.recv_slot;
     out_slot_hi = q_hi.recv_slot;
     ensure_slot_idle(q_lo, out_slot_lo);
@@ -563,6 +569,7 @@ void RdmaCommunicator::rdma_exchange_two_peers_dual_rail_inplace(int p_lo,
     if (tx_offset + b0 > RDMA_STAGE_BYTES || tx_offset + b1 > RDMA_STAGE_BYTES) {
         throw std::runtime_error("4-rail 3-node RDMA slice exceeds persistent MR size");
     }
+    drain_async_c2c((tx_offset + std::max(b0, b1)) > RDMA_ASYNC_TX_BASE);
     PeerRailQp& lo0 = pc_lo.rails[0]; PeerRailQp& lo1 = pc_lo.rails[1];
     PeerRailQp& hi0 = pc_hi.rails[0]; PeerRailQp& hi1 = pc_hi.rails[1];
     s_lo0 = lo0.recv_slot; s_lo1 = lo1.recv_slot;

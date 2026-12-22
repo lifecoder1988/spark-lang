@@ -63,7 +63,7 @@ def _mod_of(rel_or_inc: str) -> str:
         )
     ):
         return "base"
-    if p.endswith("radix_cache.hpp") or p.endswith("radix_cache.cpp"):
+    if any(p.endswith(k) for k in ("radix_cache.hpp", "radix_cache.cpp", "suffix_cache.hpp", "suffix_cache.cpp")):
         return "radix_cache"
     if "/comm/" in p or p.endswith("comm.hpp") or p.endswith("comm_internal.hpp"):
         return "comm"
@@ -214,6 +214,7 @@ def gate2_pure_cpu_zero_cuda() -> list[str]:
         "engine/include/spark/runtime_config.hpp",
         "engine/include/spark/engram.hpp",
         "engine/include/spark/radix_cache.hpp",
+        "engine/include/spark/suffix_cache.hpp",
         "engine/include/spark/tokenizer.hpp",
         "engine/include/spark/tool_parser.hpp",
         "engine/include/spark/constrained_decoder.hpp",

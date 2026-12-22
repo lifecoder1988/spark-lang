@@ -1071,3 +1071,101 @@ def test_abliterate_cli_build_overlay_single_safetensors_and_shared_w2_torch(mon
         assert "layers.10.attn.wo_b.weight" in loaded.tensor_map
         assert "layers.10.ffn.shared_experts.w2.weight" in loaded.tensor_map
 
+
+def test_spinquant_kbvq_and_heph_refinement() -> None:
+    """Verify SpinQuant discrete RHT signs & Cayley rotations, HEPH scale refinement, and KBVQ-MoE debiasing."""
+    from tools.quantizer.spin_kbvq import (
+        apply_orthogonal_fusion,
+        cayley_orthogonal_matrix,
+        kbvq_debias_expert_scales,
+        kbvq_extract_shared_expert_basis,
+        optimize_rht_signs_spinquant,
+        optimize_spinquant_cayley_rotation,
+    )
+    from tools.quantizer.spkw_packer_helpers import _expected_exl3_blob_sizes
+    from tools.quantizer.trellis import (
+        apply_rht_2d,
+        dequantize_matrix_exl3,
+        encode_trellis_tile_viterbi,
+        invert_rht_2d,
+        quantize_matrix_exl3,
+    )
+
+    rng = np.random.default_rng(20261222)
+
+    # 1. SpinQuant discrete Hadamard sign coordinate descent + HEPH 2-pass Viterbi scale ratchet
+    su_planted = rng.choice(np.array([-1, 1], dtype=np.int8), size=32)
+    sv_planted = rng.choice(np.array([-1, 1], dtype=np.int8), size=64)
+    rot_spikes = rng.normal(0.0, 0.08, size=(32, 64)).astype(np.float32)
+    rot_spikes[0, 0] = 3.5
+    rot_spikes[16, 17] = -3.2
+    rot_spikes[5, 33] = 2.9
+    w_outlier = invert_rht_2d(rot_spikes, su_planted, sv_planted)
+    h_diag = np.linspace(0.5, 2.5, 64, dtype=np.float32)
+
+    su_rand, sv_rand = optimize_rht_signs_spinquant(w_outlier, hessian_diag=h_diag, seed=7, n_sweeps=0)
+    su_opt, sv_opt = optimize_rht_signs_spinquant(w_outlier, hessian_diag=h_diag, seed=7, n_sweeps=2)
+    assert su_opt.dtype == np.int8 and sv_opt.dtype == np.int8
+    assert set(np.unique(su_opt)).issubset({-1, 1}) and set(np.unique(sv_opt)).issubset({-1, 1})
+
+    l4_rand = float(np.sum(apply_rht_2d(w_outlier, su_rand, sv_rand) ** 4))
+    l4_opt = float(np.sum(apply_rht_2d(w_outlier, su_opt, sv_opt) ** 4))
+    assert l4_opt <= l4_rand, f"Expected SpinQuant sign descent to reduce L4 outliers ({l4_opt} vs {l4_rand})"
+
+    _, _, mse_unref = encode_trellis_tile_viterbi(
+        rot_spikes[:16, :16], 250, beam_states=32, refine_scale=False, heph_two_pass=False
+    )
+    _, _, mse_heph2 = encode_trellis_tile_viterbi(
+        rot_spikes[:16, :16], 250, beam_states=32, refine_scale=True, heph_two_pass=True
+    )
+    assert mse_heph2 <= mse_unref + 1e-12
+
+    q_sq = quantize_matrix_exl3(
+        w_outlier, 250, hessian_diag=h_diag, seed=7, beam_states=32, use_cuda=False, spinquant_signs=True, heph_two_pass=True
+    )
+    exp_tb, exp_sb, exp_ab = _expected_exl3_blob_sizes((32, 64), 250)
+    assert (len(q_sq.tiles_packed), len(q_sq.tile_scales), len(q_sq.su_sv_aux)) == (exp_tb, exp_sb, exp_ab)
+    w_rec = dequantize_matrix_exl3(q_sq)
+    assert w_rec.shape == (32, 64) and q_sq.cosine_sim > 0.94
+
+    # 2. Stiefel-manifold Cayley rotation & zero-runtime-overhead linear layer fusion
+    skew = rng.normal(0.0, 0.4, size=(16, 16))
+    r_mat = cayley_orthogonal_matrix(skew)
+    assert np.linalg.norm(r_mat.T @ r_mat - np.eye(16)) < 1e-10
+
+    x_act = rng.normal(0.0, 0.3, size=(64, 16)).astype(np.float32)
+    x_act[:, 0] *= 14.0  # Massive channel-0 activation outlier
+    rot = optimize_spinquant_cayley_rotation(x_act, n_steps=20, lr=0.10, seed=1214)
+    assert np.linalg.norm(rot.T @ rot - np.eye(16)) < 1e-5
+    assert float(np.mean((x_act @ rot) ** 4)) < float(np.mean(x_act**4)) * 0.65
+
+    w_in = rng.normal(0.0, 0.2, size=(32, 16)).astype(np.float32)
+    w_out = rng.normal(0.0, 0.2, size=(24, 16)).astype(np.float32)
+    w_in_f, w_out_f = apply_orthogonal_fusion(w_in, w_out, rot)
+    assert np.allclose((x_act @ rot) @ w_in_f.T, x_act @ w_in.T, atol=1e-4)
+
+    # 3. ICLR 2026 KBVQ-MoE shared-basis extraction & cross-expert scale debiasing (.spkw bitstream preserved)
+    w_shared = rng.normal(0.0, 0.35, size=(32, 32)).astype(np.float32)
+    b1 = rng.normal(0.0, 0.25, size=(32, 32)).astype(np.float32)
+    b2 = rng.normal(0.0, 0.20, size=(32, 32)).astype(np.float32)
+    experts = [
+        (w_shared + (0.6 - 0.2 * e) * b1 + ((-1.0) ** e) * 0.3 * b2 + rng.normal(0.0, 0.02, size=(32, 32))).astype(np.float32)
+        for e in range(6)
+    ]
+    basis = kbvq_extract_shared_expert_basis(experts, rank=2)
+    assert basis.explained_variance_ratio > 0.85
+
+    q_exps = [quantize_matrix_exl3(w_e, 200, seed=100 + i, beam_states=16, use_cuda=False) for i, w_e in enumerate(experts)]
+    drift_before = float(
+        np.linalg.norm(np.mean([experts[i] - dequantize_matrix_exl3(q_exps[i]) for i in range(6)], axis=0))
+    )
+    q_debiased = kbvq_debias_expert_scales(experts, q_exps, debias_lambda=0.8)
+    drift_after = float(
+        np.linalg.norm(np.mean([experts[i] - dequantize_matrix_exl3(q_debiased[i]) for i in range(6)], axis=0))
+    )
+    assert drift_after <= drift_before + 1e-7
+    for i in range(6):
+        assert q_debiased[i].tiles_packed == q_exps[i].tiles_packed
+        assert q_debiased[i].su_sv_aux == q_exps[i].su_sv_aux
+
+

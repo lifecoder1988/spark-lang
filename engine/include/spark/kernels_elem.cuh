@@ -54,5 +54,47 @@ void launch_stage_and_signal_sys(
     uint64_t seq,
     cudaStream_t stream);
 
+// Asynchronous NVLink-C2C GPU-side system-scope acquire wait (`ld.acquire.sys.global.u64`) + deterministic
+// 2-node / 3-node reduction. Exits cleanly without hanging if `rx_seq_dev` reaches `UINT64_MAX` or `*abort_dev != 0`.
+void launch_c2c_wait_and_add_bf16_inplace(
+    __nv_bfloat16* dst,
+    const __nv_bfloat16* src,
+    size_t n,
+    const uint64_t* rx_seq_dev,
+    const uint32_t* abort_dev,
+    uint64_t target_seq,
+    cudaStream_t stream);
+
+void launch_c2c_wait_and_add_f32_inplace(
+    float* dst,
+    const float* src,
+    size_t n,
+    const uint64_t* rx_seq_dev,
+    const uint32_t* abort_dev,
+    uint64_t target_seq,
+    cudaStream_t stream);
+
+void launch_c2c_wait_and_add3_bf16_inplace(
+    __nv_bfloat16* dst,
+    const __nv_bfloat16* p0,
+    const __nv_bfloat16* p1,
+    size_t n,
+    int dst_rank_pos,
+    const uint64_t* rx_seq_dev,
+    const uint32_t* abort_dev,
+    uint64_t target_seq,
+    cudaStream_t stream);
+
+void launch_c2c_wait_and_add3_f32_inplace(
+    float* dst,
+    const float* p0,
+    const float* p1,
+    size_t n,
+    int dst_rank_pos,
+    const uint64_t* rx_seq_dev,
+    const uint32_t* abort_dev,
+    uint64_t target_seq,
+    cudaStream_t stream);
+
 }  // namespace kernels
 }  // namespace spark

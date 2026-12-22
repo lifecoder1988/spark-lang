@@ -56,6 +56,7 @@ DeepSeekV41Model::DeepSeekV41Model(std::shared_ptr<WeightStore> weights,
     SPARK_CUDA_CHECK(cudaEventCreateWithFlags(&ev_xnorm_ready_, cudaEventDisableTiming));
     SPARK_CUDA_CHECK(cudaEventCreateWithFlags(&ev_shared_done_, cudaEventDisableTiming));
     init_buffers();
+    init_suffix_and_tree_spec();
     engram_hasher_.init_default(cfg_);
 }
 

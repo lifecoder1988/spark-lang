@@ -16,6 +16,7 @@
 #include "spark/memory.hpp"
 #include "spark/radix_cache.hpp"
 #include "spark/spkw_format.hpp"
+#include "spark/suffix_cache.hpp"
 #include "spark/vision.hpp"
 
 namespace spark {
@@ -34,7 +35,8 @@ struct GenerationParams {
     bool enable_dspark = true;
     bool dspark_adaptive = true;
     float dspark_conf_threshold = 0.60f;
-    bool enable_copy_drafter = false;  // Opt-in lossless suffix Copy-Drafter (6-gram, best on edits/repeats)
+    bool enable_copy_drafter = false;  // Opt-in lossless SuffixDecoding drafter (orders 3..64 + corpus cache)
+    bool enable_tree_dspark = false;   // Opt-in 2-branch Tree-DSpark parallel speculative verification
     float expert_topp = 1.0f;          // Opt-in lossy MoE top-p expert pruning (1.0 = strictly lossless top-k)
     bool enable_radix_cache = true;
     int prefix_hint_len = 0;  // Optional shared system-prompt token boundary for Radix caching
@@ -108,6 +110,8 @@ public:
     void clear_radix_cache();
     void set_radix_cache_budget_mb(size_t mb);
     RadixCacheStats radix_cache_stats() const;
+    SuffixCacheStats suffix_cache_stats() const;
+    void clear_suffix_cache();
 
     // Run forward pass for `tokens` starting at `start_pos`.
     // Returns full FP32 logits for the last token [vocab_size] on host.
@@ -150,6 +154,7 @@ public:
     uint64_t runtime_feature_hash() const;
     const ModelConfig& config() const { return cfg_; }
     const WeightStore& weights() const { return *weights_; }
+    void ingest_suffix_corpus(const std::vector<int32_t>& tokens, int valid_len);
 
 private:
     struct CompressorCheckpoint {
@@ -322,7 +327,8 @@ private:
                                               int cur_pos,
                                               float conf_threshold,
                                               std::vector<float>* out_conf = nullptr,
-                                              bool main_kv_already_seeded = false);
+                                              bool main_kv_already_seeded = false,
+                                              int32_t* out_step0_alt_tok = nullptr);
     bool run_dspark_draft_batch_dev(const std::vector<DraftSlotReq>& reqs,
                                     std::vector<std::vector<int32_t>>& out_drafts,
                                     std::vector<std::vector<float>>& out_confs);
@@ -352,6 +358,10 @@ private:
     struct BatchSchedulerCtx;
     struct MoeDispatchCtx;
     struct EngramPrefetchWorker;
+    struct TreeSpecPlan;
+    struct TreeSpecPlanDeleter {
+        void operator()(TreeSpecPlan* p) const noexcept;
+    };
 
     void invalidate_dspark_attn_graphs();
     std::future<void> submit_engram_task(std::function<void()> fn);
@@ -364,6 +374,39 @@ private:
     void init_activation_and_scratch_buffers();
     void init_decode_graph_and_aux_buffers();
     void init_radix_and_vision();
+    void init_suffix_and_tree_spec();
+    bool is_tree_spec_active() const noexcept;
+    void fill_active_positions(int start_pos, int seqlen, std::vector<int32_t>& out_pos) const;
+    void compute_active_engram_hashes(int eng_idx, const std::vector<int32_t>& hist_snap,
+                                      int local_start, int seqlen,
+                                      const std::vector<uint8_t>* img_mask_snap,
+                                      std::vector<int64_t>& out_hash_ids) const;
+    void tree_update_kv_source_compressor(int layer_id, const __nv_bfloat16* x_norm,
+                                          const float* cos_tbl, const float* sin_tbl,
+                                          int total_seqlen, int ratio);
+    void run_tree_attention_kv_slice(int layer_id, const __nv_bfloat16* x_norm, const __nv_bfloat16* qr_norm,
+                                     const __nv_bfloat16* q, const __nv_bfloat16* kv_norm,
+                                     const int32_t* pos_dev, __nv_bfloat16* attn_o,
+                                     int seqlen, int n_local_heads);
+    void commit_tree_branch_b_kv(int acc_b, bool capture_mh, size_t mh_stride);
+    bool can_run_2branch_tree(int start_pos, int len_a, int len_b) const noexcept;
+    bool generate_verify_and_commit_tree_2branch(const std::vector<int32_t>& branch_a,
+                                                 const std::vector<int32_t>& branch_b,
+                                                 bool branch_b_is_copy,
+                                                 const GenerationParams& params,
+                                                 const std::function<void(int32_t)>& on_token,
+                                                 const std::function<bool()>& should_stop,
+                                                 GenerateCtx& ctx,
+                                                 bool& out_stop_decode_loop);
+    void finalize_tree_2branch_commit(const std::vector<int32_t>& branch_a,
+                                      bool branch_b_is_copy,
+                                      const std::vector<CompressorCheckpoint>& comp_ckpts,
+                                      int acc_a, int acc_b, int32_t bonus_a, int32_t bonus_b,
+                                      const GenerationParams& params,
+                                      const std::function<void(int32_t)>& on_token,
+                                      const std::function<bool()>& should_stop,
+                                      GenerateCtx& ctx,
+                                      bool& out_stop_decode_loop);
 
     void generate_match_and_restore_radix(const std::vector<int32_t>& prompt_tokens, GenerateCtx& ctx);
     void generate_commit_final_radix(const GenerateCtx& ctx);
@@ -397,9 +440,11 @@ private:
     void dspark_run_mtp_attn_stage(int m, int cur_pos, bool main_kv_already_seeded, DSparkDraftWorkspace& ws);
     void dspark_run_mtp_ffn_stage(int m, DSparkDraftWorkspace& ws);
     std::vector<int32_t> dspark_sample_markov_gpu(int32_t last_tok, float conf_threshold,
-                                                  std::vector<float>* out_conf, const DSparkDraftWorkspace& ws);
+                                                  std::vector<float>* out_conf, const DSparkDraftWorkspace& ws,
+                                                  int32_t* out_step0_alt_tok = nullptr);
     std::vector<int32_t> dspark_sample_markov_fallback(int32_t last_tok, float conf_threshold,
-                                                       std::vector<float>* out_conf, const DSparkDraftWorkspace& ws);
+                                                       std::vector<float>* out_conf, const DSparkDraftWorkspace& ws,
+                                                       int32_t* out_step0_alt_tok = nullptr);
     void dspark_batch_init_inputs(const std::vector<DraftSlotReq>& reqs, DSparkBatchWorkspace& ws);
     void dspark_batch_run_stage(int m, const std::vector<DraftSlotReq>& reqs, DSparkBatchWorkspace& ws);
     void dspark_batch_autoreg_steps(const std::vector<DraftSlotReq>& reqs, DSparkBatchWorkspace& ws,
@@ -557,8 +602,10 @@ private:
     // Per-layer CSA2 KV caches + MTP DSpark sliding-window KV caches
     std::vector<LayerKVCache> kv_caches_;
     std::vector<GpuBuffer> mtp_window_kv_;
-    // S5 SGLang-style RadixAttention prefix KV cache
+    // S5 SGLang-style RadixAttention prefix KV cache + SuffixDecoding corpus cache + Tree-DSpark plan
     std::unique_ptr<RadixPrefixCache> radix_cache_;
+    std::unique_ptr<SuffixCorpusCache> suffix_cache_;
+    std::unique_ptr<TreeSpecPlan, TreeSpecPlanDeleter> tree_spec_;
     // Pre-built GPU expert descriptor tables for zero-host-sync fused Decode MoE!
     std::vector<GpuBuffer> layer_expert_descs_;
     std::vector<int> layer_uniform_exl3_bpw_;

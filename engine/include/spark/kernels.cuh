@@ -187,6 +187,18 @@ void launch_compressor_pool_r2(
     int start_pos,
     int head_dim,
     cudaStream_t stream);
+
+// Tree-DSpark 2-branch ratio=2 compressor pooling for divergent Branch B without mutating ring_kv.
+void launch_compressor_pool_r2_branch(
+    const float* raw_kv,
+    const float* raw_sc,
+    __nv_bfloat16* pooled_out,
+    int anchor_row,
+    int branch_off,
+    int branch_len,
+    int fork_pos,
+    int head_dim,
+    cudaStream_t stream);
 // Expand sublayer output back to hc_mult copies and mix residual through comb:
 // y[t, c, d] = post[t, c] * sub[t, d] + sum_k comb[t, k, c] * res[t, k, d]
 void launch_hc_post(
@@ -318,6 +330,28 @@ void launch_shared_w13_swiglu(
     float swiglu_limit,
     cudaStream_t stream);
 
+// Single-pass BF16 -> MXFP8 (E4M3 + per-32 UE8M0) activation quantizer shared across Shared Experts & Routed MoE.
+void launch_quant_bf16_to_mxfp8_row32(
+    const __nv_bfloat16* x,
+    uint8_t* out_fp8,
+    uint8_t* out_sc,
+    int M,
+    int K,
+    cudaStream_t stream);
+
+// Fused Blackwell sm_121a 3-stage cp.async Tensor Core Shared-Expert (w1 + w3 + ClampedSwiGLU) on pre-quantized X.
+bool launch_shared_w13_swiglu_mxfp8_prequant_tc(
+    const uint8_t* x_fp8,
+    const uint8_t* x_sc,
+    const MappedTensor& w1,
+    const MappedTensor& w3,
+    __nv_bfloat16* out_act,
+    int M,
+    int inter_dim,
+    int hidden_size,
+    float swiglu_limit,
+    cudaStream_t stream);
+
 // Device descriptor for a single local routed expert (pre-built once at model load for zero-sync GPU MoE!)
 struct ExpertWeightDesc {
     int32_t expert_id;
@@ -381,7 +415,7 @@ bool launch_moe_prefill_exl3_fp8_tc(
 // grouped MoE prefill (fused w1+w3+SwiGLU+MXFP8-quant + w2 coalesced scatter-add).
 // Reads each active expert weight ONCE from DRAM (15x-25x faster than scalar MXFP4 prefill!).
 bool launch_moe_prefill_mxfp4_tc(
-    const __nv_bfloat16* x,               // [M, hidden_size]
+    const __nv_bfloat16* x,               // [M, hidden_size] (optional if prequant_x_fp8/sc provided)
     const ExpertWeightDesc* local_experts, // [n_local_experts]
     const int32_t* topk_indices,          // [M, topk]
     const float* topk_weights,            // [M, topk]
@@ -395,7 +429,9 @@ bool launch_moe_prefill_mxfp4_tc(
     int inter_dim,
     float swiglu_limit,
     int M,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const uint8_t* prequant_x_fp8 = nullptr,
+    const uint8_t* prequant_x_sc = nullptr);
 
 void launch_moe_decode_w13_swiglu(
     const __nv_bfloat16* x,                  // [M, hidden_size]
@@ -665,6 +701,26 @@ void launch_csa2_gpu_topk_merge(
     cudaStream_t stream,
     int sw_hist_len = -1);
 
+// Tree-DSpark 2-branch causal Top-K merge (Trunk+BranchA in [0..len_a-1], divergent BranchB in [len_a..total_seqlen-1]).
+void launch_csa2_tree_2branch_topk_merge(
+    const float* scores,
+    int32_t* out_idxs,
+    int total_seqlen,
+    int start_pos,
+    int len_a,
+    int shared_p,
+    int win,
+    int sw_len,
+    int sw_topk,
+    int sw_hist_len,
+    int total_comp_len,
+    int comp_a_end,
+    int fork_g,
+    int comp_topk,
+    int ratio,
+    int mode,
+    cudaStream_t stream);
+
 // ============================================================================
 // 4b. Multi-Slot Batched CSA2 KV Update, Compressor, Top-K Merge & Sparse Attn
 //     Eliminates O(C * 40) serial per-slot kernel launches & duplicate compressor
@@ -792,6 +848,8 @@ struct alignas(16) DSparkStepOut {
     float best_val;
     int32_t best_idx;
     float clogit;
+    int32_t second_idx;
+    float second_val;
     int32_t pad;
     uint64_t seq;
 };

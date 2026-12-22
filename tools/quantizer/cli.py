@@ -32,6 +32,8 @@ def main() -> None:
     p_q.add_argument("--beam-states", type=int, default=32)
     p_q.add_argument("--hessian-dir", default=None, help="Optional dir with layer_XX_{ffn_in,w2_in}.npy for Block-LDL LDLQ")
     p_q.add_argument("--ldlq-block-cols", type=int, default=64)
+    p_q.add_argument("--spinquant-signs", action="store_true", help="Optimize Hadamard RHT (su, sv) signs via discrete SpinQuant")
+    p_q.add_argument("--heph-two-pass", action="store_true", help="Enable 2-pass HEPH alternating Viterbi + FP16 scale refinement")
     p_q.add_argument("--layers", default=None, help="Optional subset of layers (e.g. '0' or '0-19') -> populates .ckpt_cache")
     p_q.add_argument("--only-cache", action="store_true", help="Only populate .ckpt_cache without writing .spkw")
     p_q.add_argument("--include-vision", action="store_true", help="Include vision/aligner weights (~0.9 GiB/rank)")
@@ -68,6 +70,8 @@ def main() -> None:
             include_vision=args.include_vision,
             log_every=args.log_every,
             moe_tp=args.moe_tp or (args.mode == "native-3x-tp3"),
+            spinquant_signs=args.spinquant_signs,
+            heph_two_pass=args.heph_two_pass,
         )
         print(json.dumps(report, indent=2))
     elif args.cmd == "pack-engram":

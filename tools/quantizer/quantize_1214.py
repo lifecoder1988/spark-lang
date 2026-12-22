@@ -72,6 +72,8 @@ class _StreamingQuantContext:
     beam_states: int
     hessian_dir: str | None
     ldlq_block_cols: int
+    spinquant_signs: bool
+    heph_two_pass: bool
     layer_filter: set[int] | None
     only_cache: bool
     include_vision: bool
@@ -286,6 +288,8 @@ def _quantize_and_save_exl3_ckpt(
     ldlq_plan: LDLQPlan | None,
     eff_bc: int,
     ck_base: str,
+    spinquant_signs: bool = False,
+    heph_two_pass: bool = False,
 ) -> tuple[tuple[int, ...], float, float, bytes, bytes, bytes]:
     import torch
 
@@ -297,10 +301,23 @@ def _quantize_and_save_exl3_ckpt(
 
     if use_ldlq and ldlq_plan is not None:
         q = quantize_matrix_exl3_ldlq(
-            w_f32, bpw_x100, seed=lid * 1000 + eid, beam_states=beam_states, precomputed_plan=ldlq_plan
+            w_f32,
+            bpw_x100,
+            seed=lid * 1000 + eid,
+            beam_states=beam_states,
+            precomputed_plan=ldlq_plan,
+            spinquant_signs=spinquant_signs,
+            heph_two_pass=heph_two_pass,
         )
     else:
-        q = quantize_matrix_exl3(w_f32, bpw_x100, seed=lid * 1000 + eid, beam_states=beam_states)
+        q = quantize_matrix_exl3(
+            w_f32,
+            bpw_x100,
+            seed=lid * 1000 + eid,
+            beam_states=beam_states,
+            spinquant_signs=spinquant_signs,
+            heph_two_pass=heph_two_pass,
+        )
 
     tiles_b, scales_b, aux_b = q.tiles_packed, q.tile_scales, q.su_sv_aux
     _write_atomic_bytes(ck_base + ".tiles", tiles_b)
@@ -364,7 +381,9 @@ def _process_exl3_routed_expert(
     )
     use_ldlq = bool(ldlq_plan is not None and ldlq_plan.k == expected_shape[1])
     eff_bc = ldlq_plan.block_cols if (use_ldlq and ldlq_plan is not None) else ctx.ldlq_block_cols
-    ldlq_tag = f"ldlq{1 if use_ldlq else 0}_bc{eff_bc}"
+    sq_tag = f"_sq{1 if ctx.spinquant_signs else 0}" if (ctx.spinquant_signs or ctx.heph_two_pass) else ""
+    hp_tag = f"_hp{1 if ctx.heph_two_pass else 0}" if ctx.heph_two_pass else ""
+    ldlq_tag = f"ldlq{1 if use_ldlq else 0}_bc{eff_bc}{sq_tag}{hp_tag}"
 
     layer_ck_dir = os.path.join(ctx.ckpt_dir, f"L{lid:02d}")
     os.makedirs(layer_ck_dir, exist_ok=True)
@@ -377,7 +396,19 @@ def _process_exl3_routed_expert(
         ctx.total_routed_cached += 1
     else:
         shape_t, mse_v, cos_v, tiles_b, scales_b, aux_b = _quantize_and_save_exl3_ckpt(
-            t, s_t, is_mxfp4_src, bpw_x100, lid, eid, ctx.beam_states, use_ldlq, ldlq_plan, eff_bc, ck_base
+            t,
+            s_t,
+            is_mxfp4_src,
+            bpw_x100,
+            lid,
+            eid,
+            ctx.beam_states,
+            use_ldlq,
+            ldlq_plan,
+            eff_bc,
+            ck_base,
+            spinquant_signs=ctx.spinquant_signs,
+            heph_two_pass=ctx.heph_two_pass,
         )
         ctx.total_routed_quantized += 1
 
@@ -556,6 +587,8 @@ def export_synthetic_or_hf_to_spkw(
     include_vision: bool = False,
     log_every: int = 64,
     moe_tp: bool = False,
+    spinquant_signs: bool = False,
+    heph_two_pass: bool = False,
 ) -> dict[str, Any]:
     """Stream HF safetensors checkpoint into rank .spkw v1 files with per-tensor atomic resume."""
     import torch
@@ -610,6 +643,8 @@ def export_synthetic_or_hf_to_spkw(
         beam_states=beam_states,
         hessian_dir=hessian_dir,
         ldlq_block_cols=ldlq_block_cols,
+        spinquant_signs=spinquant_signs,
+        heph_two_pass=heph_two_pass,
         layer_filter=layer_filter,
         only_cache=only_cache,
         include_vision=include_vision,

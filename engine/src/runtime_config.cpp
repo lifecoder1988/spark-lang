@@ -111,10 +111,13 @@ RuntimeConfig RuntimeConfig::from_env() {
     c.exl3_dequant_min_m     = static_cast<int>(parse_long_env("SPARK_EXL3_DEQUANT_MIN_M", 4096, 1, 1000000));
     c.optimal_stop           = parse_bool_env("SPARK_OPTIMAL_STOP", false);
     c.copy_drafter           = parse_bool_env("SPARK_COPY_DRAFTER", false);
+    c.suffix_decoding        = parse_bool_env("SPARK_SUFFIX_DECODING", false);
+    c.tree_dspark            = parse_bool_env("SPARK_TREE_DSPARK", false);
     c.batch_max_draft        = static_cast<int>(parse_long_env("SPARK_BATCH_MAX_DRAFT", -1, -1, 16));
 
     c.rdma_fp32              = parse_bool_env("SPARK_RDMA_FP32", false);
     c.rdma_dual_kb           = static_cast<size_t>(parse_long_env("SPARK_RDMA_DUAL_KB", 32, 4, 8192));
+    c.rdma_async_doorbell    = parse_bool_env("SPARK_RDMA_ASYNC_DOORBELL", true);
     c.ctrl_timeout_sec       = static_cast<int>(parse_long_env("SPARK_CTRL_TIMEOUT_SEC", 30, 0, 86400));
 
     c.max_batch              = static_cast<int>(parse_long_env("SPARK_MAX_BATCH", 4, 1, 16));
@@ -187,9 +190,12 @@ uint64_t RuntimeConfig::cluster_consistency_hash() const {
     fnv1a_val(h, static_cast<int32_t>(exl3_dequant_min_m));
     fnv1a_val(h, static_cast<uint8_t>(optimal_stop));
     fnv1a_val(h, static_cast<uint8_t>(copy_drafter));
+    fnv1a_val(h, static_cast<uint8_t>(suffix_decoding));
+    fnv1a_val(h, static_cast<uint8_t>(tree_dspark));
     fnv1a_val(h, static_cast<int32_t>(batch_max_draft));
     fnv1a_val(h, static_cast<uint8_t>(rdma_fp32));
     fnv1a_val(h, static_cast<uint64_t>(rdma_dual_kb));
+    fnv1a_val(h, static_cast<uint8_t>(rdma_async_doorbell));
     fnv1a_val(h, static_cast<uint8_t>(skip_single_bench));
     fnv1a_val(h, static_cast<uint8_t>(conf_sweep));
     fnv1a_val(h, static_cast<uint8_t>(topp_sweep));

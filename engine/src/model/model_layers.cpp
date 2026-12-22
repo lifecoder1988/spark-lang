@@ -467,8 +467,8 @@ void DeepSeekV41Model::run_layer_engram(int layer_id,
         rows_bf16 = (*engram_prefetch)[eng_idx].get();
     } else {
         std::vector<int64_t> hash_ids;
-        engram_hasher_.compute_hashes(eng_idx, token_history, start_pos, seqlen, hash_ids,
-                                      image_mask_history_.empty() ? nullptr : &image_mask_history_);
+        compute_active_engram_hashes(eng_idx, token_history, start_pos, seqlen,
+                                     image_mask_history_.empty() ? nullptr : &image_mask_history_, hash_ids);
         if (wkv_sharded) {
             std::vector<int64_t> local_ids(static_cast<size_t>(seqlen) * local_cols);
             for (int s = 0; s < seqlen; ++s) {

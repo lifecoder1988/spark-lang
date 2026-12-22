@@ -274,6 +274,36 @@ __global__ void concat_bf16_rows_scalar_kernel(
     }
 }
 
+__device__ __forceinline__ void update_top2_f32(
+    float v, int32_t idx, float& b_v, int32_t& b_i, float& s_v, int32_t& s_i) {
+    if (v > b_v || (v == b_v && idx < b_i)) {
+        if (idx != b_i) {
+            s_v = b_v;
+            s_i = b_i;
+        }
+        b_v = v;
+        b_i = idx;
+    } else if (idx != b_i && (v > s_v || (v == s_v && idx < s_i))) {
+        s_v = v;
+        s_i = idx;
+    }
+}
+
+__device__ __forceinline__ void scan_row_top2_f32(
+    const float* __restrict__ row_p,
+    int local_vocab,
+    float& best_v,
+    int32_t& best_i,
+    float& sec_v,
+    int32_t& sec_i) {
+    best_v = -INFINITY;
+    best_i = 0;
+    sec_v = -INFINITY;
+    sec_i = -1;
+    for (int i = threadIdx.x; i < local_vocab; i += blockDim.x) {
+        update_top2_f32(row_p[i], i, best_v, best_i, sec_v, sec_i);
+    }
+}
 __device__ __forceinline__ void scan_row_argmax_f32(
     const float* __restrict__ row_p,
     int local_vocab,
@@ -332,24 +362,28 @@ __global__ void dspark_conf_argmax_f32_kernel(
     uint64_t target_seq) {
     __shared__ float s_val[32];
     __shared__ int32_t s_idx[32];
+    __shared__ float s_val2[32];
+    __shared__ int32_t s_idx2[32];
 
-    float best_v;
-    int32_t best_i;
-    scan_row_argmax_f32(logits_row, local_vocab, best_v, best_i);
+    float best_v, sec_v;
+    int32_t best_i, sec_i;
+    scan_row_top2_f32(logits_row, local_vocab, best_v, best_i, sec_v, sec_i);
     const int lane = threadIdx.x & 31;
     const int wid = threadIdx.x >> 5;
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
-        float pv = __shfl_down_sync(0xffffffff, best_v, off);
-        int32_t pi = __shfl_down_sync(0xffffffff, best_i, off);
-        if (pv > best_v || (pv == best_v && pi < best_i)) {
-            best_v = pv;
-            best_i = pi;
-        }
+        const float pv1 = __shfl_down_sync(0xffffffff, best_v, off);
+        const int32_t pi1 = __shfl_down_sync(0xffffffff, best_i, off);
+        const float pv2 = __shfl_down_sync(0xffffffff, sec_v, off);
+        const int32_t pi2 = __shfl_down_sync(0xffffffff, sec_i, off);
+        if (pi1 >= 0) update_top2_f32(pv1, pi1, best_v, best_i, sec_v, sec_i);
+        if (pi2 >= 0) update_top2_f32(pv2, pi2, best_v, best_i, sec_v, sec_i);
     }
     if (lane == 0) {
         s_val[wid] = best_v;
         s_idx[wid] = best_i;
+        s_val2[wid] = sec_v;
+        s_idx2[wid] = sec_i;
     }
 
     // Warp 1 computes exact 32-lane confidence projection dot([x_col_row, mk_e], conf_w) with zero cat_dev copy!
@@ -395,19 +429,23 @@ __global__ void dspark_conf_argmax_f32_kernel(
     if (wid == 0) {
         int nw = blockDim.x >> 5;
         best_v = (lane < nw) ? s_val[lane] : -INFINITY;
-        best_i = (lane < nw) ? s_idx[lane] : 0;
+        best_i = (lane < nw) ? s_idx[lane] : -1;
+        sec_v  = (lane < nw) ? s_val2[lane] : -INFINITY;
+        sec_i  = (lane < nw) ? s_idx2[lane] : -1;
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) {
-            float pv = __shfl_down_sync(0xffffffff, best_v, off);
-            int32_t pi = __shfl_down_sync(0xffffffff, best_i, off);
-            if (pv > best_v || (pv == best_v && pi < best_i)) {
-                best_v = pv;
-                best_i = pi;
-            }
+            const float pv1 = __shfl_down_sync(0xffffffff, best_v, off);
+            const int32_t pi1 = __shfl_down_sync(0xffffffff, best_i, off);
+            const float pv2 = __shfl_down_sync(0xffffffff, sec_v, off);
+            const int32_t pi2 = __shfl_down_sync(0xffffffff, sec_i, off);
+            if (pi1 >= 0) update_top2_f32(pv1, pi1, best_v, best_i, sec_v, sec_i);
+            if (pi2 >= 0) update_top2_f32(pv2, pi2, best_v, best_i, sec_v, sec_i);
         }
         if (lane == 0) {
             out_dev->best_val = best_v;
-            out_dev->best_idx = vocab_start + best_i;
+            out_dev->best_idx = (best_i >= 0) ? (vocab_start + best_i) : vocab_start;
+            out_dev->second_val = sec_v;
+            out_dev->second_idx = (sec_i >= 0) ? (vocab_start + sec_i) : -1;
             if (target_seq != 0) {
                 release_u64_sys(&out_dev->seq, target_seq);
             }

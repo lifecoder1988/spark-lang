@@ -158,6 +158,7 @@ int test_synthetic_dsv41_forward(bool use_exl3) {
     SpkwBuilder b;
     auto& c = b.cfg;
     c.vocab_size = 256;
+    c.eos_token_id = 999999;  // Prevent random 256-vocab synthetic weights from stopping early on token 1
     c.hidden_size = 128;
     c.moe_intermediate_size = 64;
     c.num_hidden_layers = 3;
@@ -529,6 +530,7 @@ int test_batched_c12_indexer_and_dspark_parity() {
     SpkwBuilder b;
     auto& c = b.cfg;
     c.vocab_size = 256;
+    c.eos_token_id = 999999;  // Prevent random 256-vocab synthetic weights from stopping early on token 1
     c.hidden_size = 128;
     c.moe_intermediate_size = 64;
     c.num_hidden_layers = 4;
@@ -723,6 +725,214 @@ int test_batched_c12_indexer_and_dspark_parity() {
     return 0;
 }
 
+int test_suffix_and_tree_dspark_parity() {
+    SpkwBuilder b;
+    auto& c = b.cfg;
+    c.vocab_size = 256;
+    c.eos_token_id = 999999;  // Prevent random 256-vocab synthetic weights from stopping early on token 1
+    c.hidden_size = 128;
+    c.moe_intermediate_size = 64;
+    c.num_hidden_layers = 4;
+    c.num_attention_heads = 4;
+    c.head_dim = 64;
+    c.qk_rope_head_dim = 32;
+    c.q_lora_rank = 64;
+    c.o_lora_rank = 32;
+    c.o_groups = 2;
+    c.n_routed_experts = 6;
+    c.num_experts_per_tok = 2;
+    c.sliding_window = 10;
+    // Exercises SW-only (L0), ratio=2 kv+index+cand (L1), ratio=2 shared-kv+index (L2), and ratio=1 kv+index (L3)!
+    c.compress_ratios = {0, 2, 2, 1};
+    c.kv_source_layer_ids = {1, 3};
+    c.index_source_layer_ids = {1, 2, 3};
+    c.index_n_heads = 4;
+    c.index_head_dim = 32;
+    c.index_topk = 6;
+    c.candidate_source_layer_id = 1;
+    c.candidate_block_size = 2;
+    c.candidate_topk_blocks = 32;
+    c.hc_mult = 4;
+    c.engram_layer_ids = {};
+    c.runtime_max_seq_len = 160;
+    c.num_nextn_predict_layers = 1;
+    c.dspark_block_size = 3;
+    c.dspark_n_routed_experts = 4;
+    c.dspark_num_experts_per_tok = 2;
+    c.dspark_target_layer_ids = {1, 2};
+    c.dspark_markov_rank = 0;
+
+    std::mt19937 rng(20261222);
+    b.add_bf16("embed.weight", {c.vocab_size, c.hidden_size}, rng);
+    b.add_f32("norm.weight", {c.hidden_size}, 1.0f);
+    b.add_bf16("head.weight", {c.vocab_size, c.hidden_size}, rng);
+
+    const int mix_hc = (2 + c.hc_mult) * c.hc_mult;
+    for (int l = 0; l < c.num_hidden_layers; ++l) {
+        std::string lp = "layers." + std::to_string(l) + ".";
+        b.add_f32(lp + "attn_norm.weight", {c.hidden_size}, 1.0f);
+        b.add_f32(lp + "ffn_norm.weight", {c.hidden_size}, 1.0f);
+        b.add_f32(lp + "hc_attn_fn", {mix_hc, c.hc_mult * c.hidden_size}, 0.001f);
+        b.add_f32(lp + "hc_attn_base", {mix_hc}, 0.0f);
+        b.add_f32(lp + "hc_attn_scale", {3}, 0.1f);
+        b.add_f32(lp + "hc_ffn_fn", {mix_hc, c.hc_mult * c.hidden_size}, 0.001f);
+        b.add_f32(lp + "hc_ffn_base", {mix_hc}, 0.0f);
+        b.add_f32(lp + "hc_ffn_scale", {3}, 0.1f);
+
+        std::string ap = lp + "attn.";
+        b.add_bf16(ap + "wq_a.weight", {c.q_lora_rank, c.hidden_size}, rng);
+        b.add_f32(ap + "q_norm.weight", {c.q_lora_rank}, 1.0f);
+        b.add_bf16(ap + "wq_b.weight", {c.num_attention_heads * c.head_dim, c.q_lora_rank}, rng);
+        b.add_bf16(ap + "wkv.weight", {c.head_dim, c.hidden_size}, rng);
+        b.add_f32(ap + "kv_norm.weight", {c.head_dim}, 1.0f);
+        b.add_f32(ap + "attn_sink", {c.num_attention_heads}, -0.15f);
+        b.add_bf16(ap + "wo_a.weight", {c.o_groups * c.o_lora_rank, (c.num_attention_heads * c.head_dim) / c.o_groups}, rng);
+        b.add_bf16(ap + "wo_b.weight", {c.hidden_size, c.o_groups * c.o_lora_rank}, rng);
+        if (c.is_kv_source(l)) {
+            b.add_bf16(ap + "compressor.wkv.weight", {c.head_dim, c.hidden_size}, rng);
+            if (c.compress_ratio(l) > 1) {
+                b.add_bf16(ap + "compressor.wgate.weight", {c.head_dim, c.hidden_size}, rng);
+            }
+            b.add_f32(ap + "compressor.norm.weight", {c.head_dim}, 1.0f);
+            b.add_bf16(ap + "indexer.wk.weight", {c.index_head_dim, c.head_dim}, rng);
+            b.add_f32(ap + "indexer.k_norm.weight", {c.index_head_dim}, 1.0f);
+        }
+        if (c.is_index_source(l)) {
+            b.add_bf16(ap + "indexer.wq_b.weight", {c.index_n_heads * c.index_head_dim, c.q_lora_rank}, rng);
+            b.add_bf16(ap + "indexer.weights_proj.weight", {c.index_n_heads, c.hidden_size}, rng);
+        }
+
+        std::string fp = lp + "ffn.";
+        b.add_bf16(fp + "gate.weight", {c.n_routed_experts, c.hidden_size}, rng);
+        b.add_f32(fp + "gate.bias", {c.n_routed_experts}, 0.0f);
+        b.add_bf16(fp + "shared_experts.w1.weight", {c.moe_intermediate_size, c.hidden_size}, rng);
+        b.add_bf16(fp + "shared_experts.w3.weight", {c.moe_intermediate_size, c.hidden_size}, rng);
+        b.add_bf16(fp + "shared_experts.w2.weight", {c.hidden_size, c.moe_intermediate_size}, rng);
+        for (int e = 0; e < c.n_routed_experts; ++e) {
+            std::string ep = fp + "experts." + std::to_string(e) + ".";
+            b.add_mxfp4(ep + "w1.weight", c.moe_intermediate_size, c.hidden_size, rng);
+            b.add_mxfp4(ep + "w3.weight", c.moe_intermediate_size, c.hidden_size, rng);
+            b.add_mxfp4(ep + "w2.weight", c.hidden_size, c.moe_intermediate_size, rng);
+        }
+    }
+
+    const int mtp_in_d = static_cast<int>(c.dspark_target_layer_ids.size()) * c.hidden_size;
+    b.add_bf16("mtp.0.main_proj.weight", {c.hidden_size, mtp_in_d}, rng);
+    b.add_f32("mtp.0.main_norm.weight", {c.hidden_size}, 1.0f);
+    b.add_f32("mtp.0.attn_norm.weight", {c.hidden_size}, 1.0f);
+    b.add_f32("mtp.0.ffn_norm.weight", {c.hidden_size}, 1.0f);
+    b.add_f32("mtp.0.norm.weight", {c.hidden_size}, 1.0f);
+    b.add_f32("mtp.0.hc_attn_fn", {mix_hc, c.hc_mult * c.hidden_size}, 0.001f);
+    b.add_f32("mtp.0.hc_attn_base", {mix_hc}, 0.0f);
+    b.add_f32("mtp.0.hc_attn_scale", {3}, 0.1f);
+    b.add_f32("mtp.0.hc_ffn_fn", {mix_hc, c.hc_mult * c.hidden_size}, 0.001f);
+    b.add_f32("mtp.0.hc_ffn_base", {mix_hc}, 0.0f);
+    b.add_f32("mtp.0.hc_ffn_scale", {3}, 0.1f);
+    b.add_bf16("mtp.0.attn.wq_a.weight", {c.q_lora_rank, c.hidden_size}, rng);
+    b.add_f32("mtp.0.attn.q_norm.weight", {c.q_lora_rank}, 1.0f);
+    b.add_bf16("mtp.0.attn.wq_b.weight", {c.num_attention_heads * c.head_dim, c.q_lora_rank}, rng);
+    b.add_bf16("mtp.0.attn.wkv.weight", {c.head_dim, c.hidden_size}, rng);
+    b.add_f32("mtp.0.attn.kv_norm.weight", {c.head_dim}, 1.0f);
+    b.add_f32("mtp.0.attn.attn_sink", {c.num_attention_heads}, 0.0f);
+    b.add_bf16("mtp.0.attn.wo_a.weight", {c.o_groups * c.o_lora_rank, (c.num_attention_heads * c.head_dim) / c.o_groups}, rng);
+    b.add_bf16("mtp.0.attn.wo_b.weight", {c.hidden_size, c.o_groups * c.o_lora_rank}, rng);
+    b.add_bf16("mtp.0.ffn.gate.weight", {c.dspark_n_routed_experts, c.hidden_size}, rng);
+    b.add_f32("mtp.0.ffn.gate.bias", {c.dspark_n_routed_experts}, 0.0f);
+    b.add_bf16("mtp.0.ffn.shared_experts.w1.weight", {c.moe_intermediate_size, c.hidden_size}, rng);
+    b.add_bf16("mtp.0.ffn.shared_experts.w3.weight", {c.moe_intermediate_size, c.hidden_size}, rng);
+    b.add_bf16("mtp.0.ffn.shared_experts.w2.weight", {c.hidden_size, c.moe_intermediate_size}, rng);
+    for (int e = 0; e < c.dspark_n_routed_experts; ++e) {
+        std::string ep = "mtp.0.ffn.experts." + std::to_string(e) + ".";
+        b.add_mxfp4(ep + "w1.weight", c.moe_intermediate_size, c.hidden_size, rng);
+        b.add_mxfp4(ep + "w3.weight", c.moe_intermediate_size, c.hidden_size, rng);
+        b.add_mxfp4(ep + "w2.weight", c.hidden_size, c.moe_intermediate_size, rng);
+    }
+
+    const std::string path = "/tmp/spark_mini_tree_dspark.spkw";
+    b.write(path);
+    auto ws = std::make_shared<WeightStore>();
+    ws->load_spkw(path, true);
+    TopologyConfig topo;
+    auto comm = std::shared_ptr<Communicator>(create_communicator(topo));
+    DeepSeekV41Model model(ws, comm);
+
+    // Test both even (26) and odd (27) prompt lengths (> sliding_window=10) to hit both ratio=2 compressor alignments!
+    for (int plen : {26, 27}) {
+        std::vector<int32_t> prompt(plen);
+        for (int i = 0; i < plen; ++i) {
+            prompt[i] = (i * 13 + plen * 7 + 5) % (c.vocab_size - 2) + 2;
+        }
+        GenerationParams gp_plain;
+        gp_plain.max_new_tokens = 18;
+        gp_plain.temperature = 0.0f;
+        gp_plain.enable_radix_cache = false;
+        gp_plain.enable_dspark = false;
+        gp_plain.enable_copy_drafter = false;
+        gp_plain.enable_tree_dspark = false;
+        model.clear_suffix_cache();
+        auto out_plain = model.generate(prompt, gp_plain, nullptr);
+        if (static_cast<int>(out_plain.size()) != 18) {
+            std::cerr << "FAIL: expected 18 plain tokens at plen=" << plen << "\n";
+            return 1;
+        }
+
+        // Plant cross-request corpus sequence matching last 8 tokens of prompt + out_plain[0], followed by
+        // 5 true future tokens (out_plain[1..5]) + 2 divergent tokens -> triggers 7-token SuffixDecoding draft (M=8)
+        // AND guarantees Branch B wins over random MTP Branch A (len_a=4 + len_b=4 = M_tree=8) in 2-Branch Tree-DSpark!
+        std::vector<int32_t> prior(prompt.end() - 8, prompt.end());
+        prior.push_back(out_plain[0]);
+        for (int k = 1; k <= 5; ++k) prior.push_back(out_plain[k]);
+        int32_t wrong_tok = (out_plain[6] + 11) % (c.vocab_size - 2) + 2;
+        prior.insert(prior.end(), {wrong_tok, 71});
+
+        // 1. Cross-request SuffixCorpusCache 7-token draft (M=8) + partial rollback
+        model.clear_suffix_cache();
+        model.ingest_suffix_corpus(prior, static_cast<int>(prior.size()));
+        GenerationParams gp_suf = gp_plain;
+        gp_suf.enable_copy_drafter = true;
+        GenerationStats st_suf{};
+        auto out_suf = model.generate(prompt, gp_suf, &st_suf);
+        if (out_suf != out_plain || st_suf.copy_drafted < 7 || st_suf.copy_accepted < 5) {
+            std::cerr << "FAIL: Cross-request SuffixDecoding mismatch or did not draft >=7 tokens (plen="
+                      << plen << ", eq=" << (out_suf == out_plain) << ", drafted=" << st_suf.copy_drafted
+                      << ", acc=" << st_suf.copy_accepted << ")\n";
+            return 1;
+        }
+
+        // 2. 2-Branch Tree-DSpark with SuffixCorpusCache Branch B winning over DSpark Branch A
+        model.clear_suffix_cache();
+        model.ingest_suffix_corpus(prior, static_cast<int>(prior.size()));
+        GenerationParams gp_tree = gp_plain;
+        gp_tree.enable_dspark = true;
+        gp_tree.dspark_adaptive = false;
+        gp_tree.dspark_conf_threshold = 0.0f;
+        gp_tree.enable_copy_drafter = true;
+        gp_tree.enable_tree_dspark = true;
+        GenerationStats st_tree{};
+        auto out_tree = model.generate(prompt, gp_tree, &st_tree);
+        if (out_tree != out_plain || st_tree.copy_accepted < 4 || st_tree.dspark_drafted <= 0) {
+            std::cerr << "FAIL: 2-Branch Tree-DSpark (Suffix Branch B win) mismatch vs plain-M1 at plen=" << plen
+                      << " (eq=" << (out_tree == out_plain) << ", copy_acc=" << st_tree.copy_accepted
+                      << ", dspark_drafted=" << st_tree.dspark_drafted << ")\n";
+            return 1;
+        }
+
+        // 3. 2-Branch Tree-DSpark with pure MTP step-0 runner-up Branch B (empty SuffixCorpusCache)
+        model.clear_suffix_cache();
+        GenerationParams gp_tree_mtp = gp_tree;
+        gp_tree_mtp.enable_copy_drafter = false;
+        GenerationStats st_tree_mtp{};
+        auto out_tree_mtp = model.generate(prompt, gp_tree_mtp, &st_tree_mtp);
+        if (out_tree_mtp != out_plain || st_tree_mtp.dspark_drafted <= 0) {
+            std::cerr << "FAIL: 2-Branch Tree-DSpark (MTP Top-2 Branch B) mismatch vs plain-M1 at plen=" << plen << "\n";
+            return 1;
+        }
+    }
+
+    std::cout << "[PASS] test_suffix_and_tree_dspark_parity (SuffixCorpusCache >8-tok cross-req + 2-Branch Tree-DSpark Branch-A/B ratio=1,2 = BIT_EXACT)\n";
+    return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -733,6 +943,7 @@ int main() {
     rc |= test_tcp_2rank_allreduce();           // 2-rank collective comm
     rc |= test_tcp_3rank_allreduce();           // 3-rank deterministic collective comm
     rc |= test_batched_c12_indexer_and_dspark_parity();  // P0-1/P0-2/P1 C=12 plain + C=4 DSpark batch parity
+    rc |= test_suffix_and_tree_dspark_parity(); // Wave 4 SuffixCorpusCache + 2-Branch Tree-DSpark bit-exact parity
     if (rc == 0) std::cout << "ALL E2E PARITY TESTS PASSED!\n";
     return rc;
 }

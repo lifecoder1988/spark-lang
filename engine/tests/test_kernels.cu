@@ -2947,6 +2947,216 @@ int test_stage2_roofline_and_c2c() {
     return 0;
 }
 
+int test_sota_prefill_and_c2c_kernels() {
+    std::mt19937 rng(20261222);
+    std::normal_distribution<float> nd(0.0f, 0.35f);
+
+    // 1. Single-quant BF16->MXFP8 row32 + fused 3-stage cp.async launch_shared_w13_swiglu_mxfp8_prequant_tc
+    {
+        const int M = 130, I = 256, K = 256;
+        std::vector<uint8_t> hw1(I * K), hw3(I * K), hs1((I / 32) * (K / 32)), hs3((I / 32) * (K / 32));
+        for (auto& b : hw1) b = __nv_fp8_e4m3(nd(rng) * 0.4f).__x;
+        for (auto& b : hw3) b = __nv_fp8_e4m3(nd(rng) * 0.4f).__x;
+        for (auto& s : hs1) s = static_cast<uint8_t>(125 + (rng() % 3));
+        for (auto& s : hs3) s = static_cast<uint8_t>(125 + (rng() % 3));
+        std::vector<uint16_t> hx(M * K);
+        for (auto& v : hx) v = f32_to_bf16(nd(rng));
+
+        GpuBuffer dw1(hw1.size()), dw3(hw3.size()), ds1(hs1.size()), ds3(hs3.size()), dx(hx.size() * 2);
+        GpuBuffer dxfp8(M * K), dxsc(M * (K / 32)), dg(M * I * 2), du(M * I * 2), dref(M * I * 2), dfus(M * I * 2);
+        SPARK_CUDA_CHECK(cudaMemcpy(dw1.data(), hw1.data(), hw1.size(), cudaMemcpyHostToDevice));
+        SPARK_CUDA_CHECK(cudaMemcpy(dw3.data(), hw3.data(), hw3.size(), cudaMemcpyHostToDevice));
+        SPARK_CUDA_CHECK(cudaMemcpy(ds1.data(), hs1.data(), hs1.size(), cudaMemcpyHostToDevice));
+        SPARK_CUDA_CHECK(cudaMemcpy(ds3.data(), hs3.data(), hs3.size(), cudaMemcpyHostToDevice));
+        SPARK_CUDA_CHECK(cudaMemcpy(dx.data(), hx.data(), hx.size() * 2, cudaMemcpyHostToDevice));
+
+        MappedTensor mt1{}, mt3{};
+        mt1.dtype = TensorDType::MXFP8_UE8M0; mt1.data = dw1.data(); mt1.scale = ds1.data();
+        mt3.dtype = TensorDType::MXFP8_UE8M0; mt3.data = dw3.data(); mt3.scale = ds3.data();
+
+        kernels::launch_linear(dx.as<__nv_bfloat16>(), mt1, dg.as<__nv_bfloat16>(), M, I, K, false, nullptr);
+        kernels::launch_linear(dx.as<__nv_bfloat16>(), mt3, du.as<__nv_bfloat16>(), M, I, K, false, nullptr);
+        kernels::launch_swiglu_clamped(dg.as<__nv_bfloat16>(), du.as<__nv_bfloat16>(), nullptr,
+                                       dref.as<__nv_bfloat16>(), M, I, 10.0f, nullptr);
+
+        kernels::launch_quant_bf16_to_mxfp8_row32(dx.as<__nv_bfloat16>(), dxfp8.as<uint8_t>(), dxsc.as<uint8_t>(), M, K, nullptr);
+        bool ok_tc = kernels::launch_shared_w13_swiglu_mxfp8_prequant_tc(
+            dxfp8.as<uint8_t>(), dxsc.as<uint8_t>(), mt1, mt3, dfus.as<__nv_bfloat16>(), M, I, K, 10.0f, nullptr);
+        ASSERT_TRUE(ok_tc, "launch_shared_w13_swiglu_mxfp8_prequant_tc returned false");
+        SPARK_CUDA_CHECK(cudaDeviceSynchronize());
+
+        std::vector<uint16_t> hr(M * I), hf(M * I);
+        SPARK_CUDA_CHECK(cudaMemcpy(hr.data(), dref.data(), hr.size() * 2, cudaMemcpyDeviceToHost));
+        SPARK_CUDA_CHECK(cudaMemcpy(hf.data(), dfus.data(), hf.size() * 2, cudaMemcpyDeviceToHost));
+        double dot = 0.0, nr = 0.0, nf = 0.0;
+        float max_err = 0.0f;
+        for (int i = 0; i < M * I; ++i) {
+            float vr = bf16_to_f32(hr[i]), vf = bf16_to_f32(hf[i]);
+            dot += static_cast<double>(vr) * vf;
+            nr += static_cast<double>(vr) * vr;
+            nf += static_cast<double>(vf) * vf;
+            max_err = std::max(max_err, std::fabs(vr - vf));
+        }
+        double cos_sim = dot / (std::sqrt(nr * nf) + 1e-12);
+        ASSERT_TRUE(cos_sim > 0.9999 && max_err < 1e-2f,
+                    "prequant shared_w13_swiglu TC mismatch cos=" + std::to_string(cos_sim) + " err=" + std::to_string(max_err));
+    }
+
+    // 2. Persistent Work-Stealing + 2-Pass LPT MXFP4 Grouped MoE Prefill + Prequant Reuse (skewed expert buckets)
+    {
+        const int E = 6, TOPK = 2, D = 256, I = 256, M = 160;
+        std::uniform_int_distribution<int> nib_d(0, 15), sc_d(123, 127);
+        std::vector<GpuBuffer> wbufs;
+        std::vector<kernels::ExpertWeightDesc> h_descs(E);
+        auto make_fp4 = [&](int R, int C, const void*& dp, const void*& sp) {
+            std::vector<uint8_t> pk(static_cast<size_t>(R) * (C / 2)), sc(static_cast<size_t>(R) * (C / 32));
+            for (auto& b : pk) b = static_cast<uint8_t>(nib_d(rng) | (nib_d(rng) << 4));
+            for (auto& s : sc) s = static_cast<uint8_t>(sc_d(rng));
+            GpuBuffer db(pk.size()), sb(sc.size());
+            SPARK_CUDA_CHECK(cudaMemcpy(db.data(), pk.data(), pk.size(), cudaMemcpyHostToDevice));
+            SPARK_CUDA_CHECK(cudaMemcpy(sb.data(), sc.data(), sc.size(), cudaMemcpyHostToDevice));
+            dp = db.data(); sp = sb.data();
+            wbufs.push_back(std::move(db));
+            wbufs.push_back(std::move(sb));
+        };
+        for (int e = 0; e < E; ++e) {
+            h_descs[e] = {};
+            h_descs[e].expert_id = e;
+            h_descs[e].dtype = static_cast<uint32_t>(TensorDType::MXFP4_UE8M0);
+            h_descs[e].bpw_x100 = 425;
+            make_fp4(I, D, h_descs[e].w1_data, h_descs[e].w1_scale);
+            make_fp4(I, D, h_descs[e].w3_data, h_descs[e].w3_scale);
+            make_fp4(D, I, h_descs[e].w2_data, h_descs[e].w2_scale);
+        }
+        GpuBuffer d_descs(E * sizeof(kernels::ExpertWeightDesc));
+        SPARK_CUDA_CHECK(cudaMemcpy(d_descs.data(), h_descs.data(), E * sizeof(kernels::ExpertWeightDesc), cudaMemcpyHostToDevice));
+
+        // Skewed assignment (BM=64): E0=135 (2 full + 7 tail), E4=85 (1 full + 21 tail), E1=50 (>BM/2), E5=32 (=BM/2), E2=18 (<=BM/2), E3=0!
+        std::vector<int32_t> h_idx(M * TOPK);
+        std::vector<float> h_w(M * TOPK);
+        for (int m = 0; m < M; ++m) {
+            int e0 = (m < 135) ? 0 : 1;
+            int e1 = (m < 85) ? 4 : ((m < 110) ? 1 : ((m < 142) ? 5 : 2));
+            if (e1 == e0) e1 = 4;
+            h_idx[m * 2 + 0] = e0;
+            h_idx[m * 2 + 1] = e1;
+            h_w[m * 2 + 0] = 0.65f;
+            h_w[m * 2 + 1] = 0.35f;
+        }
+        std::vector<uint16_t> hx(M * D);
+        for (auto& v : hx) v = f32_to_bf16(nd(rng));
+
+        GpuBuffer dx(hx.size() * 2), didx(h_idx.size() * 4), dw(h_w.size() * 4);
+        GpuBuffer dxfp8(M * D), dxsc(M * (D / 32)), dx2(M * TOPK * I), dx2s(M * TOPK * (I / 32));
+        GpuBuffer dy_a(M * D * 4), dy_b(M * D * 4), dy_ref(M * D * 4), d_inter(16 * TOPK * I * 2);
+        SPARK_CUDA_CHECK(cudaMemcpy(dx.data(), hx.data(), hx.size() * 2, cudaMemcpyHostToDevice));
+        SPARK_CUDA_CHECK(cudaMemcpy(didx.data(), h_idx.data(), h_idx.size() * 4, cudaMemcpyHostToDevice));
+        SPARK_CUDA_CHECK(cudaMemcpy(dw.data(), h_w.data(), h_w.size() * 4, cudaMemcpyHostToDevice));
+
+        dy_a.zero();
+        bool ok_a = kernels::launch_moe_prefill_mxfp4_tc(
+            dx.as<__nv_bfloat16>(), d_descs.as<kernels::ExpertWeightDesc>(), didx.as<int32_t>(), dw.as<float>(),
+            dx2.as<uint8_t>(), dx2s.as<uint8_t>(), dy_a.as<float>(), 0, E, TOPK, D, I, 10.0f, M, nullptr);
+        ASSERT_TRUE(ok_a, "launch_moe_prefill_mxfp4_tc internal quant returned false");
+
+        dy_b.zero();
+        kernels::launch_quant_bf16_to_mxfp8_row32(dx.as<__nv_bfloat16>(), dxfp8.as<uint8_t>(), dxsc.as<uint8_t>(), M, D, nullptr);
+        bool ok_b = kernels::launch_moe_prefill_mxfp4_tc(
+            nullptr, d_descs.as<kernels::ExpertWeightDesc>(), didx.as<int32_t>(), dw.as<float>(),
+            dx2.as<uint8_t>(), dx2s.as<uint8_t>(), dy_b.as<float>(), 0, E, TOPK, D, I, 10.0f, M, nullptr,
+            dxfp8.as<uint8_t>(), dxsc.as<uint8_t>());
+        ASSERT_TRUE(ok_b, "launch_moe_prefill_mxfp4_tc prequant returned false");
+
+        dy_ref.zero();
+        for (int m0 = 0; m0 < M; m0 += 16) {
+            kernels::launch_moe_decode_w13_swiglu_mxfp4(
+                dx.as<__nv_bfloat16>() + m0 * D, d_descs.as<kernels::ExpertWeightDesc>(),
+                didx.as<int32_t>() + m0 * TOPK, dw.as<float>() + m0 * TOPK,
+                d_inter.as<__nv_bfloat16>(), 0, E, TOPK, D, I, 10.0f, nullptr, 16);
+            kernels::launch_moe_decode_w2_reduce_mxfp4(
+                d_inter.as<__nv_bfloat16>(), d_descs.as<kernels::ExpertWeightDesc>(),
+                didx.as<int32_t>() + m0 * TOPK, dy_ref.as<float>() + m0 * D,
+                0, E, TOPK, D, I, nullptr, 16);
+        }
+        SPARK_CUDA_CHECK(cudaDeviceSynchronize());
+
+        std::vector<float> ha(M * D), hb(M * D), hr(M * D);
+        SPARK_CUDA_CHECK(cudaMemcpy(ha.data(), dy_a.data(), ha.size() * 4, cudaMemcpyDeviceToHost));
+        SPARK_CUDA_CHECK(cudaMemcpy(hb.data(), dy_b.data(), hb.size() * 4, cudaMemcpyDeviceToHost));
+        SPARK_CUDA_CHECK(cudaMemcpy(hr.data(), dy_ref.data(), hr.size() * 4, cudaMemcpyDeviceToHost));
+        float max_ab = 0.0f;
+        double dot = 0.0, nb = 0.0, nr = 0.0;
+        for (int i = 0; i < M * D; ++i) {
+            max_ab = std::max(max_ab, std::fabs(ha[i] - hb[i]));
+            dot += static_cast<double>(hb[i]) * hr[i];
+            nb += static_cast<double>(hb[i]) * hb[i];
+            nr += static_cast<double>(hr[i]) * hr[i];
+        }
+        double cos_ref = dot / (std::sqrt(nb * nr) + 1e-12);
+        ASSERT_TRUE(max_ab < 1e-4f, "prequant vs internal MXFP4 TC prefill mismatch: " + std::to_string(max_ab));
+        ASSERT_TRUE(cos_ref > 0.998, "Persistent LPT MXFP4 TC prefill cosine too low: " + std::to_string(cos_ref));
+    }
+
+    // 3. Async NVLink-C2C GPU-side acquire wait + deterministic 3-rank reduction + UINT64_MAX/abort non-hang exit
+    {
+        cudaStream_t st = nullptr;
+        SPARK_CUDA_CHECK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+        uint64_t* rx_h = nullptr; uint64_t* rx_d = nullptr;
+        uint32_t* ab_h = nullptr; uint32_t* ab_d = nullptr;
+        SPARK_CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&rx_h), sizeof(uint64_t), cudaHostAllocMapped));
+        SPARK_CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&ab_h), sizeof(uint32_t), cudaHostAllocMapped));
+        SPARK_CUDA_CHECK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&rx_d), rx_h, 0));
+        SPARK_CUDA_CHECK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&ab_d), ab_h, 0));
+
+        const int N = 259;  // Non-multiple of 8 to test scalar tail!
+        std::vector<uint16_t> r0(N), r1(N), r2(N), outs[3];
+        for (int i = 0; i < N; ++i) {
+            r0[i] = f32_to_bf16(nd(rng));
+            r1[i] = f32_to_bf16(nd(rng));
+            r2[i] = f32_to_bf16(nd(rng));
+        }
+        GpuBuffer d0(N * 2), d1(N * 2), d2(N * 2), dst(N * 2);
+        SPARK_CUDA_CHECK(cudaMemcpy(d0.data(), r0.data(), N * 2, cudaMemcpyHostToDevice));
+        SPARK_CUDA_CHECK(cudaMemcpy(d1.data(), r1.data(), N * 2, cudaMemcpyHostToDevice));
+        SPARK_CUDA_CHECK(cudaMemcpy(d2.data(), r2.data(), N * 2, cudaMemcpyHostToDevice));
+
+        for (int pos = 0; pos < 3; ++pos) {
+            *rx_h = 10ULL;
+            *ab_h = 0u;
+            const auto& self_v = (pos == 0) ? r0 : ((pos == 1) ? r1 : r2);
+            const auto* p_lo = (pos == 0) ? d1.as<__nv_bfloat16>() : d0.as<__nv_bfloat16>();
+            const auto* p_hi = (pos == 2) ? d1.as<__nv_bfloat16>() : d2.as<__nv_bfloat16>();
+            SPARK_CUDA_CHECK(cudaMemcpyAsync(dst.data(), self_v.data(), N * 2, cudaMemcpyHostToDevice, st));
+            kernels::launch_c2c_wait_and_add3_bf16_inplace(dst.as<__nv_bfloat16>(), p_lo, p_hi, N, pos, rx_d, ab_d, 11ULL, st);
+            __atomic_store_n(rx_h, 11ULL, __ATOMIC_RELEASE);
+            SPARK_CUDA_CHECK(cudaStreamSynchronize(st));
+            outs[pos].resize(N);
+            SPARK_CUDA_CHECK(cudaMemcpy(outs[pos].data(), dst.data(), N * 2, cudaMemcpyDeviceToHost));
+        }
+        ASSERT_TRUE(outs[0] == outs[1] && outs[1] == outs[2], "c2c_wait_and_add3_bf16 not bit-exact across 3 rank positions");
+
+        // Abort sentinel test: UINT64_MAX and *abort_dev == 1 must return immediately without touching dst!
+        SPARK_CUDA_CHECK(cudaMemcpyAsync(dst.data(), r0.data(), N * 2, cudaMemcpyHostToDevice, st));
+        *rx_h = UINT64_MAX;
+        *ab_h = 0u;
+        kernels::launch_c2c_wait_and_add_bf16_inplace(dst.as<__nv_bfloat16>(), d1.as<__nv_bfloat16>(), N, rx_d, ab_d, 99ULL, st);
+        *rx_h = 0ULL;
+        *ab_h = 1u;
+        kernels::launch_c2c_wait_and_add3_bf16_inplace(dst.as<__nv_bfloat16>(), d1.as<__nv_bfloat16>(), d2.as<__nv_bfloat16>(), N, 0, rx_d, ab_d, 99ULL, st);
+        SPARK_CUDA_CHECK(cudaStreamSynchronize(st));
+        std::vector<uint16_t> unchanged(N);
+        SPARK_CUDA_CHECK(cudaMemcpy(unchanged.data(), dst.data(), N * 2, cudaMemcpyDeviceToHost));
+        ASSERT_TRUE(unchanged == r0, "c2c_wait_and_add modified dst after abort sentinel!");
+
+        cudaFreeHost(rx_h);
+        cudaFreeHost(ab_h);
+        cudaStreamDestroy(st);
+    }
+
+    std::cout << "[PASS] test_sota_prefill_and_c2c_kernels (Prequant Shared-W13 TC, Persistent LPT MXFP4 TC Prefill, Async C2C Doorbell Wait+Reduce)\n";
+    return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -2969,6 +3179,7 @@ int main() {
     rc |= test_p0_p1_decode_optimizations();
     rc |= test_tp3_roofline_kernels();
     rc |= test_stage2_roofline_and_c2c();
+    rc |= test_sota_prefill_and_c2c_kernels();
     if (rc == 0) std::cout << "ALL CUDA KERNEL TESTS PASSED!\n";
     return rc;
 }

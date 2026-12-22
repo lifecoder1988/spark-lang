@@ -161,29 +161,16 @@ def decode_trellis_tile(tile_bytes_arr: np.ndarray, scale: float, bpw_x100: int)
     return out
 
 
-def encode_trellis_tile_viterbi(
+def _viterbi_encode_given_scale(
     tile_16x16: np.ndarray,
     bpw_x100: int,
-    h_diag: np.ndarray | None = None,
-    beam_states: int = 64,
-) -> tuple[np.ndarray, np.float16, float]:
-    """Encode one 16x16 RHT-rotated tile as 16 independent 16-step row-trellis chains."""
+    scale: float,
+    w_imp: np.ndarray,
+    beam_states: int,
+) -> np.ndarray:
+    kbits, tile_bytes = step_bit_schedule(bpw_x100)
     row_bits = (16 * bpw_x100) // 100
-    tile_bytes = (16 * row_bits) // 8
-    edges = np.array([exl3_col_bit_offset(c, row_bits) for c in range(17)], dtype=np.int32)
-    kbits = edges[1:] - edges[:-1]
-
-    rms = float(np.sqrt(np.mean(tile_16x16 * tile_16x16) + 1e-12))
-    scale_f16 = np.float16(max(rms, 1e-6))
-    scale = float(scale_f16)
-    target_2d = tile_16x16.astype(np.float32) / scale
-    if h_diag is None:
-        w_imp = np.ones(16, dtype=np.float32)
-    else:
-        # Exact diagonal of H_rot = H_16 @ diag(h_diag) @ H_16 is the uniform tile mean.
-        tile_mean = float(np.mean(np.maximum(h_diag.astype(np.float32), 1e-6)))
-        w_imp = np.full(16, tile_mean, dtype=np.float32)
-
+    target_2d = (tile_16x16 / scale).astype(np.float32)
     buf = np.zeros(tile_bytes, dtype=np.uint8)
     for r in range(16):
         tgt = target_2d[r]
@@ -231,15 +218,60 @@ def encode_trellis_tile_viterbi(
         for i in range(need):
             if bi + i < tile_bytes:
                 buf[bi + i] |= np.uint8((shifted >> (i * 8)) & 0xFF)
+    return buf
 
-    # Optimal least-squares per-tile scale refit (exact match with refit_tile_scales_kernel)
+
+def encode_trellis_tile_viterbi(
+    tile_16x16: np.ndarray,
+    bpw_x100: int,
+    h_diag: np.ndarray | None = None,
+    beam_states: int = 128,
+    refine_scale: bool = True,
+    heph_two_pass: bool = False,
+) -> tuple[np.ndarray, np.float16, float]:
+    """Encode a 16x16 RHT-rotated tile into an 8-state Trellis bitstream via Viterbi beam search.
+
+    With `refine_scale=True` (default), applies HEPH closed-form weighted least-squares + exact
+    IEEE-754 FP16 neighbor search. With `heph_two_pass=True`, runs an alternating second Viterbi
+    pass at the refined scale and ratchets strictly downward if weighted MSE improves.
+    Returns (packed_bytes, fp16_scale, reconstruction_mse).
+    """
+    from tools.quantizer.spin_kbvq import heph_refine_tile_scale_f16
+
+    amax = float(np.max(np.abs(tile_16x16)))
+    if amax < 1e-12:
+        _, tile_bytes = step_bit_schedule(bpw_x100)
+        return np.zeros(tile_bytes, dtype=np.uint8), np.float16(0.0), 0.0
+
+    rms = float(np.sqrt(np.mean(tile_16x16 * tile_16x16) + 1e-12))
+    scale_f16 = np.float16(max(rms, 1e-6))
+    scale = max(float(scale_f16), 1e-6)
+
+    if h_diag is None:
+        w_imp = np.ones(16, dtype=np.float32)
+    else:
+        tile_mean = float(np.mean(np.maximum(h_diag.astype(np.float32), 1e-6)))
+        w_imp = np.full(16, tile_mean, dtype=np.float32)
+
+    buf = _viterbi_encode_given_scale(tile_16x16, bpw_x100, scale, w_imp, beam_states)
     q_unit = decode_trellis_tile(buf, 1.0, bpw_x100)
-    denom = float(np.sum(q_unit * q_unit))
-    if denom > 1e-12:
-        scale_f16 = np.float16(float(np.sum(tile_16x16 * q_unit)) / denom)
-        scale = float(scale_f16)
-    recon = q_unit * scale
-    mse = float(np.mean((tile_16x16 - recon) ** 2))
+    if refine_scale:
+        scale_f16 = heph_refine_tile_scale_f16(tile_16x16, q_unit, w_imp=w_imp)
+    else:
+        denom = float(np.sum(q_unit * q_unit))
+        if denom > 1e-12:
+            scale_f16 = np.float16(float(np.sum(tile_16x16 * q_unit)) / denom)
+    scale = float(scale_f16)
+    mse = float(np.mean((tile_16x16 - q_unit * scale) ** 2))
+
+    if heph_two_pass and scale > 1e-8:
+        buf2 = _viterbi_encode_given_scale(tile_16x16, bpw_x100, scale, w_imp, beam_states)
+        q_unit2 = decode_trellis_tile(buf2, 1.0, bpw_x100)
+        sc2_f16 = heph_refine_tile_scale_f16(tile_16x16, q_unit2, w_imp=w_imp) if refine_scale else scale_f16
+        mse2 = float(np.mean((tile_16x16 - q_unit2 * float(sc2_f16)) ** 2))
+        if mse2 + 1e-15 < mse:
+            buf, scale_f16, mse = buf2, sc2_f16, mse2
+
     return buf, scale_f16, mse
 
 
@@ -254,6 +286,22 @@ class QuantizedEXL3Matrix:
     cosine_sim: float
 
 
+def _init_rht_signs(
+    weight_f32: np.ndarray,
+    hessian_diag: np.ndarray | None,
+    seed: int,
+    spinquant_signs: bool,
+) -> tuple[np.ndarray, np.ndarray]:
+    if spinquant_signs:
+        from tools.quantizer.spin_kbvq import optimize_rht_signs_spinquant
+
+        return optimize_rht_signs_spinquant(weight_f32, hessian_diag=hessian_diag, seed=seed)
+    rng = np.random.default_rng(seed)
+    su = rng.choice(np.array([-1, 1], dtype=np.int8), size=weight_f32.shape[0])
+    sv = rng.choice(np.array([-1, 1], dtype=np.int8), size=weight_f32.shape[1])
+    return su, sv
+
+
 def quantize_matrix_exl3(
     weight_f32: np.ndarray,
     bpw_x100: int,
@@ -261,23 +309,21 @@ def quantize_matrix_exl3(
     seed: int = 1214,
     beam_states: int = 128,
     use_cuda: bool = True,
+    spinquant_signs: bool = False,
+    refine_scale: bool = True,
+    heph_two_pass: bool = False,
 ) -> QuantizedEXL3Matrix:
     """Quantize a 2D weight matrix [N, K] into EXL3/QTIP 8-state Trellis + RHT format.
 
-    Note on Hessian curvature:
-        Within each 16x16 RHT block, the orthogonal Walsh-Hadamard transform
-        `H_16 @ diag(h_diag_tile) @ H_16` uniformizes diagonal curvature across all 16 rotated
-        columns to `mean(h_diag_tile)` (a positive scalar within each independent tile).
-        Consequently, cross-column / cross-tile Hessian curvature and Schur error compensation
-        use `quantize_matrix_exl3_ldlq` (Block-LDL LDLQ).
-
+    Supports discrete SpinQuant Hadamard sign optimization (`spinquant_signs=True`) and HEPH
+    closed-form + neighbor-FP16 / two-pass Viterbi scale refinement (`refine_scale`, `heph_two_pass`).
     Automatically accelerates via libspark_quant.so (CUDA 13 sm_121a) when available on DGX Spark!
     """
     assert weight_f32.ndim == 2
     n, k = weight_f32.shape
     assert n % 16 == 0 and k % 16 == 0, f"Shape must be multiples of 16, got {(n, k)}"
 
-    if use_cuda:
+    if use_cuda and not spinquant_signs and refine_scale and not heph_two_pass:
         from tools.quantizer.cuda_bridge import quantize_matrix_exl3_cuda
 
         gpu_res = quantize_matrix_exl3_cuda(
@@ -295,9 +341,32 @@ def quantize_matrix_exl3(
                 cosine_sim=cos,
             )
 
-    rng = np.random.default_rng(seed)
-    su = rng.choice(np.array([-1, 1], dtype=np.int8), size=n)
-    sv = rng.choice(np.array([-1, 1], dtype=np.int8), size=k)
+    su, sv = _init_rht_signs(weight_f32, hessian_diag, seed, spinquant_signs)
+    if use_cuda and refine_scale and not heph_two_pass:
+        from tools.quantizer.cuda_bridge import quantize_block_exl3_cuda
+
+        gpu_blk = quantize_block_exl3_cuda(
+            np.ascontiguousarray(weight_f32, dtype=np.float32),
+            su,
+            sv,
+            bpw_x100,
+            hessian_diag=hessian_diag,
+            beam_width=min(beam_states, 64),
+        )
+        if gpu_blk is not None:
+            t_blk, s_blk, q_blk = gpu_blk
+            mse = float(np.mean((weight_f32 - q_blk) ** 2))
+            den = float(np.linalg.norm(weight_f32) * np.linalg.norm(q_blk) + 1e-12)
+            cos = float(np.sum(weight_f32 * q_blk)) / den
+            return QuantizedEXL3Matrix(
+                shape=(n, k),
+                bpw_x100=bpw_x100,
+                tiles_packed=t_blk.tobytes(),
+                tile_scales=s_blk.tobytes(),
+                su_sv_aux=su.tobytes() + sv.tobytes(),
+                mse=mse,
+                cosine_sim=cos,
+            )
 
     w_rot = apply_rht_2d(weight_f32, su, sv)
     _, tile_bytes = step_bit_schedule(bpw_x100)
@@ -311,7 +380,14 @@ def quantize_matrix_exl3(
         for j in range(nt_k):
             tile = w_rot[i * 16 : (i + 1) * 16, j * 16 : (j + 1) * 16]
             hd = None if hessian_diag is None else hessian_diag[j * 16 : (j + 1) * 16]
-            pk, sc, _ = encode_trellis_tile_viterbi(tile, bpw_x100, h_diag=hd, beam_states=beam_states)
+            pk, sc, _ = encode_trellis_tile_viterbi(
+                tile,
+                bpw_x100,
+                h_diag=hd,
+                beam_states=beam_states,
+                refine_scale=refine_scale,
+                heph_two_pass=heph_two_pass,
+            )
             packed_all[i, j] = pk
             scales_all[i, j] = sc
             recon_rot[i * 16 : (i + 1) * 16, j * 16 : (j + 1) * 16] = decode_trellis_tile(pk, float(sc), bpw_x100)
@@ -409,16 +485,11 @@ def quantize_matrix_exl3_ldlq(
     precomputed_h_inv_u: np.ndarray | None = None,
     precomputed_h_diag: np.ndarray | None = None,
     precomputed_plan: LDLQPlan | None = None,
+    spinquant_signs: bool = False,
+    refine_scale: bool = True,
+    heph_two_pass: bool = False,
 ) -> QuantizedEXL3Matrix:
-    """QTIP / ExLlamaV3 Block-LDL (LDLQ) Hessian-Guided EXL3 Quantizer.
-
-    Propagates exact optimal Schur/LDL error compensation across 16-column RHT tile blocks:
-        H_inv = cholesky(inv(H + damp * mean(diag(H)) * I))^T   (upper triangular)
-        W_rem <- W_rem - (W_blk - Q_blk) @ solve(H_inv[B, B], H_inv[B, rem])
-
-    Directly minimizes quadratic layer output proxy Tr((W - Q) H (W - Q)^T) while producing
-    100% bit-compatible .spkw EXL3 bitstreams with ZERO extra bits or decode overhead!
-    """
+    """QTIP / ExLlamaV3 Block-LDL (LDLQ) Hessian-Guided EXL3 Quantizer (+ SpinQuant / HEPH)."""
     assert weight_f32.ndim == 2
     n, k = weight_f32.shape
     if precomputed_plan is not None:
@@ -427,20 +498,13 @@ def quantize_matrix_exl3_ldlq(
         h_inv_u = None
     elif precomputed_h_inv_u is not None:
         h_inv_u = precomputed_h_inv_u
-        h_diag_all = (
-            precomputed_h_diag
-            if precomputed_h_diag is not None
-            else np.ones(k, dtype=np.float32)
-        )
+        h_diag_all = precomputed_h_diag if precomputed_h_diag is not None else np.ones(k, dtype=np.float32)
     else:
         assert hessian_full is not None and hessian_full.shape == (k, k)
         h_inv_u, h_diag_all = precompute_ldlq_factor(hessian_full, damp=damp)
 
     assert n % 16 == 0 and k % 16 == 0 and block_cols % 16 == 0
-
-    rng = np.random.default_rng(seed)
-    su = rng.choice(np.array([-1, 1], dtype=np.int8), size=n)
-    sv = rng.choice(np.array([-1, 1], dtype=np.int8), size=k)
+    su, sv = _init_rht_signs(weight_f32, h_diag_all, seed, spinquant_signs)
 
     _, tile_bytes = step_bit_schedule(bpw_x100)
     nt_n, nt_k = n // 16, k // 16
@@ -457,7 +521,7 @@ def quantize_matrix_exl3_ldlq(
         sv_blk = sv[c0:c1]
 
         gpu_blk = None
-        if use_cuda:
+        if use_cuda and refine_scale and not heph_two_pass:
             from tools.quantizer.cuda_bridge import quantize_block_exl3_cuda
 
             gpu_blk = quantize_block_exl3_cuda(
@@ -476,7 +540,14 @@ def quantize_matrix_exl3_ldlq(
                     t_col0 = j * 16
                     tile = w_blk_rot[i * 16 : (i + 1) * 16, t_col0 : t_col0 + 16]
                     hd = h_diag_all[c0 + t_col0 : c0 + t_col0 + 16]
-                    buf, sc_f16, _ = encode_trellis_tile_viterbi(tile, bpw_x100, h_diag=hd, beam_states=beam_states)
+                    buf, sc_f16, _ = encode_trellis_tile_viterbi(
+                        tile,
+                        bpw_x100,
+                        h_diag=hd,
+                        beam_states=beam_states,
+                        refine_scale=refine_scale,
+                        heph_two_pass=heph_two_pass,
+                    )
                     packed_all[i, kt0 + j] = buf
                     scales_all[i, kt0 + j] = sc_f16
                     blk_rot_rec[i * 16 : (i + 1) * 16, t_col0 : t_col0 + 16] = decode_trellis_tile(

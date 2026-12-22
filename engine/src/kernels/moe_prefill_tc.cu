@@ -35,18 +35,34 @@ __global__ void moe_tc_count_and_tiles_kernel(
     if (tid == 0) {
         int total = 0;
         int nt = 0;
+        // 2-Pass Expert-Locality-Preserving LPT Schedule:
+        //   Pass 1: Heavy experts (c > BM/2) with all tiles of expert `e` kept strictly contiguous
+        //           so multi-tile experts share 6.27 MiB weights in GB10's 24 MiB L2 cache!
+        //   Pass 2: Short single-tile tail experts (1 <= c <= BM/2) back-filling SM wave slack!
+        constexpr int kHalfBM = BM / 2;
         for (int e = 0; e < n_local_experts; ++e) {
             offsets[e] = total;
-            int c = counts[e];
-            for (int m0 = 0; m0 < c; m0 += BM) {
-                tile_e[nt] = e;
-                tile_m0[nt] = total + m0;
-                tile_mc[nt] = (c - m0 < BM) ? (c - m0) : BM;
-                ++nt;
+            const int c = counts[e];
+            if (c > kHalfBM) {
+                for (int m0 = 0; m0 < c; m0 += BM) {
+                    tile_e[nt] = e;
+                    tile_m0[nt] = total + m0;
+                    tile_mc[nt] = (c - m0 < BM) ? (c - m0) : BM;
+                    ++nt;
+                }
             }
             total += c;
         }
         offsets[n_local_experts] = total;
+        for (int e = 0; e < n_local_experts; ++e) {
+            const int c = counts[e];
+            if (c > 0 && c <= kHalfBM) {
+                tile_e[nt] = e;
+                tile_m0[nt] = offsets[e];
+                tile_mc[nt] = c;
+                ++nt;
+            }
+        }
         *num_tiles = nt;
     }
 }
@@ -732,23 +748,31 @@ static void dispatch_mxfp4_tc_prefill_impl(
     float swiglu_limit,
     int M,
     int n_slots,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    const uint8_t* prequant_x_fp8,
+    const uint8_t* prequant_x_sc) {
     const int max_tiles = std::min(n_slots, n_local_experts + (n_slots - 1) / BM);
     auto& sc = moe_group_scratch(stream);
     sc.ensure_tc_prefill(n_local_experts, n_slots, max_tiles, stream);
-    sc.ensure_tc_x(static_cast<size_t>(M) * hidden_size, stream);
 
     detail::launch_moe_tc_bucket_and_scatter(
         BM, topk_indices, topk_weights, exp_start, n_local_experts, topk, n_slots, sc, stream);
 
-    const int qblks = static_cast<int>(((static_cast<int64_t>(M) * (hidden_size >> 5)) + 63) / 64);
-    moe_mxfp4_quant_x_row32_kernel<<<qblks, 256, 0, stream>>>(
-        x, sc.d_tc_x_fp8, sc.d_tc_x_sc, M, hidden_size);
-    SPARK_KERNEL_CHECK();
+    const uint8_t* x_fp8_use = prequant_x_fp8;
+    const uint8_t* x_sc_use = prequant_x_sc;
+    if (!x_fp8_use || !x_sc_use) {
+        sc.ensure_tc_x(static_cast<size_t>(M) * hidden_size, stream);
+        const int qblks = static_cast<int>(((static_cast<int64_t>(M) * (hidden_size >> 5)) + 63) / 64);
+        moe_mxfp4_quant_x_row32_kernel<<<qblks, 256, 0, stream>>>(
+            x, sc.d_tc_x_fp8, sc.d_tc_x_sc, M, hidden_size);
+        SPARK_KERNEL_CHECK();
+        x_fp8_use = sc.d_tc_x_fp8;
+        x_sc_use = sc.d_tc_x_sc;
+    }
 
     dim3 g13((inter_dim + 63) / 64, max_tiles);
     launch_pdl(mxfp4_grouped_tc_w13_swiglu_kernel<BM>, g13, dim3(256), 0, stream,
-               sc.d_tc_x_fp8, sc.d_tc_x_sc,
+               x_fp8_use, x_sc_use,
                local_experts, sc.d_tc_num_tiles,
                sc.d_tc_tile_e, sc.d_tc_tile_m0,
                sc.d_tc_tile_mc, sc.d_tc_sorted_tok,
@@ -826,11 +850,18 @@ bool launch_moe_prefill_mxfp4_tc(
     int inter_dim,
     float swiglu_limit,
     int M,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    const uint8_t* prequant_x_fp8,
+    const uint8_t* prequant_x_sc) {
     if (M <= 0 || topk <= 0 || n_local_experts <= 0 || n_local_experts > 1024) return false;
     if (hidden_size <= 0 || inter_dim <= 0 || (hidden_size % 32) != 0 || (inter_dim % 32) != 0) return false;
-    if (!x || !local_experts || !topk_indices || !topk_weights || !x2_fp8_buf || !x2_sc_buf || !y_acc_f32) return false;
-    if (((reinterpret_cast<uintptr_t>(x) & 15u) != 0u) ||
+    const bool has_pre = (prequant_x_fp8 != nullptr && prequant_x_sc != nullptr);
+    if ((!has_pre && !x) || !local_experts || !topk_indices || !topk_weights ||
+        !x2_fp8_buf || !x2_sc_buf || !y_acc_f32) {
+        return false;
+    }
+    if ((!has_pre && ((reinterpret_cast<uintptr_t>(x) & 15u) != 0u)) ||
+        (has_pre && ((reinterpret_cast<uintptr_t>(prequant_x_fp8) & 15u) != 0u)) ||
         ((reinterpret_cast<uintptr_t>(x2_fp8_buf) & 15u) != 0u)) {
         return false;
     }
@@ -848,17 +879,17 @@ bool launch_moe_prefill_mxfp4_tc(
     const int max_tiles = std::min(n_slots, n_local_experts + (n_slots - 1) / bm_sel);
     if (max_tiles > 65535) return false;
     if (bm_sel == 160) {
-        dispatch_mxfp4_tc_prefill_impl<160>(x, local_experts, topk_indices, topk_weights, x2_fp8_buf, x2_sc_buf, y_acc_f32, exp_start, n_local_experts, topk, hidden_size, inter_dim, swiglu_limit, M, n_slots, stream);
+        dispatch_mxfp4_tc_prefill_impl<160>(x, local_experts, topk_indices, topk_weights, x2_fp8_buf, x2_sc_buf, y_acc_f32, exp_start, n_local_experts, topk, hidden_size, inter_dim, swiglu_limit, M, n_slots, stream, prequant_x_fp8, prequant_x_sc);
     } else if (bm_sel == 96) {
-        dispatch_mxfp4_tc_prefill_impl<96>(x, local_experts, topk_indices, topk_weights, x2_fp8_buf, x2_sc_buf, y_acc_f32, exp_start, n_local_experts, topk, hidden_size, inter_dim, swiglu_limit, M, n_slots, stream);
+        dispatch_mxfp4_tc_prefill_impl<96>(x, local_experts, topk_indices, topk_weights, x2_fp8_buf, x2_sc_buf, y_acc_f32, exp_start, n_local_experts, topk, hidden_size, inter_dim, swiglu_limit, M, n_slots, stream, prequant_x_fp8, prequant_x_sc);
     } else if (bm_sel == 64) {
-        dispatch_mxfp4_tc_prefill_impl<64>(x, local_experts, topk_indices, topk_weights, x2_fp8_buf, x2_sc_buf, y_acc_f32, exp_start, n_local_experts, topk, hidden_size, inter_dim, swiglu_limit, M, n_slots, stream);
+        dispatch_mxfp4_tc_prefill_impl<64>(x, local_experts, topk_indices, topk_weights, x2_fp8_buf, x2_sc_buf, y_acc_f32, exp_start, n_local_experts, topk, hidden_size, inter_dim, swiglu_limit, M, n_slots, stream, prequant_x_fp8, prequant_x_sc);
     } else if (bm_sel == 48) {
-        dispatch_mxfp4_tc_prefill_impl<48>(x, local_experts, topk_indices, topk_weights, x2_fp8_buf, x2_sc_buf, y_acc_f32, exp_start, n_local_experts, topk, hidden_size, inter_dim, swiglu_limit, M, n_slots, stream);
+        dispatch_mxfp4_tc_prefill_impl<48>(x, local_experts, topk_indices, topk_weights, x2_fp8_buf, x2_sc_buf, y_acc_f32, exp_start, n_local_experts, topk, hidden_size, inter_dim, swiglu_limit, M, n_slots, stream, prequant_x_fp8, prequant_x_sc);
     } else if (bm_sel == 32) {
-        dispatch_mxfp4_tc_prefill_impl<32>(x, local_experts, topk_indices, topk_weights, x2_fp8_buf, x2_sc_buf, y_acc_f32, exp_start, n_local_experts, topk, hidden_size, inter_dim, swiglu_limit, M, n_slots, stream);
+        dispatch_mxfp4_tc_prefill_impl<32>(x, local_experts, topk_indices, topk_weights, x2_fp8_buf, x2_sc_buf, y_acc_f32, exp_start, n_local_experts, topk, hidden_size, inter_dim, swiglu_limit, M, n_slots, stream, prequant_x_fp8, prequant_x_sc);
     } else {
-        dispatch_mxfp4_tc_prefill_impl<16>(x, local_experts, topk_indices, topk_weights, x2_fp8_buf, x2_sc_buf, y_acc_f32, exp_start, n_local_experts, topk, hidden_size, inter_dim, swiglu_limit, M, n_slots, stream);
+        dispatch_mxfp4_tc_prefill_impl<16>(x, local_experts, topk_indices, topk_weights, x2_fp8_buf, x2_sc_buf, y_acc_f32, exp_start, n_local_experts, topk, hidden_size, inter_dim, swiglu_limit, M, n_slots, stream, prequant_x_fp8, prequant_x_sc);
     }
     return true;
 }
