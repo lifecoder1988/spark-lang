@@ -469,7 +469,8 @@ void launch_moe_decode_w13_swiglu_mxfp4(
     int inter_dim,
     float swiglu_limit,
     cudaStream_t stream,
-    int M = 1);
+    int M = 1,
+    float* zero_y_acc_f32 = nullptr);
 
 void launch_moe_decode_w2_reduce_mxfp4(
     const __nv_bfloat16* inter_act,
@@ -508,6 +509,25 @@ void launch_argmax_f32(
     int rows,
     int local_vocab,
     int vocab_start,
+    cudaStream_t stream);
+
+struct alignas(16) ArgmaxDoorbellOut {
+    static constexpr int kMaxRows = 32;
+    float vals[kMaxRows];
+    int32_t idxs[kMaxRows];
+    uint32_t done_cnt;
+    uint32_t pad;
+    uint64_t seq;
+};
+
+// Zero-cudaStreamSynchronize NVLink-C2C mapped-pinned row-wise argmax (1 <= rows <= 32) with system-scope release doorbell.
+void launch_argmax_f32_doorbell(
+    const float* logits,
+    ArgmaxDoorbellOut* out_dev,
+    int rows,
+    int local_vocab,
+    int vocab_start,
+    uint64_t target_seq,
     cudaStream_t stream);
 
 struct TopKPair {
@@ -768,11 +788,12 @@ void launch_parallel_embedding(
     int vocab_count,
     cudaStream_t stream);
 
-struct DSparkStepOut {
+struct alignas(16) DSparkStepOut {
     float best_val;
     int32_t best_idx;
     float clogit;
     int32_t pad;
+    uint64_t seq;
 };
 
 // Zero-H2D single-token embedding lookup (passes token_id by value in kernel parameters).
@@ -817,7 +838,8 @@ void launch_dspark_conf_argmax_f32(
     int markov_rank,
     const MappedTensor* conf_proj,
     DSparkStepOut* out_dev,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    uint64_t target_seq = 0);
 
 // ============================================================================
 // 5. 32-Layer Vision Encoder (ViT + 2D RoPE + Bidirectional SDPA + 3x3 Aligner)

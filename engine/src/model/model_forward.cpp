@@ -66,22 +66,53 @@ void reserve_vision_scratch_for_chunk(const ModelConfig& cfg,
 
 }  // namespace
 
+std::future<void> DeepSeekV41Model::submit_engram_task(std::function<void()> fn) {
+    if (!engram_worker_) {
+        engram_worker_ = std::make_unique<EngramPrefetchWorker>();
+    }
+    std::packaged_task<void()> task(std::move(fn));
+    auto fut = task.get_future();
+    {
+        std::lock_guard<std::mutex> lk(engram_worker_->mu);
+        engram_worker_->tasks.push_back(std::move(task));
+    }
+    engram_worker_->cv.notify_one();
+    return fut;
+}
+
+void DeepSeekV41Model::stop_engram_worker() {
+    if (engram_worker_) {
+        engram_worker_->shutdown();
+        engram_worker_.reset();
+    }
+}
+
 std::vector<int32_t> DeepSeekV41Model::distributed_argmax_f32(const float* logits_local_dev,
                                                               int rows,
                                                               int local_v,
                                                               int vocab_start) {
     if (rows <= 0) return {};
-    if (argmax_vals_dev_.bytes() < static_cast<size_t>(rows) * sizeof(float)) {
-        argmax_vals_dev_.allocate(static_cast<size_t>(rows) * sizeof(float));
-        argmax_idxs_dev_.allocate(static_cast<size_t>(rows) * sizeof(int32_t));
-    }
-    kernels::launch_argmax_f32(logits_local_dev, argmax_vals_dev_.as<float>(), argmax_idxs_dev_.as<int32_t>(),
-                               rows, local_v, vocab_start, stream_);
     std::vector<float> h_vals(rows);
     std::vector<int32_t> h_idxs(rows);
-    SPARK_CUDA_CHECK(cudaMemcpyAsync(h_vals.data(), argmax_vals_dev_.data(), rows * sizeof(float), cudaMemcpyDeviceToHost, stream_));
-    SPARK_CUDA_CHECK(cudaMemcpyAsync(h_idxs.data(), argmax_idxs_dev_.data(), rows * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_));
-    SPARK_CUDA_CHECK(cudaStreamSynchronize(stream_));
+    if (rows <= kernels::ArgmaxDoorbellOut::kMaxRows &&
+        argmax_doorbell_host_ != nullptr && argmax_doorbell_dev_ != nullptr) {
+        const uint64_t target_seq = ++argmax_doorbell_seq_;
+        kernels::launch_argmax_f32_doorbell(
+            logits_local_dev, argmax_doorbell_dev_, rows, local_v, vocab_start, target_seq, stream_);
+        detail::wait_c2c_doorbell_u64(&argmax_doorbell_host_->seq, target_seq, stream_);
+        std::memcpy(h_vals.data(), argmax_doorbell_host_->vals, static_cast<size_t>(rows) * sizeof(float));
+        std::memcpy(h_idxs.data(), argmax_doorbell_host_->idxs, static_cast<size_t>(rows) * sizeof(int32_t));
+    } else {
+        if (argmax_vals_dev_.bytes() < static_cast<size_t>(rows) * sizeof(float)) {
+            argmax_vals_dev_.allocate(static_cast<size_t>(rows) * sizeof(float));
+            argmax_idxs_dev_.allocate(static_cast<size_t>(rows) * sizeof(int32_t));
+        }
+        kernels::launch_argmax_f32(logits_local_dev, argmax_vals_dev_.as<float>(), argmax_idxs_dev_.as<int32_t>(),
+                                   rows, local_v, vocab_start, stream_);
+        SPARK_CUDA_CHECK(cudaMemcpyAsync(h_vals.data(), argmax_vals_dev_.data(), rows * sizeof(float), cudaMemcpyDeviceToHost, stream_));
+        SPARK_CUDA_CHECK(cudaMemcpyAsync(h_idxs.data(), argmax_idxs_dev_.data(), rows * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_));
+        SPARK_CUDA_CHECK(cudaStreamSynchronize(stream_));
+    }
 
     bool cancel_all = false;
     const std::vector<uint8_t>* cancel_rows = nullptr;
@@ -320,8 +351,8 @@ std::future<void> DeepSeekV41Model::start_single_engram_prefetch(
     if (!image_mask_history_.empty() && static_cast<int>(image_mask_history_.size()) >= start_pos + seqlen) {
         img_mask_snap.assign(image_mask_history_.begin() + win_base, image_mask_history_.begin() + start_pos + seqlen);
     }
-    eng_driver = std::async(std::launch::async, [this, promises, hist_snap = std::move(hist_snap),
-                                                 img_mask_snap = std::move(img_mask_snap), local_start, seqlen]() {
+    eng_driver = submit_engram_task([this, promises, hist_snap = std::move(hist_snap),
+                                     img_mask_snap = std::move(img_mask_snap), local_start, seqlen]() {
         for (size_t ei = 0; ei < engram_tables_.size(); ++ei) {
             if (!engram_tables_[ei] || !engram_tables_[ei]->is_open()) continue;
             try {

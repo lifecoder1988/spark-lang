@@ -4,6 +4,7 @@
 #include "spark/constrained_decoder.hpp"
 #include "spark/json_lite.hpp"
 #include "spark/log.hpp"
+#include "spark/runtime_config.hpp"
 #include "spark/vision.hpp"
 
 #include <algorithm>
@@ -128,6 +129,20 @@ bool parse_thinking_and_effort_opts(const JsonValue& root,
                 return false;
             }
             thinking = et->bool_val;
+        }
+    } else if (const auto* th = root.find("thinking"); th && !th->is_null()) {
+        if (th->is_bool()) {
+            thinking = th->bool_val;
+        } else if (th->is_object()) {
+            const auto* tt = th->find("type");
+            if (!tt || !tt->is_string() || (tt->str_val != "enabled" && tt->str_val != "disabled")) {
+                err = "'thinking.type' must be 'enabled' or 'disabled'";
+                return false;
+            }
+            thinking = (tt->str_val == "enabled");
+        } else {
+            err = "'thinking' must be a boolean or {\"type\":\"enabled\"|\"disabled\"}";
+            return false;
         }
     }
     out_thinking = thinking;
@@ -260,6 +275,12 @@ std::string OpenAIServer::handle_metrics() const {
         << "# HELP spark_dspark_accepted_total Total DSpark speculative tokens accepted\n"
         << "# TYPE spark_dspark_accepted_total counter\n"
         << "spark_dspark_accepted_total " << metrics_dspark_accepted_.load(std::memory_order_relaxed) << "\n"
+        << "# HELP spark_copy_drafted_total Total lossless Copy-Drafter tokens drafted\n"
+        << "# TYPE spark_copy_drafted_total counter\n"
+        << "spark_copy_drafted_total " << metrics_copy_drafted_.load(std::memory_order_relaxed) << "\n"
+        << "# HELP spark_copy_accepted_total Total lossless Copy-Drafter tokens accepted\n"
+        << "# TYPE spark_copy_accepted_total counter\n"
+        << "spark_copy_accepted_total " << metrics_copy_accepted_.load(std::memory_order_relaxed) << "\n"
         << "# HELP spark_radix_cache_hits_total RadixAttention prefix cache hits\n"
         << "# TYPE spark_radix_cache_hits_total counter\n"
         << "spark_radix_cache_hits_total " << rc.hits << "\n"
@@ -442,6 +463,15 @@ bool OpenAIServer::parse_common_sampling_params(int client_fd,
         double et = v->as_double();
         if (!std::isfinite(et) || et <= 0.0 || et > 1.0) return fail("'expert_topp' must be in (0.0, 1.0]");
         pr.params.expert_topp = static_cast<float>(et);
+    }
+    if (const auto* v = root.find("enable_dspark"); v && !v->is_null()) {
+        if (!v->is_bool()) return fail("'enable_dspark' must be a boolean");
+        pr.params.enable_dspark = v->bool_val;
+    }
+    pr.params.enable_copy_drafter = (pr.params.temperature <= 0.0f) || RuntimeConfig::global().copy_drafter;
+    if (const auto* v = root.find("enable_copy_drafter"); v && !v->is_null()) {
+        if (!v->is_bool()) return fail("'enable_copy_drafter' must be a boolean");
+        pr.params.enable_copy_drafter = v->bool_val;
     }
     return true;
 }

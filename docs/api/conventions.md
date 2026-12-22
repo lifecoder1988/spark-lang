@@ -31,7 +31,7 @@ applies_to:
 - **严格 JSON 解析**：采用零依赖 RFC 8259 递归下降解析器（最大嵌套深度 64，支持 `\uXXXX` 与 UTF-16 代理对），解析失败或缺少必填字段返回 `400 Bad Request`，绝不静默回退默认 prompt。
 - **参数范围校验**：
   - `max_tokens` / `max_completion_tokens`：整数 `>= 1`，自动裁剪至 `runtime_max_seq_len - prompt_len + 1`；省略或为 `null` 时默认使用剩余上下文窗口 `runtime_max_seq_len - prompt_len + 1`。
-  - `temperature`：有限浮点数 `[0.0, 2.0]`；`top_p`：`(0.0, 1.0]`；`top_k`：`>= 1`；`expert_topp`：`(0.0, 1.0]`；`reasoning_effort`：整数 `[1, 100]` 或 `"low"`/`"medium"`/`"high"`/`"max"`。
+  - `temperature`：有限浮点数 `[0.0, 2.0]`；`top_p`：`(0.0, 1.0]`；`top_k`：`>= 1`；`expert_topp`：`(0.0, 1.0]`；`enable_thinking` / `thinking`：布尔值或 `{"type":"enabled"|"disabled"}`（亦支持 `chat_template_kwargs.enable_thinking`）；`reasoning_effort`：整数 `[1, 100]` 或 `"low"`/`"medium"`/`"high"`/`"max"`；`enable_dspark` / `enable_copy_drafter`：布尔值（`temperature == 0` 默认开启无损后缀 Copy-Drafter）。
   - `messages`：非空数组，支持 `system`/`developer`/`user`/`assistant`/`tool` 角色（含 `assistant.tool_calls`、`tool.tool_call_id` 自动按调用顺序归并 `<tool_result>`），`content` 支持字符串、`null` 或多模态数组（`text`、`image_url`、`image`）。
   - `tools` & `tool_choice`：支持官方 DeepSeek-V4.1 `<｜DSML｜ calls>` / `<｜DSML｜ invoke>` / `<｜DSML｜ parameter>` 模板渲染与解析，支持 `tool_choice`（`"auto"` / `"none"` / `"required"` / `{"type":"function","function":{"name":...}}`），解析输出 `choices[0].message.tool_calls`、`reasoning_content` 与 `finish_reason: "tool_calls"`。
   - `response_format`：支持 `{"type":"text"}`、`{"type":"json_object"}` 与 `{"type":"json_schema","json_schema":{"name":...,"schema":{...},"strict":true}}`，启用增量下推自动机 token 级 logit mask 约束解码（支持 `properties`/`required`/`additionalProperties`/`array`/`items`/`enum`/`const`/`anyOf`/`oneOf`/`$ref` 及思考模式 `</think>` 自动接管，并支持双机多卡 Rank 0 锁步采样广播）。

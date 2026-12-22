@@ -604,12 +604,16 @@ int test_http_sse_loopback(const std::string& tok_path) {
         std::string bad4 = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":4.5}";
         std::string r4 = tcp_exchange(port, {
             "POST /v1/chat/completions HTTP/1.1\r\nContent-Length: " + std::to_string(bad4.size()) + "\r\n\r\n" + bad4});
+        std::string bad5 = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"thinking\":\"invalid\"}";
+        std::string r5 = tcp_exchange(port, {
+            "POST /v1/chat/completions HTTP/1.1\r\nContent-Length: " + std::to_string(bad5.size()) + "\r\n\r\n" + bad5});
         if (r1.find("400 Bad Request") == std::string::npos ||
             r2.find("400 Bad Request") == std::string::npos ||
             r3.find("400 Bad Request") == std::string::npos ||
-            r4.find("400 Bad Request") == std::string::npos) {
+            r4.find("400 Bad Request") == std::string::npos ||
+            r5.find("400 Bad Request") == std::string::npos) {
             std::cerr << "FAIL: expected 400 Bad Request on invalid inputs\n"
-                      << "r1=" << r1 << "\nr2=" << r2 << "\nr3=" << r3 << "\nr4=" << r4 << "\n";
+                      << "r1=" << r1 << "\nr2=" << r2 << "\nr3=" << r3 << "\nr4=" << r4 << "\nr5=" << r5 << "\n";
             rc = 1;
         }
     }
@@ -622,6 +626,7 @@ int test_http_sse_loopback(const std::string& tok_path) {
             rm.find("spark_http_errors_total ") == std::string::npos ||
             rm.find("spark_process_resident_bytes ") == std::string::npos ||
             rm.find("spark_generated_tokens_total ") == std::string::npos ||
+            rm.find("spark_copy_drafted_total ") == std::string::npos ||
             rm.find("spark_radix_cache_hits_total ") == std::string::npos) {
             std::cerr << "FAIL: GET /metrics missing expected counters:\n" << rm << "\n";
             rc = 1;
@@ -689,6 +694,7 @@ int test_http_sse_loopback(const std::string& tok_path) {
         }
 
         std::string body = "{\"model\":\"Spark-Test-Model\",\"stream\":false,\"temperature\":0.6,\"top_k\":20,\"seed\":77,"
+                           "\"thinking\":{\"type\":\"disabled\"},\"enable_dspark\":false,\"enable_copy_drafter\":true,"
                            "\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
         std::string req = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
                           "Content-Type: application/json\r\n"

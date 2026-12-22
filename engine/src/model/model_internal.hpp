@@ -3,10 +3,16 @@
 #include "spark/kernels.cuh"
 #include "spark/model.hpp"
 
+#include <algorithm>
 #include <chrono>
+#include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <future>
+#include <mutex>
+#include <thread>
 #include <vector>
 
 namespace spark {
@@ -123,6 +129,81 @@ inline void run_or_capture_graph(cudaGraphExec_t& gexec,
     SPARK_CUDA_CHECK(cudaGraphLaunch(gexec, stream));
 }
 
+inline void wait_c2c_doorbell_u64(const uint64_t* host_seq,
+                                  uint64_t target_seq,
+                                  cudaStream_t stream) {
+    uint32_t spins = 0;
+    while (__atomic_load_n(host_seq, __ATOMIC_ACQUIRE) < target_seq) {
+#if defined(__aarch64__)
+        asm volatile("yield" ::: "memory");
+#elif defined(__x86_64__)
+        __builtin_ia32_pause();
+#endif
+        if (++spins >= 4194304u) {
+            SPARK_CUDA_CHECK(cudaStreamSynchronize(stream));
+            break;
+        }
+    }
+}
+
+inline float init_adaptive_dspark_thresh(float base_thresh, float temp) noexcept {
+    if (base_thresh < 0.0f) return -1.0f;
+    const float t_adj = 0.10f * std::min(1.0f, std::max(0.0f, temp));
+    return std::clamp(base_thresh + t_adj, 0.15f, 0.96f);
+}
+
+inline void update_adaptive_dspark_thresh(float& ema_accept_rate,
+                                          float& eff_conf_thresh,
+                                          int accepted,
+                                          int drafted) noexcept {
+    if (eff_conf_thresh < 0.0f || drafted <= 0) return;
+    const float step_acc = static_cast<float>(accepted) / static_cast<float>(drafted);
+    ema_accept_rate = 0.70f * ema_accept_rate + 0.30f * step_acc;
+    if (ema_accept_rate > 0.75f) {
+        eff_conf_thresh = std::max(0.15f, eff_conf_thresh - 0.05f);
+    } else if (ema_accept_rate < 0.35f) {
+        eff_conf_thresh = std::min(0.95f, eff_conf_thresh + 0.07f);
+    }
+}
+
 }  // namespace detail
+
+struct DeepSeekV41Model::EngramPrefetchWorker {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::deque<std::packaged_task<void()>> tasks;
+    bool stop = false;
+    std::thread th;
+
+    EngramPrefetchWorker() {
+        th = std::thread([this]() {
+            while (true) {
+                std::packaged_task<void()> task;
+                {
+                    std::unique_lock<std::mutex> lk(mu);
+                    cv.wait(lk, [this]() { return stop || !tasks.empty(); });
+                    if (stop && tasks.empty()) return;
+                    task = std::move(tasks.front());
+                    tasks.pop_front();
+                }
+                task();
+            }
+        });
+    }
+
+    ~EngramPrefetchWorker() {
+        shutdown();
+    }
+
+    void shutdown() {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            if (stop) return;
+            stop = true;
+        }
+        cv.notify_all();
+        if (th.joinable()) th.join();
+    }
+};
 
 }  // namespace spark

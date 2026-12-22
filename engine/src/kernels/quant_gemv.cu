@@ -699,6 +699,7 @@ void dispatch_bf16_linear(
             else if (M == 4) run_sk(std::integral_constant<int, 4>{});
             else if (M == 5) run_sk(std::integral_constant<int, 5>{});
             else if (M == 6) run_sk(std::integral_constant<int, 6>{});
+            else if (M == 7) run_sk(std::integral_constant<int, 7>{});
             else run_sk(std::integral_constant<int, 8>{});
             int tot = M * N;
             gemv_splitk_reduce_kernel<OutT, kGemvSplitK><<<(tot + 255) / 256, 256, 0, stream>>>(
@@ -721,6 +722,8 @@ void dispatch_bf16_linear(
         else if (M == 4) run_b(std::integral_constant<int, 4>{}, std::true_type{});
         else if (M == 5) run_b(std::integral_constant<int, 5>{}, std::true_type{});
         else if (M == 6) run_b(std::integral_constant<int, 6>{}, std::true_type{});
+        else if (M == 7) run_b(std::integral_constant<int, 7>{}, std::true_type{});
+        else if (M == 8) run_b(std::integral_constant<int, 8>{}, std::true_type{});
         else run_b(std::integral_constant<int, 8>{}, std::false_type{});
         return;
     }
@@ -810,6 +813,7 @@ void dispatch_mxfp8_linear(
             else if (M == 4) run_sk(std::integral_constant<int, 4>{});
             else if (M == 5) run_sk(std::integral_constant<int, 5>{});
             else if (M == 6) run_sk(std::integral_constant<int, 6>{});
+            else if (M == 7) run_sk(std::integral_constant<int, 7>{});
             else run_sk(std::integral_constant<int, 8>{});
             int tot = M * N;
             gemv_splitk_reduce_kernel<OutT, kGemvSplitK><<<(tot + 255) / 256, 256, 0, stream>>>(
@@ -842,6 +846,8 @@ void dispatch_mxfp8_linear(
         else if (M == 4) run_b(std::integral_constant<int, 4>{}, std::true_type{});
         else if (M == 5) run_b(std::integral_constant<int, 5>{}, std::true_type{});
         else if (M == 6) run_b(std::integral_constant<int, 6>{}, std::true_type{});
+        else if (M == 7) run_b(std::integral_constant<int, 7>{}, std::true_type{});
+        else if (M == 8) run_b(std::integral_constant<int, 8>{}, std::true_type{});
         else run_b(std::integral_constant<int, 8>{}, std::false_type{});
         return;
     }

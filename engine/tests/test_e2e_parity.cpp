@@ -325,19 +325,40 @@ int test_synthetic_dsv41_forward(bool use_exl3) {
     // stays bit-exact vs non-speculative greedy decode!
     {
         std::vector<int32_t> rep_prompt;
-        for (int i = 0; i < 24; ++i) rep_prompt.push_back((i * 5 + 1) % c.vocab_size);
-        // Repeat a 6-gram at the tail so copy-drafter fires multi-token drafts right across cur_pos >= 16!
-        for (int i = 4; i < 10; ++i) rep_prompt.push_back(rep_prompt[i]);
+        for (int i = 0; i < 88; ++i) {
+            int32_t tid = static_cast<int32_t>((i * 5 + 3) % c.vocab_size);
+            if (tid == c.eos_token_id) tid = (tid + 2) % c.vocab_size;
+            rep_prompt.push_back(tid);
+        }
         GenerationParams gp_ref = gp_cold;
         gp_ref.max_new_tokens = 12;
         gp_ref.enable_copy_drafter = false;
+        auto probe_rep = model.generate(rep_prompt, gp_ref, nullptr);
+        // Plant an exact 6-token suffix match + 1 valid token + 3 mismatch tokens in indices 0..9
+        // (strictly outside the 3-layer 72-token causal light-cone of pos 87 so out_ref_rep[0] == probe_rep[0],
+        // guaranteeing Copy-Drafter fires multi-token drafts with partial acceptance & rollback!).
+        for (int k = 0; k < 5; ++k) rep_prompt[k] = rep_prompt[83 + k];
+        rep_prompt[5] = probe_rep[0];
+        rep_prompt[6] = probe_rep[1];
+        int32_t bad_tok = (probe_rep[2] + 7) % c.vocab_size;
+        if (bad_tok == c.eos_token_id) bad_tok = (bad_tok + 1) % c.vocab_size;
+        rep_prompt[7] = bad_tok;
+        rep_prompt[8] = 42;
+        rep_prompt[9] = 43;
         auto out_ref_rep = model.generate(rep_prompt, gp_ref, nullptr);
 
         GenerationParams gp_spec = gp_ref;
         gp_spec.enable_copy_drafter = true;
-        auto out_spec_rep = model.generate(rep_prompt, gp_spec, nullptr);
-        if (out_spec_rep != out_ref_rep) {
-            std::cerr << "FAIL: Speculative verify past sliding_window corrupted window_kv!\n";
+        GenerationStats st_spec_rep{};
+        auto out_spec_rep = model.generate(rep_prompt, gp_spec, &st_spec_rep);
+        if (out_spec_rep != out_ref_rep || st_spec_rep.copy_drafted <= 0 || st_spec_rep.copy_accepted <= 0) {
+            std::cerr << "FAIL: Speculative verify past sliding_window corrupted window_kv or copy-drafter did not fire!\n";
+            return 1;
+        }
+        auto bres_copy = model.generate_batch({BatchRequest{rep_prompt, gp_spec}}, 1, nullptr);
+        if (bres_copy.size() != 1 || bres_copy[0].output_tokens != out_ref_rep ||
+            bres_copy[0].stats.copy_drafted <= 0 || bres_copy[0].stats.copy_accepted <= 0) {
+            std::cerr << "FAIL: generate_batch copy-drafter output mismatch vs non-speculative greedy reference!\n";
             return 1;
         }
     }

@@ -16,10 +16,10 @@ namespace spark {
 namespace kernels {
 namespace detail {
 
-__device__ static const float kE2M1Decode[16] = {
-    0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
-    0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
-};
+static __device__ __forceinline__ float e2m1_nibble_to_f32(uint8_t nib) {
+    const uint8_t m = nib & 0x0Fu;
+    return (m == 8u) ? 0.0f : hw_e2m1x2_to_f32x2(m).x;
+}
 
 static __device__ __forceinline__ float fp8_e4m3_to_f32(uint8_t raw) {
     __nv_fp8_e4m3 v;

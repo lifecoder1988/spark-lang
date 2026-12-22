@@ -1,5 +1,4 @@
-#include "spark/model.hpp"
-#include "spark/kernels.cuh"
+#include "model_internal.hpp"
 #include "spark/runtime_config.hpp"
 
 #include <algorithm>
@@ -80,6 +79,8 @@ void DeepSeekV41Model::invalidate_decode_graphs() {
     std::fill(dspark_attn_warmed_.begin(), dspark_attn_warmed_.end(), 0);
     std::fill(dspark_ffn_warmed_.begin(), dspark_ffn_warmed_.end(), 0);
     dspark_head_warmed_ = 0;
+    dspark_captured_kv0_ptr_ = nullptr;
+    dspark_idxs_valid_w_ = -1;
 }
 
 void DeepSeekV41Model::destroy_decode_graphs() {
@@ -100,6 +101,8 @@ void DeepSeekV41Model::destroy_decode_graphs() {
     dspark_attn_warmed_.clear();
     dspark_ffn_warmed_.clear();
     dspark_head_warmed_ = 0;
+    dspark_captured_kv0_ptr_ = nullptr;
+    dspark_idxs_valid_w_ = -1;
 }
 
 void DeepSeekV41Model::set_expert_topp(float topp) {
@@ -147,6 +150,7 @@ uint64_t DeepSeekV41Model::runtime_feature_hash() const {
 }
 
 DeepSeekV41Model::~DeepSeekV41Model() {
+    stop_engram_worker();
     if (shared_stream_) cudaStreamSynchronize(shared_stream_);
     if (stream_) cudaStreamSynchronize(stream_);
     destroy_decode_graphs();
@@ -155,6 +159,7 @@ DeepSeekV41Model::~DeepSeekV41Model() {
     if (ev_shared_done_) { cudaEventDestroy(ev_shared_done_); ev_shared_done_ = nullptr; }
     if (batch_host_ring_) { cudaFreeHost(batch_host_ring_); batch_host_ring_ = nullptr; batch_host_cap_ = 0; batch_host_off_ = 0; }
     if (dspark_step_host_) { cudaFreeHost(dspark_step_host_); dspark_step_host_ = nullptr; dspark_step_dev_ = nullptr; }
+    if (argmax_doorbell_host_) { cudaFreeHost(argmax_doorbell_host_); argmax_doorbell_host_ = nullptr; argmax_doorbell_dev_ = nullptr; }
     if (stream_) { kernels::release_stream_scratch(stream_); cudaStreamDestroy(stream_); stream_ = nullptr; }
 }
 
@@ -430,13 +435,15 @@ void DeepSeekV41Model::init_decode_graph_and_aux_buffers() {
     shared_out_f32_.allocate(sh_pre_m * D * sizeof(float));
     noise_emb_dev_.allocate(static_cast<size_t>(D) * sizeof(__nv_bfloat16));
     noise_emb_ready_ = false;
-    dspark_primary_kv0_ptr_ = (!mtp_window_kv_.empty()) ? mtp_window_kv_[0].data() : nullptr;
-    dspark_idxs_win_ready_ = false;
-    if (dspark_step_host_) {
-        cudaFreeHost(dspark_step_host_);
-        dspark_step_host_ = nullptr;
-        dspark_step_dev_ = nullptr;
-    }
+    dspark_captured_kv0_ptr_ = nullptr;
+    dspark_idxs_valid_w_ = -1;
+    if (dspark_step_host_) { cudaFreeHost(dspark_step_host_); dspark_step_host_ = nullptr; dspark_step_dev_ = nullptr; }
+    if (argmax_doorbell_host_) { cudaFreeHost(argmax_doorbell_host_); argmax_doorbell_host_ = nullptr; argmax_doorbell_dev_ = nullptr; }
+    SPARK_CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&argmax_doorbell_host_),
+                                   sizeof(kernels::ArgmaxDoorbellOut), cudaHostAllocMapped));
+    std::memset(argmax_doorbell_host_, 0, sizeof(kernels::ArgmaxDoorbellOut));
+    SPARK_CUDA_CHECK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&argmax_doorbell_dev_), argmax_doorbell_host_, 0));
+    argmax_doorbell_seq_ = 0;
     if (has_dspark_) {
         const size_t db = static_cast<size_t>(std::max(1, cfg_.dspark_block_size));
         const size_t dwin = static_cast<size_t>(std::max(1, cfg_.sliding_window));
@@ -450,7 +457,9 @@ void DeepSeekV41Model::init_decode_graph_and_aux_buffers() {
         dspark_mk_e_.allocate(dmr * sizeof(__nv_bfloat16));
         SPARK_CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&dspark_step_host_),
                                        sizeof(kernels::DSparkStepOut), cudaHostAllocMapped));
+        std::memset(dspark_step_host_, 0, sizeof(kernels::DSparkStepOut));
         SPARK_CUDA_CHECK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&dspark_step_dev_), dspark_step_host_, 0));
+        dspark_step_seq_ = 0;
         dspark_attn_graphs_.assign(cfg_.num_nextn_predict_layers, nullptr);
         dspark_ffn_graphs_.assign(cfg_.num_nextn_predict_layers, nullptr);
         dspark_attn_warmed_.assign(cfg_.num_nextn_predict_layers, 0);

@@ -59,7 +59,7 @@ static __device__ __forceinline__ void csa2_sparse_attn_splitk_body(
         int tile_n = min(KV_TILE, t_end - t0);
 
         if (warp_id < tile_n) {
-            int32_t kv_idx = idxs ? idxs[t0 + warp_id] : -1;
+            int32_t kv_idx = idxs ? __ldg(idxs + t0 + warp_id) : -1;
             if (lane == 0) s_valid[warp_id] = (kv_idx >= 0) ? 1 : 0;
             if (kv_idx >= 0) {
                 if (kv_idx < sw_len) {
@@ -68,7 +68,7 @@ static __device__ __forceinline__ void csa2_sparse_attn_splitk_body(
                     #pragma unroll
                     for (int e = 0; e < E_ITERS / 2; ++e) {
                         int idx2 = lane + e * 32;
-                        float2 f2 = __bfloat1622float2(kv2[idx2]);
+                        float2 f2 = __bfloat1622float2(__ldg(kv2 + idx2));
                         s_kv[warp_id][idx2 * 2]     = f2.x;
                         s_kv[warp_id][idx2 * 2 + 1] = f2.y;
                     }
@@ -78,20 +78,21 @@ static __device__ __forceinline__ void csa2_sparse_attn_splitk_body(
                         const uint8_t* fp4_row = comp_kv_fp4 + static_cast<size_t>(cidx) * (HEAD_DIM >> 1);
                         const uint8_t* sc_row  = comp_kv_scale + static_cast<size_t>(cidx) * (HEAD_DIM >> 4);
                         if constexpr (HEAD_DIM == 512) {
-                            float sc = fp8_e4m3_to_f32(sc_row[lane]);
-                            uint64_t pack8 = reinterpret_cast<const uint64_t*>(fp4_row)[lane];
+                            float sc = fp8_e4m3_to_f32(__ldg(sc_row + lane));
+                            uint64_t pack8 = __ldg(reinterpret_cast<const uint64_t*>(fp4_row) + lane);
                             float* dst = &s_kv[warp_id][lane * 16];
                             #pragma unroll
                             for (int b = 0; b < 8; ++b) {
-                                uint32_t byte_v = static_cast<uint32_t>((pack8 >> (b * 8)) & 0xFFu);
-                                dst[2 * b]     = kE2M1Decode[byte_v & 0x0Fu] * sc;
-                                dst[2 * b + 1] = kE2M1Decode[(byte_v >> 4) & 0x0Fu] * sc;
+                                uint8_t byte_v = static_cast<uint8_t>((pack8 >> (b * 8)) & 0xFFu);
+                                float2 wf = hw_e2m1x2_to_f32x2(byte_v);
+                                dst[2 * b]     = wf.x * sc;
+                                dst[2 * b + 1] = wf.y * sc;
                             }
                         } else {
                             for (int d = lane; d < HEAD_DIM; d += 32) {
-                                uint8_t pk = fp4_row[d >> 1];
+                                uint8_t pk = __ldg(fp4_row + (d >> 1));
                                 uint8_t nib = (d & 1) ? ((pk >> 4) & 0x0Fu) : (pk & 0x0Fu);
-                                s_kv[warp_id][d] = kE2M1Decode[nib] * fp8_e4m3_to_f32(sc_row[d >> 4]);
+                                s_kv[warp_id][d] = e2m1_nibble_to_f32(nib) * fp8_e4m3_to_f32(__ldg(sc_row + (d >> 4)));
                             }
                         }
                     } else if (lane == 0) {
@@ -310,7 +311,7 @@ static __device__ __forceinline__ void csa2_sparse_attn_generic_body(
             for (int d = tid; d < head_dim; d += blockDim.x) {
                 uint8_t pk = fp4_row[d >> 1];
                 uint8_t nib = (d & 1) ? ((pk >> 4) & 0x0Fu) : (pk & 0x0Fu);
-                partial += s_q[d] * kE2M1Decode[nib] * fp8_e4m3_to_f32(sc_row[d >> 4]);
+                partial += s_q[d] * e2m1_nibble_to_f32(nib) * fp8_e4m3_to_f32(sc_row[d >> 4]);
             }
         } else {
             continue;
@@ -341,7 +342,7 @@ static __device__ __forceinline__ void csa2_sparse_attn_generic_body(
             for (int d = tid; d < head_dim; d += blockDim.x) {
                 uint8_t pk = fp4_row[d >> 1];
                 uint8_t nib = (d & 1) ? ((pk >> 4) & 0x0Fu) : (pk & 0x0Fu);
-                s_o[d] = s_o[d] * alpha + p * kE2M1Decode[nib] * fp8_e4m3_to_f32(sc_row[d >> 4]);
+                s_o[d] = s_o[d] * alpha + p * e2m1_nibble_to_f32(nib) * fp8_e4m3_to_f32(sc_row[d >> 4]);
             }
         }
         m_max = new_max;
@@ -754,7 +755,7 @@ void launch_csa2_sparse_attn(
             return;
         }
         int split_k = (total_topk >= 128)
-                          ? ((seqlen <= 2) ? 16 : (seqlen <= 4) ? 8 : (seqlen <= 15) ? 4 : 1)
+                          ? ((seqlen <= 2) ? 16 : (seqlen <= 8) ? 8 : (seqlen <= 15) ? 4 : 1)
                           : 1;
         split_k = std::min(std::max(split_k, 1), 32);
         for (int s0 = 0; s0 < seqlen; s0 += 65535) {
@@ -881,7 +882,7 @@ void launch_csa2_batched_sparse_attn(
     if (total_tokens <= 0 || n_heads <= 0) return;
     if (head_dim == 512) {
         int split_k = (max_total_topk >= 128)
-                          ? ((total_tokens <= 2) ? 16 : (total_tokens <= 4) ? 8 : (total_tokens <= 16) ? 4 : 2)
+                          ? ((total_tokens <= 2) ? 16 : (total_tokens <= 8) ? 8 : (total_tokens <= 16) ? 4 : 2)
                           : 1;
         split_k = std::min(std::max(split_k, 1), 32);
         for (int s0 = 0; s0 < total_tokens; s0 += 65535) {

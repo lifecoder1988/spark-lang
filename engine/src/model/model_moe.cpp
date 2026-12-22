@@ -90,10 +90,6 @@ void DeepSeekV41Model::moe_prepare_and_prelaunch_shared(const __nv_bfloat16* x_n
         kernels::launch_linear_f32_out(shared_act_buf_.as<__nv_bfloat16>(), sh_w2, shared_out_f32_.as<float>(),
                                        ctx.seqlen, cfg_.hidden_size, ctx.sh_inter, false, shared_stream_);
         SPARK_CUDA_CHECK(cudaEventRecord(ev_shared_done_, shared_stream_));
-        if (ctx.is_pure_mxfp4 && !(ctx.seqlen == 1 && ctx.topk <= 16)) {
-            SPARK_CUDA_CHECK(cudaMemsetAsync(ctx.y_acc_f32, 0,
-                                             static_cast<size_t>(ctx.seqlen) * cfg_.hidden_size * sizeof(float), stream_));
-        }
     } else if (any_tc_prefill && ctx.sh_inter < cfg_.moe_intermediate_size && comm_->world_size() > 1) {
         auto* sh_g = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(ctx.seqlen) * ctx.sh_inter);
         auto* sh_u = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(ctx.seqlen) * ctx.sh_inter);
@@ -120,10 +116,11 @@ void DeepSeekV41Model::moe_run_fused_decode(const __nv_bfloat16* x_norm,
     cudaEvent_t wait_ev = ctx.eager_overlap_sh ? ev_shared_done_ : nullptr;
 
     if (ctx.is_pure_mxfp4) {
+        float* zero_y = (ctx.eager_overlap_sh && !(ctx.seqlen == 1 && ctx.topk <= 16)) ? ctx.y_acc_f32 : nullptr;
         kernels::launch_moe_decode_w13_swiglu_mxfp4(
             x_norm, ctx.desc_buf->as<kernels::ExpertWeightDesc>(),
             ctx.topk_i, ctx.topk_w, act_buf, ctx.exp_start, ctx.exp_count, ctx.topk,
-            cfg_.hidden_size, ctx.local_inter, cfg_.swiglu_limit, stream_, ctx.seqlen);
+            cfg_.hidden_size, ctx.local_inter, cfg_.swiglu_limit, stream_, ctx.seqlen, zero_y);
         kernels::launch_moe_decode_w2_reduce_mxfp4(
             act_buf, ctx.desc_buf->as<kernels::ExpertWeightDesc>(),
             ctx.topk_i, ctx.y_acc_f32, ctx.exp_start, ctx.exp_count, ctx.topk,

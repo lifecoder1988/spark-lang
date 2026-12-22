@@ -18,11 +18,16 @@ struct DeepSeekV41Model::BatchActiveSlot {
     int cur_pos = 0;
     int32_t next_tok = 0;
     bool use_spec = false;
+    bool use_copy_drafter = false;
+    bool used_copy_step = false;
+    int copy_cooldown = 0;
     uint64_t rng = 42ULL;
     float ema_accept_rate = 0.65f;
     float eff_conf_thresh = 0.60f;
     int total_drafted = 0;
     int total_accepted = 0;
+    int total_copy_drafted = 0;
+    int total_copy_accepted = 0;
     int skipped_steps = 0;
     double conf_sum = 0.0;
     int conf_cnt = 0;
@@ -63,6 +68,8 @@ struct DeepSeekV41Model::BatchSchedulerCtx {
         br.stats.dspark_drafted = a.total_drafted;
         br.stats.dspark_accepted = a.total_accepted;
         br.stats.dspark_skipped_steps = a.skipped_steps;
+        br.stats.copy_drafted = a.total_copy_drafted;
+        br.stats.copy_accepted = a.total_copy_accepted;
         br.stats.dspark_avg_conf = (a.conf_cnt > 0) ? static_cast<float>(a.conf_sum / a.conf_cnt) : 0.0f;
         free_slots.push_back(a.slot_idx);
     }
@@ -214,12 +221,10 @@ void DeepSeekV41Model::batch_admit_waiting_requests(const std::vector<BatchReque
         a.params.max_new_tokens = std::min(a.params.max_new_tokens,
                                            std::max(1, cfg_.runtime_max_seq_len - a.prompt_len + 1));
         a.use_spec = (req.params.enable_dspark && has_dspark_);
+        a.use_copy_drafter = (req.params.temperature <= 0.0f) &&
+                             (req.params.enable_copy_drafter || RuntimeConfig::global().copy_drafter);
         a.rng = req.params.seed ? req.params.seed : 42ULL;
-        a.eff_conf_thresh = (req.params.dspark_conf_threshold < 0.0f)
-            ? -1.0f
-            : std::clamp(req.params.dspark_conf_threshold +
-                             0.10f * std::min(1.0f, std::max(0.0f, req.params.temperature)),
-                         0.15f, 0.96f);
+        a.eff_conf_thresh = detail::init_adaptive_dspark_thresh(req.params.dspark_conf_threshold, req.params.temperature);
 
         const float a_topp = resolve_topp(a.params.expert_topp);
         set_expert_topp(a_topp);
@@ -298,12 +303,25 @@ void DeepSeekV41Model::batch_draft_active_slots(BatchSchedulerCtx& ctx,
         auto& a = ctx.active[ai];
         a.drafts.clear();
         a.comp_ckpts.clear();
+        a.used_copy_step = false;
         if (a.params.temperature > 0.0f) all_greedy = false;
-        if (a.use_spec) {
-            any_spec = true;
-            const int allow_k = std::min({cfg_.dspark_block_size, conc_draft_cap,
-                                          cfg_.runtime_max_seq_len - 1 - a.cur_pos,
-                                          a.params.max_new_tokens - static_cast<int>(a.output.size()) - 1});
+        const int rem_fit = std::min({budget_rem,
+                                      cfg_.runtime_max_seq_len - 1 - a.cur_pos,
+                                      a.params.max_new_tokens - static_cast<int>(a.output.size()) - 1});
+        if (a.use_spec) any_spec = true;
+        if ((a.use_spec || a.use_copy_drafter) && a.use_copy_drafter && a.copy_cooldown == 0 && rem_fit > 0) {
+            const int copy_cap = (kEnvBatchMaxDraft >= 0) ? kEnvBatchMaxDraft : (n_act <= 1 ? 7 : conc_draft_cap);
+            a.drafts = try_copy_draft_suffix_hist(
+                batch_slots_[a.slot_idx].token_history, a.cur_pos, a.next_tok, std::min(copy_cap, rem_fit));
+            if (!a.drafts.empty()) {
+                a.used_copy_step = true;
+                a.total_copy_drafted += static_cast<int>(a.drafts.size());
+                budget_rem -= static_cast<int>(a.drafts.size());
+            }
+        }
+        if (a.copy_cooldown > 0) --a.copy_cooldown;
+        if (a.use_spec && !a.used_copy_step) {
+            const int allow_k = std::min({cfg_.dspark_block_size, conc_draft_cap, rem_fit});
             if (allow_k > 0) {
                 spec_idxs.push_back(ai);
                 dreqs.push_back(DraftSlotReq{a.slot_idx, a.next_tok, a.cur_pos - 1, a.eff_conf_thresh, allow_k});
@@ -508,7 +526,12 @@ void DeepSeekV41Model::batch_verify_and_advance_slots(const std::function<void(i
                     break;
                 }
             }
-            a.total_accepted += accepted;
+            if (a.used_copy_step) {
+                a.total_copy_accepted += accepted;
+                if (accepted == 0) a.copy_cooldown = 2;
+            } else {
+                a.total_accepted += accepted;
+            }
             if (accepted < static_cast<int>(a.drafts.size())) {
                 SlotSwapGuard swap_guard(this, batch_slots_[a.slot_idx]);
                 rollback_compressor_after_verify(a.comp_ckpts, a.cur_pos, 1 + accepted);
@@ -517,11 +540,9 @@ void DeepSeekV41Model::batch_verify_and_advance_slots(const std::function<void(i
                 ctx.finalize_slot(a);
                 continue;
             }
-            if (a.params.dspark_adaptive && a.eff_conf_thresh >= 0.0f) {
-                const float step_acc = static_cast<float>(accepted) / static_cast<float>(a.drafts.size());
-                a.ema_accept_rate = 0.70f * a.ema_accept_rate + 0.30f * step_acc;
-                if (a.ema_accept_rate > 0.75f) a.eff_conf_thresh = std::max(0.15f, a.eff_conf_thresh - 0.05f);
-                else if (a.ema_accept_rate < 0.35f) a.eff_conf_thresh = std::min(0.95f, a.eff_conf_thresh + 0.07f);
+            if (!a.used_copy_step && a.params.dspark_adaptive && a.eff_conf_thresh >= 0.0f) {
+                detail::update_adaptive_dspark_thresh(
+                    a.ema_accept_rate, a.eff_conf_thresh, accepted, static_cast<int>(a.drafts.size()));
             }
             if (accepted == static_cast<int>(a.drafts.size()) &&
                 static_cast<int>(a.output.size()) < a.params.max_new_tokens &&
@@ -545,11 +566,13 @@ void DeepSeekV41Model::batch_verify_and_advance_slots(const std::function<void(i
                            a.cur_pos >= cfg_.runtime_max_seq_len ||
                            a.next_tok == cfg_.eos_token_id ||
                            (comm_->world_size() == 1 && should_stop_slot && should_stop_slot(a.req_idx)));
-        if (!done && a.use_spec && ctx.mh_stride > 0) {
-            seed_reqs.push_back(SeedSlotReq{
-                a.slot_idx,
-                main_hidden_dev_.as<__nv_bfloat16>() + static_cast<size_t>(a.slice_off) * ctx.mh_stride,
-                old_pos, advance});
+        if (!done) {
+            if (a.use_spec && ctx.mh_stride > 0) {
+                seed_reqs.push_back(SeedSlotReq{
+                    a.slot_idx,
+                    main_hidden_dev_.as<__nv_bfloat16>() + static_cast<size_t>(a.slice_off) * ctx.mh_stride,
+                    old_pos, advance});
+            }
             if (static_cast<int>(batch_slots_[a.slot_idx].token_history.size()) > a.cur_pos) {
                 batch_slots_[a.slot_idx].token_history.resize(a.cur_pos);
             }

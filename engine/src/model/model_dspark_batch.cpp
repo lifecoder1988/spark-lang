@@ -293,9 +293,10 @@ void DeepSeekV41Model::dspark_batch_autoreg_steps(const std::vector<DraftSlotReq
     out_confs.assign(ws.C, {});
     std::vector<int32_t> prev_ids(ws.C);
     std::vector<uint8_t> alive(ws.C, 0);
-    std::vector<float> p_cum(ws.C, 1.0f), exp_toks(ws.C, 1.0f), step_ms(ws.C, 36.0f);
+    const bool is_tp_moe = (!layer_moe_part_.empty() && layer_moe_part_[0].is_tp);
+    std::vector<float> p_cum(ws.C, 1.0f), exp_toks(ws.C, 1.0f), step_ms(ws.C, is_tp_moe ? 26.0f : 34.0f);
     const bool env_opt_stop = RuntimeConfig::global().optimal_stop;
-    constexpr float kDtMoe = 7.5f;
+    const float dt_moe = is_tp_moe ? 4.3f : 6.8f;
     int max_b = 0;
     for (int si = 0; si < ws.C; ++si) {
         prev_ids[si] = reqs[si].last_tok;
@@ -350,9 +351,9 @@ void DeepSeekV41Model::dspark_batch_autoreg_steps(const std::vector<DraftSlotReq
             const bool use_opt = (reqs[si].conf_threshold < 0.0f) || env_opt_stop;
             if (use_opt) {
                 p_cum[si] *= conf_prob;
-                if (p_cum[si] < (kDtMoe * exp_toks[si] / step_ms[si])) { alive[si] = 0; continue; }
+                if (p_cum[si] < (dt_moe * exp_toks[si] / step_ms[si])) { alive[si] = 0; continue; }
                 exp_toks[si] += p_cum[si];
-                step_ms[si] += kDtMoe;
+                step_ms[si] += dt_moe;
             } else if (conf_prob < reqs[si].conf_threshold) {
                 alive[si] = 0;
                 continue;

@@ -2914,7 +2914,36 @@ int test_stage2_roofline_and_c2c() {
         }
     }
 
-    std::cout << "[PASS] test_stage2_roofline_and_c2c (NVLink-C2C doorbell, CSA2 BH=16/32 empty-tile TC, 4-pass Radix Select)\n";
+    // 4. Multi-row NVLink-C2C Argmax Doorbell (rows=1 & rows=8, deterministic tie-breaking + seq release)
+    {
+        cudaStream_t st = nullptr;
+        SPARK_CUDA_CHECK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+        kernels::ArgmaxDoorbellOut* db_h = nullptr;
+        kernels::ArgmaxDoorbellOut* db_d = nullptr;
+        SPARK_CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&db_h), sizeof(kernels::ArgmaxDoorbellOut), cudaHostAllocMapped));
+        std::memset(db_h, 0, sizeof(kernels::ArgmaxDoorbellOut));
+        SPARK_CUDA_CHECK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&db_d), db_h, 0));
+
+        const int R = 8, V = 4099;
+        std::vector<float> hlog(static_cast<size_t>(R) * V, -2.0f);
+        for (int r = 0; r < R; ++r) {
+            hlog[static_cast<size_t>(r) * V + 17 + r * 31] = 9.5f;
+            hlog[static_cast<size_t>(r) * V + 500 + r * 31] = 9.5f;  // tie: lower idx must win!
+        }
+        GpuBuffer dlog(hlog.size() * sizeof(float));
+        SPARK_CUDA_CHECK(cudaMemcpyAsync(dlog.data(), hlog.data(), hlog.size() * sizeof(float), cudaMemcpyHostToDevice, st));
+        kernels::launch_argmax_f32_doorbell(dlog.as<float>(), db_d, R, V, 1000, 77ULL, st);
+        while (__atomic_load_n(&db_h->seq, __ATOMIC_ACQUIRE) < 77ULL) {}
+        for (int r = 0; r < R; ++r) {
+            ASSERT_TRUE(std::fabs(db_h->vals[r] - 9.5f) < 1e-6f, "argmax doorbell value mismatch");
+            ASSERT_TRUE(db_h->idxs[r] == 1000 + 17 + r * 31, "argmax doorbell index/tie-break mismatch");
+        }
+        SPARK_CUDA_CHECK(cudaStreamSynchronize(st));
+        cudaFreeHost(db_h);
+        cudaStreamDestroy(st);
+    }
+
+    std::cout << "[PASS] test_stage2_roofline_and_c2c (NVLink-C2C doorbell, argmax doorbell, CSA2 BH=16/32 TC, 4-pass Radix Select)\n";
     return 0;
 }
 

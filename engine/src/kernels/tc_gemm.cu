@@ -840,7 +840,8 @@ void launch_shared_w13_swiglu(
         else if (M == 4) run_sh(std::integral_constant<int, 4>{}, std::true_type{});
         else if (M == 5) run_sh(std::integral_constant<int, 5>{}, std::true_type{});
         else if (M == 6) run_sh(std::integral_constant<int, 6>{}, std::true_type{});
-        else run_sh(std::integral_constant<int, 8>{}, std::false_type{});
+        else if (M == 7) run_sh(std::integral_constant<int, 7>{}, std::true_type{});
+        else run_sh(std::integral_constant<int, 8>{}, std::true_type{});
         return;
     }
     launch_linear(x, w1, tmp_g, M, inter_dim, hidden_size, false, stream);

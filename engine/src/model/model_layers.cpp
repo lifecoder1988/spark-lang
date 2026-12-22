@@ -294,7 +294,7 @@ void DeepSeekV41Model::launch_seg_ffn_routed_and_shared_tail(int layer_id,
     auto* tw        = decode_topk_w_.as<float>();
     auto* ti        = decode_topk_i_.as<int32_t>();
 
-    if (!is_exl3_det && !is_mxfp4_det_m1) {
+    if (!is_exl3_det && !is_pure_mxfp4) {
         SPARK_CUDA_CHECK(cudaMemsetAsync(y_acc_f32, 0, static_cast<size_t>(seqlen) * D * sizeof(float), stream_));
     }
     const float* sh_ptr = overlap_shared_w2 ? shared_out_f32_.as<float>() : nullptr;
@@ -306,7 +306,7 @@ void DeepSeekV41Model::launch_seg_ffn_routed_and_shared_tail(int layer_id,
             x_norm, layer_expert_descs_[layer_id].as<kernels::ExpertWeightDesc>(),
             ti, tw, decode_act_buf_.as<__nv_bfloat16>(),
             mp.exp_start, mp.exp_count, cfg_.num_experts_per_tok, D, mp.inter_dim,
-            cfg_.swiglu_limit, stream_, seqlen);
+            cfg_.swiglu_limit, stream_, seqlen, is_mxfp4_det_m1 ? nullptr : y_acc_f32);
         kernels::launch_moe_decode_w2_reduce_mxfp4(
             decode_act_buf_.as<__nv_bfloat16>(), layer_expert_descs_[layer_id].as<kernels::ExpertWeightDesc>(),
             ti, y_acc_f32, mp.exp_start, mp.exp_count, cfg_.num_experts_per_tok, D, mp.inter_dim,

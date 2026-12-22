@@ -369,6 +369,8 @@ void OpenAIServer::dispatch_inference_and_respond(int client_fd, const std::shar
     metrics_generated_tokens_.fetch_add(static_cast<uint64_t>(res.stats.generated_tokens), std::memory_order_relaxed);
     metrics_dspark_drafted_.fetch_add(static_cast<uint64_t>(res.stats.dspark_drafted), std::memory_order_relaxed);
     metrics_dspark_accepted_.fetch_add(static_cast<uint64_t>(res.stats.dspark_accepted), std::memory_order_relaxed);
+    metrics_copy_drafted_.fetch_add(static_cast<uint64_t>(res.stats.copy_drafted), std::memory_order_relaxed);
+    metrics_copy_accepted_.fetch_add(static_cast<uint64_t>(res.stats.copy_accepted), std::memory_order_relaxed);
 
     if (!pr->stream) {
         std::string resp_body = build_chat_json(

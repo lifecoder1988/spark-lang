@@ -175,7 +175,7 @@ std::future<void> DeepSeekV41Model::batch_start_engram_prefetch(
         sh.len = len;
         snaps.push_back(std::move(sh));
     }
-    eng_driver = std::async(std::launch::async, [this, promises, snaps = std::move(snaps), total_tokens]() {
+    eng_driver = submit_engram_task([this, promises, snaps = std::move(snaps), total_tokens]() {
         const int ncols = engram_hasher_.n_hash_cols();
         for (size_t ei = 0; ei < engram_tables_.size(); ++ei) {
             if (!engram_tables_[ei] || !engram_tables_[ei]->is_open()) continue;

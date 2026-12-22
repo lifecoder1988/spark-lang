@@ -55,7 +55,7 @@ __global__ void act_quant_fp4_inplace_kernel(
         for (int i = 0; i < block_size; ++i) {
             float q = fminf(fmaxf(__bfloat162float(p[i]) * inv, -6.0f), 6.0f);
             uint8_t nib = f32_to_e2m1_nibble(q);
-            p[i] = __float2bfloat16(kE2M1Decode[nib] * sc);
+            p[i] = __float2bfloat16(e2m1_nibble_to_f32(nib) * sc);
         }
     }
 }

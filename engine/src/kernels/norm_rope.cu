@@ -274,6 +274,49 @@ __global__ void concat_bf16_rows_scalar_kernel(
     }
 }
 
+__device__ __forceinline__ void scan_row_argmax_f32(
+    const float* __restrict__ row_p,
+    int local_vocab,
+    float& best_v,
+    int32_t& best_i) {
+    best_v = -INFINITY;
+    best_i = 0;
+    if (((reinterpret_cast<uintptr_t>(row_p) & 15u) == 0u) && local_vocab >= 16) {
+        const int n4 = local_vocab >> 2;
+        const float4* p4 = reinterpret_cast<const float4*>(row_p);
+        for (int i = threadIdx.x; i < n4; i += blockDim.x) {
+            const float4 v4 = p4[i];
+            const int base = i << 2;
+            if (v4.x > best_v || (v4.x == best_v && base < best_i)) { best_v = v4.x; best_i = base; }
+            if (v4.y > best_v || (v4.y == best_v && base + 1 < best_i)) { best_v = v4.y; best_i = base + 1; }
+            if (v4.z > best_v || (v4.z == best_v && base + 2 < best_i)) { best_v = v4.z; best_i = base + 2; }
+            if (v4.w > best_v || (v4.w == best_v && base + 3 < best_i)) { best_v = v4.w; best_i = base + 3; }
+        }
+        for (int i = (n4 << 2) + threadIdx.x; i < local_vocab; i += blockDim.x) {
+            const float v = row_p[i];
+            if (v > best_v || (v == best_v && i < best_i)) { best_v = v; best_i = i; }
+        }
+    } else {
+        for (int i = threadIdx.x; i < local_vocab; i += blockDim.x) {
+            const float v = row_p[i];
+            if (v > best_v) {
+                best_v = v;
+                best_i = i;
+            }
+        }
+    }
+}
+
+__device__ __forceinline__ void release_u64_sys(uint64_t* ptr, uint64_t seq) {
+    __threadfence_system();
+    const unsigned long long seq_ull = static_cast<unsigned long long>(seq);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    asm volatile("st.release.sys.global.u64 [%0], %1;\n" :: "l"(ptr), "l"(seq_ull) : "memory");
+#else
+    atomicExch_system(reinterpret_cast<unsigned long long*>(ptr), seq_ull);
+#endif
+}
+
 __global__ void dspark_conf_argmax_f32_kernel(
     const float* __restrict__ logits_row,
     int local_vocab,
@@ -285,19 +328,14 @@ __global__ void dspark_conf_argmax_f32_kernel(
     const void* __restrict__ conf_w,
     const uint8_t* __restrict__ conf_scale,
     uint32_t conf_dtype,
-    DSparkStepOut* __restrict__ out_dev) {
+    DSparkStepOut* __restrict__ out_dev,
+    uint64_t target_seq) {
     __shared__ float s_val[32];
     __shared__ int32_t s_idx[32];
 
-    float best_v = -INFINITY;
-    int32_t best_i = 0;
-    for (int i = threadIdx.x; i < local_vocab; i += blockDim.x) {
-        float v = logits_row[i];
-        if (v > best_v) {
-            best_v = v;
-            best_i = i;
-        }
-    }
+    float best_v;
+    int32_t best_i;
+    scan_row_argmax_f32(logits_row, local_vocab, best_v, best_i);
     const int lane = threadIdx.x & 31;
     const int wid = threadIdx.x >> 5;
     #pragma unroll
@@ -370,6 +408,9 @@ __global__ void dspark_conf_argmax_f32_kernel(
         if (lane == 0) {
             out_dev->best_val = best_v;
             out_dev->best_idx = vocab_start + best_i;
+            if (target_seq != 0) {
+                release_u64_sys(&out_dev->seq, target_seq);
+            }
         }
     }
 }
@@ -455,15 +496,9 @@ __global__ void argmax_f32_kernel(
     int row = blockIdx.x;
     const float* row_p = logits + static_cast<size_t>(row) * local_vocab;
 
-    float best_v = -INFINITY;
-    int32_t best_i = 0;
-    for (int i = threadIdx.x; i < local_vocab; i += blockDim.x) {
-        float v = row_p[i];
-        if (v > best_v) {
-            best_v = v;
-            best_i = i;
-        }
-    }
+    float best_v;
+    int32_t best_i;
+    scan_row_argmax_f32(row_p, local_vocab, best_v, best_i);
     int lane = threadIdx.x & 31;
     int wid = threadIdx.x >> 5;
     #pragma unroll
@@ -496,6 +531,73 @@ __global__ void argmax_f32_kernel(
         if (lane == 0) {
             out_vals[row] = best_v;
             out_idxs[row] = vocab_start + best_i;
+        }
+    }
+}
+
+__global__ void argmax_f32_doorbell_kernel(
+    const float* __restrict__ logits,
+    ArgmaxDoorbellOut* __restrict__ out_dev,
+    int rows,
+    int local_vocab,
+    int vocab_start,
+    uint64_t target_seq) {
+    __shared__ float s_val[32];
+    __shared__ int32_t s_idx[32];
+    const int row = blockIdx.x;
+    const float* row_p = logits + static_cast<size_t>(row) * local_vocab;
+
+    float best_v;
+    int32_t best_i;
+    scan_row_argmax_f32(row_p, local_vocab, best_v, best_i);
+    const int lane = threadIdx.x & 31;
+    const int wid = threadIdx.x >> 5;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        float pv = __shfl_down_sync(0xffffffff, best_v, off);
+        int32_t pi = __shfl_down_sync(0xffffffff, best_i, off);
+        if (pv > best_v || (pv == best_v && pi < best_i)) {
+            best_v = pv;
+            best_i = pi;
+        }
+    }
+    if (lane == 0) {
+        s_val[wid] = best_v;
+        s_idx[wid] = best_i;
+    }
+    __syncthreads();
+    if (wid == 0) {
+        const int nw = blockDim.x >> 5;
+        best_v = (lane < nw) ? s_val[lane] : -INFINITY;
+        best_i = (lane < nw) ? s_idx[lane] : 0;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            float pv = __shfl_down_sync(0xffffffff, best_v, off);
+            int32_t pi = __shfl_down_sync(0xffffffff, best_i, off);
+            if (pv > best_v || (pv == best_v && pi < best_i)) {
+                best_v = pv;
+                best_i = pi;
+            }
+        }
+        if (lane == 0) {
+            out_dev->vals[row] = best_v;
+            out_dev->idxs[row] = vocab_start + best_i;
+            if (rows == 1) {
+                if (target_seq != 0) release_u64_sys(&out_dev->seq, target_seq);
+            } else {
+                __threadfence_system();
+                uint32_t prev = 0;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+                asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;\n"
+                             : "=r"(prev) : "l"(&out_dev->done_cnt) : "memory");
+#else
+                prev = atomicAdd(&out_dev->done_cnt, 1u);
+#endif
+                if (prev + 1u == static_cast<uint32_t>(rows)) {
+                    out_dev->done_cnt = 0u;
+                    if (target_seq != 0) release_u64_sys(&out_dev->seq, target_seq);
+                }
+            }
         }
     }
 }
@@ -652,7 +754,21 @@ void launch_argmax_f32(
     int vocab_start,
     cudaStream_t stream) {
     if (rows <= 0 || local_vocab <= 0) return;
-    argmax_f32_kernel<<<rows, 512, 0, stream>>>(logits, out_vals, out_idxs, local_vocab, vocab_start);
+    argmax_f32_kernel<<<rows, 1024, 0, stream>>>(logits, out_vals, out_idxs, local_vocab, vocab_start);
+    SPARK_KERNEL_CHECK();
+}
+
+void launch_argmax_f32_doorbell(
+    const float* logits,
+    ArgmaxDoorbellOut* out_dev,
+    int rows,
+    int local_vocab,
+    int vocab_start,
+    uint64_t target_seq,
+    cudaStream_t stream) {
+    if (rows <= 0 || rows > ArgmaxDoorbellOut::kMaxRows || local_vocab <= 0 || !out_dev) return;
+    argmax_f32_doorbell_kernel<<<rows, 1024, 0, stream>>>(
+        logits, out_dev, rows, local_vocab, vocab_start, target_seq);
     SPARK_KERNEL_CHECK();
 }
 
@@ -771,13 +887,14 @@ void launch_dspark_conf_argmax_f32(
     int markov_rank,
     const MappedTensor* conf_proj,
     DSparkStepOut* out_dev,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    uint64_t target_seq) {
     if (local_vocab <= 0 || !out_dev) return;
     const void* cw = conf_proj ? conf_proj->data : nullptr;
     const uint8_t* cs = (conf_proj && conf_proj->scale) ? static_cast<const uint8_t*>(conf_proj->scale) : nullptr;
     uint32_t cd = conf_proj ? static_cast<uint32_t>(conf_proj->dtype) : 0u;
-    dspark_conf_argmax_f32_kernel<<<1, 512, 0, stream>>>(
-        logits_row, local_vocab, vocab_start, x_col_row, mk_e, dim, markov_rank, cw, cs, cd, out_dev);
+    dspark_conf_argmax_f32_kernel<<<1, 1024, 0, stream>>>(
+        logits_row, local_vocab, vocab_start, x_col_row, mk_e, dim, markov_rank, cw, cs, cd, out_dev, target_seq);
     SPARK_KERNEL_CHECK();
 }
 

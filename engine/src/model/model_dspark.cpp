@@ -49,6 +49,23 @@ struct DeepSeekV41Model::DSparkDraftWorkspace {
     __nv_bfloat16* wom = nullptr;
 };
 
+void DeepSeekV41Model::invalidate_dspark_attn_graphs() {
+    bool any_live = false;
+    for (auto g : dspark_attn_graphs_) {
+        if (g != nullptr) { any_live = true; break; }
+    }
+    if (any_live && stream_) {
+        SPARK_CUDA_CHECK(cudaStreamSynchronize(stream_));
+    }
+    for (auto& g : dspark_attn_graphs_) {
+        if (g != nullptr) {
+            cudaGraphExecDestroy(g);
+            g = nullptr;
+        }
+    }
+    std::fill(dspark_attn_warmed_.begin(), dspark_attn_warmed_.end(), 0);
+}
+
 void DeepSeekV41Model::run_dspark_prefill_seed_dev(const __nv_bfloat16* mh_dev,
                                                    int start_pos,
                                                    int seqlen) {
@@ -173,20 +190,24 @@ void DeepSeekV41Model::dspark_prepare_draft_workspace(int32_t last_tok,
     SPARK_CUDA_CHECK(cudaMemcpyAsync(ws.dpos_dev, dpos_h, static_cast<size_t>(ws.B) * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
 
     ws.valid_w = std::min(ws.win, cur_pos + 1);
-    ws.total_k = ws.valid_w + ws.B;
-    if (ws.valid_w == ws.win && fixed_bufs_ok &&
-        dspark_idxs_win_.bytes() >= static_cast<size_t>(ws.B) * ws.total_k * sizeof(int32_t)) {
-        if (!dspark_idxs_win_ready_) {
-            std::vector<int32_t> d_idxs(static_cast<size_t>(ws.B) * ws.total_k);
+    const int fixed_total_k = ws.win + ws.B;
+    if (fixed_bufs_ok &&
+        dspark_idxs_win_.bytes() >= static_cast<size_t>(ws.B) * fixed_total_k * sizeof(int32_t)) {
+        ws.total_k = fixed_total_k;
+        if (dspark_idxs_valid_w_ != ws.valid_w) {
+            std::vector<int32_t> d_idxs(static_cast<size_t>(ws.B) * fixed_total_k, -1);
             for (int s = 0; s < ws.B; ++s) {
-                for (int j = 0; j < ws.win + ws.B; ++j) d_idxs[static_cast<size_t>(s) * ws.total_k + j] = j;
+                int32_t* row = d_idxs.data() + static_cast<size_t>(s) * fixed_total_k;
+                for (int j = 0; j < ws.valid_w; ++j) row[j] = j;
+                for (int j = 0; j < ws.B; ++j) row[ws.win + j] = ws.win + j;
             }
             SPARK_CUDA_CHECK(cudaMemcpyAsync(dspark_idxs_win_.data(), d_idxs.data(),
                                              d_idxs.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
-            dspark_idxs_win_ready_ = true;
+            dspark_idxs_valid_w_ = ws.valid_w;
         }
         ws.d_idxs_dev = dspark_idxs_win_.as<int32_t>();
     } else {
+        ws.total_k = ws.valid_w + ws.B;
         std::vector<int32_t> d_idxs(static_cast<size_t>(ws.B) * ws.total_k);
         for (int s = 0; s < ws.B; ++s) {
             for (int j = 0; j < ws.valid_w; ++j) d_idxs[static_cast<size_t>(s) * ws.total_k + j] = j;
@@ -219,9 +240,15 @@ void DeepSeekV41Model::dspark_assign_draft_buffers(bool fixed_bufs_ok,
             ws.all_mtp_seg_ok = false;
         }
     }
+    if (ws.all_mtp_seg_ok && use_decode_graph_ && !profile_enabled_ &&
+        main_kv_already_seeded && !mtp_window_kv_.empty() &&
+        mtp_window_kv_[0].data() != dspark_captured_kv0_ptr_) {
+        invalidate_dspark_attn_graphs();
+        dspark_captured_kv0_ptr_ = mtp_window_kv_[0].data();
+    }
     ws.can_graph = (ws.all_mtp_seg_ok && use_decode_graph_ && !profile_enabled_ &&
-                    main_kv_already_seeded && ws.valid_w == ws.win &&
-                    !mtp_window_kv_.empty() && mtp_window_kv_[0].data() == dspark_primary_kv0_ptr_ &&
+                    main_kv_already_seeded && ws.total_k == (ws.win + ws.B) &&
+                    !mtp_window_kv_.empty() && mtp_window_kv_[0].data() == dspark_captured_kv0_ptr_ &&
                     static_cast<int>(dspark_attn_graphs_.size()) == cfg_.num_nextn_predict_layers &&
                     static_cast<int>(dspark_ffn_graphs_.size()) == cfg_.num_nextn_predict_layers);
 
@@ -406,12 +433,12 @@ void DeepSeekV41Model::dspark_run_mtp_ffn_stage(int m, DSparkDraftWorkspace& ws)
                                      tw, ti, ws.B, cfg_.dspark_n_routed_experts, mtp_topk,
                                      cfg_.norm_topk_prob, cfg_.routed_scaling_factor, stream_, 1.0f);
 
-            SPARK_CUDA_CHECK(cudaMemsetAsync(ws.y_acc_f32, 0, static_cast<size_t>(ws.B) * ws.D * sizeof(float), stream_));
             kernels::launch_moe_decode_w13_swiglu_mxfp4(
                 ws.x_norm, mtp_expert_descs_[m].as<kernels::ExpertWeightDesc>(),
                 ti, tw, decode_act_buf_.as<__nv_bfloat16>(),
                 mp.exp_start, mp.exp_count, mtp_topk, ws.D, mp.inter_dim,
-                cfg_.swiglu_limit, stream_, ws.B);
+                cfg_.swiglu_limit, stream_, ws.B,
+                (ws.B == 1 && mtp_topk <= 16) ? nullptr : ws.y_acc_f32);
             kernels::launch_moe_decode_w2_reduce_mxfp4(
                 decode_act_buf_.as<__nv_bfloat16>(), mtp_expert_descs_[m].as<kernels::ExpertWeightDesc>(),
                 ti, ws.y_acc_f32, mp.exp_start, mp.exp_count, mtp_topk, ws.D, mp.inter_dim,
@@ -463,10 +490,11 @@ std::vector<int32_t> DeepSeekV41Model::dspark_sample_markov_gpu(int32_t last_tok
                          : scratch_.alloc<__nv_bfloat16>(std::max(1, mr));
 
     const bool use_opt_stop = (conf_threshold < 0.0f) || RuntimeConfig::global().optimal_stop;
+    const bool is_tp_moe = (!layer_moe_part_.empty() && layer_moe_part_[0].is_tp);
     float p_cum = 1.0f;
     float exp_toks = 1.0f;
-    float step_ms = 36.0f;
-    constexpr float kDtMoe = 7.5f;
+    float step_ms = is_tp_moe ? 26.0f : 34.0f;
+    const float dt_moe = is_tp_moe ? 4.3f : 6.8f;
 
     std::vector<int32_t> drafted;
     int32_t prev_id = last_tok;
@@ -485,11 +513,12 @@ std::vector<int32_t> DeepSeekV41Model::dspark_sample_markov_gpu(int32_t last_tok
             has_mke = true;
         }
         const bool has_conf = (conf_proj != nullptr && has_mke);
+        const uint64_t target_seq = ++dspark_step_seq_;
         kernels::launch_dspark_conf_argmax_f32(
             row_local, ws.local_v, ws.hs,
             ws.x_col + static_cast<size_t>(i) * ws.D, mk_e_dev, ws.D, mr,
-            has_conf ? conf_proj : nullptr, dspark_step_dev_, stream_);
-        SPARK_CUDA_CHECK(cudaStreamSynchronize(stream_));
+            has_conf ? conf_proj : nullptr, dspark_step_dev_, stream_, target_seq);
+        detail::wait_c2c_doorbell_u64(&dspark_step_host_->seq, target_seq, stream_);
         const float local_val = dspark_step_host_->best_val;
         int32_t tok = dspark_step_host_->best_idx;
         float clogit = has_conf ? dspark_step_host_->clogit : 0.0f;
@@ -520,9 +549,9 @@ std::vector<int32_t> DeepSeekV41Model::dspark_sample_markov_gpu(int32_t last_tok
         if (out_conf) out_conf->push_back(conf_prob);
         if (use_opt_stop) {
             p_cum *= conf_prob;
-            if (p_cum < (kDtMoe * exp_toks / step_ms)) break;
+            if (p_cum < (dt_moe * exp_toks / step_ms)) break;
             exp_toks += p_cum;
-            step_ms += kDtMoe;
+            step_ms += dt_moe;
         } else if (conf_prob < conf_threshold) {
             break;
         }

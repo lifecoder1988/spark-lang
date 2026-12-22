@@ -415,7 +415,8 @@ void launch_grouped_wo_a_tensor(
             else if (M == 4) run_woa_b(std::integral_constant<int, 4>{}, std::true_type{});
             else if (M == 5) run_woa_b(std::integral_constant<int, 5>{}, std::true_type{});
             else if (M == 6) run_woa_b(std::integral_constant<int, 6>{}, std::true_type{});
-            else run_woa_b(std::integral_constant<int, 8>{}, std::false_type{});
+            else if (M == 7) run_woa_b(std::integral_constant<int, 7>{}, std::true_type{});
+            else run_woa_b(std::integral_constant<int, 8>{}, std::true_type{});
         } else if (aligned16 && M > 8 && (o_lora_rank % 64 == 0) && (group_in_dim % 32 == 0)) {
             detail::launch_mxfp8_grouped_wo_a_tc(
                 o, static_cast<const uint8_t*>(wo_a.data), static_cast<const uint8_t*>(wo_a.scale),

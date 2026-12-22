@@ -21,6 +21,7 @@
 namespace spark {
 
 namespace kernels {
+struct ArgmaxDoorbellOut;
 struct DSparkStepOut;
 struct TopKPair;
 }
@@ -350,6 +351,11 @@ private:
     struct BatchActiveSlot;
     struct BatchSchedulerCtx;
     struct MoeDispatchCtx;
+    struct EngramPrefetchWorker;
+
+    void invalidate_dspark_attn_graphs();
+    std::future<void> submit_engram_task(std::function<void()> fn);
+    void stop_engram_worker();
 
     void init_rope_and_kv_caches();
     void build_moe_expert_table(const std::string& pfx, int total_experts, GpuBuffer& dst_buf,
@@ -367,6 +373,8 @@ private:
                                        const GenerationParams& params, const std::function<void(float*, int)>& logit_processor,
                                        const std::function<bool()>& should_stop, bool already_cancelled,
                                        GenerateCtx& ctx, bool& out_cancelled);
+    std::vector<int32_t> try_copy_draft_suffix_hist(const std::vector<int32_t>& hist, int cur_pos,
+                                                    int32_t next_tok, int max_draft_fit) const;
     std::vector<int32_t> try_copy_draft_suffix(int cur_pos, int32_t next_tok, int max_draft_fit) const;
     void generate_sample_verify_tokens(const std::vector<int32_t>& drafts, std::vector<float>& all_l,
                                        const GenerationParams& params, const std::function<void(float*, int)>& logit_processor,
@@ -603,8 +611,8 @@ private:
     std::vector<uint8_t> dspark_attn_warmed_;
     std::vector<uint8_t> dspark_ffn_warmed_;
     uint8_t dspark_head_warmed_ = 0;
-    const void* dspark_primary_kv0_ptr_ = nullptr;
-    bool dspark_idxs_win_ready_ = false;
+    const void* dspark_captured_kv0_ptr_ = nullptr;
+    int dspark_idxs_valid_w_ = -1;
     GpuBuffer dspark_emb0_;
     GpuBuffer dspark_h_d_;
     GpuBuffer dspark_pre_d_;
@@ -614,6 +622,10 @@ private:
     GpuBuffer dspark_mk_e_;
     kernels::DSparkStepOut* dspark_step_host_ = nullptr;
     kernels::DSparkStepOut* dspark_step_dev_ = nullptr;
+    uint64_t dspark_step_seq_ = 0;
+    kernels::ArgmaxDoorbellOut* argmax_doorbell_host_ = nullptr;
+    kernels::ArgmaxDoorbellOut* argmax_doorbell_dev_ = nullptr;
+    uint64_t argmax_doorbell_seq_ = 0;
 
     int active_kv_source_layer_ = -1;
     GpuBuffer shared_topk_idxs_dev_;
@@ -625,9 +637,10 @@ private:
     // Dedicated buffers for dual-stream Shared Expert overlap with RoCE AllReduce
     GpuBuffer shared_g_buf_, shared_u_buf_, shared_act_buf_;
 
-    // Engram NVMe tables + hasher
+    // Engram NVMe tables + hasher + persistent background prefetch worker
     EngramHasher engram_hasher_;
     std::vector<std::unique_ptr<EngramTableNVMe>> engram_tables_;
+    std::unique_ptr<EngramPrefetchWorker> engram_worker_;
 
     // Reusable activation buffers (zero per-step malloc)
     ScratchArena scratch_;

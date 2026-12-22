@@ -135,6 +135,8 @@ private:
     std::atomic<uint64_t> metrics_generated_tokens_{0};
     std::atomic<uint64_t> metrics_dspark_drafted_{0};
     std::atomic<uint64_t> metrics_dspark_accepted_{0};
+    std::atomic<uint64_t> metrics_copy_drafted_{0};
+    std::atomic<uint64_t> metrics_copy_accepted_{0};
     int listen_fd_ = -1;
     std::mutex conns_mu_;
     std::condition_variable conns_cv_;

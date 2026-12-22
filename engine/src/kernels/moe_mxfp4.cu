@@ -6,9 +6,8 @@ using namespace detail;
 
 namespace {
 
-// Warp-parallel expert slot grouping (32 threads prefetch topk_indices + init e2g[512] in parallel;
-// run ONCE per layer and reused by w2 via reuse_groups=true).
-__global__ void moe_group_slots_kernel(
+// PDL-enabled fused slot grouping + parallel 128-bit y_acc_f32 zeroing (eliminates 43 non-PDL cudaMemsetAsync drains/step!).
+__global__ void moe_group_and_zero_kernel(
     const int32_t* __restrict__ topk_indices,
     int exp_start,
     int n_local_experts,
@@ -18,53 +17,73 @@ __global__ void moe_group_slots_kernel(
     int32_t* __restrict__ out_group_local_e,
     int32_t* __restrict__ out_group_cnt,
     int32_t* __restrict__ out_group_slots,
-    int32_t* __restrict__ out_group_toks) {
+    int32_t* __restrict__ out_group_toks,
+    float* __restrict__ zero_y_acc_f32,
+    size_t zero_elems) {
     __shared__ int16_t e2g[512];
     __shared__ int32_t s_raw[MoeGroupScratch::MAX_SLOTS];
     const int tid = threadIdx.x;
-    const bool use_lut = (n_local_experts <= 512);
-    if (use_lut) {
-        for (int e = tid; e < n_local_experts; e += blockDim.x) e2g[e] = -1;
-    }
-    const bool cache_slots = (n_slots <= MoeGroupScratch::MAX_SLOTS);
-    if (cache_slots) {
-        for (int s = tid; s < n_slots; s += blockDim.x) s_raw[s] = topk_indices[s];
-    }
-    __syncthreads();
-    if (tid != 0) return;
+    pdl_wait_producer();
 
-    int ng = 0;
-    for (int slot = 0; slot < n_slots; ++slot) {
-        int raw_idx = cache_slots ? s_raw[slot] : topk_indices[slot];
-        if (raw_idx < 0) continue;
-        int local_idx = raw_idx - exp_start;
-        if (local_idx < 0 || local_idx >= n_local_experts) continue;
-        int g = -1;
-        if (use_lut) {
-            int cand = e2g[local_idx];
-            if (cand >= 0 && out_group_cnt[cand] < MoeGroupScratch::MAX_G) {
-                g = cand;
-            }
+    if (zero_y_acc_f32 != nullptr && zero_elems > 0) {
+        const size_t gtid = static_cast<size_t>(blockIdx.x) * blockDim.x + tid;
+        const size_t gstride = static_cast<size_t>(gridDim.x) * blockDim.x;
+        if (((reinterpret_cast<uintptr_t>(zero_y_acc_f32) & 15u) == 0u) && ((zero_elems & 3u) == 0u)) {
+            float4* z4 = reinterpret_cast<float4*>(zero_y_acc_f32);
+            const size_t n4 = zero_elems >> 2;
+            const float4 zval = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            for (size_t i = gtid; i < n4; i += gstride) z4[i] = zval;
         } else {
-            for (int k = 0; k < ng; ++k) {
-                if (out_group_local_e[k] == local_idx && out_group_cnt[k] < MoeGroupScratch::MAX_G) {
-                    g = k;
-                    break;
-                }
-            }
+            for (size_t i = gtid; i < zero_elems; i += gstride) zero_y_acc_f32[i] = 0.0f;
         }
-        if (g < 0) {
-            g = ng++;
-            out_group_local_e[g] = local_idx;
-            out_group_cnt[g] = 0;
-            if (use_lut) e2g[local_idx] = static_cast<int16_t>(g);
-        }
-        int pos = out_group_cnt[g];
-        out_group_slots[g * MoeGroupScratch::MAX_G + pos] = slot;
-        out_group_toks[g * MoeGroupScratch::MAX_G + pos] = slot / topk;
-        out_group_cnt[g] = pos + 1;
     }
-    out_n_groups[0] = ng;
+
+    if (blockIdx.x == 0) {
+        const bool use_lut = (n_local_experts <= 512);
+        if (use_lut) {
+            for (int e = tid; e < n_local_experts; e += blockDim.x) e2g[e] = -1;
+        }
+        const bool cache_slots = (n_slots <= MoeGroupScratch::MAX_SLOTS);
+        if (cache_slots) {
+            for (int s = tid; s < n_slots; s += blockDim.x) s_raw[s] = topk_indices[s];
+        }
+        __syncthreads();
+        if (tid == 0) {
+            int ng = 0;
+            for (int slot = 0; slot < n_slots; ++slot) {
+                int raw_idx = cache_slots ? s_raw[slot] : topk_indices[slot];
+                if (raw_idx < 0) continue;
+                int local_idx = raw_idx - exp_start;
+                if (local_idx < 0 || local_idx >= n_local_experts) continue;
+                int g = -1;
+                if (use_lut) {
+                    int cand = e2g[local_idx];
+                    if (cand >= 0 && out_group_cnt[cand] < MoeGroupScratch::MAX_G) {
+                        g = cand;
+                    }
+                } else {
+                    for (int k = 0; k < ng; ++k) {
+                        if (out_group_local_e[k] == local_idx && out_group_cnt[k] < MoeGroupScratch::MAX_G) {
+                            g = k;
+                            break;
+                        }
+                    }
+                }
+                if (g < 0) {
+                    g = ng++;
+                    out_group_local_e[g] = local_idx;
+                    out_group_cnt[g] = 0;
+                    if (use_lut) e2g[local_idx] = static_cast<int16_t>(g);
+                }
+                int pos = out_group_cnt[g];
+                out_group_slots[g * MoeGroupScratch::MAX_G + pos] = slot;
+                out_group_toks[g * MoeGroupScratch::MAX_G + pos] = slot / topk;
+                out_group_cnt[g] = pos + 1;
+            }
+            out_n_groups[0] = ng;
+        }
+    }
+    pdl_trigger_next();
 }
 
 template <int MAX_G>
@@ -348,21 +367,45 @@ __global__ void moe_decode_w2_reduce_mxfp4_kernel(
     pdl_trigger_next();
 }
 
-// Vectorized epilogue: y_out_bf16[i] = bf16(y_acc_f32[i] + shared_out_f32[i]) or in-place y_acc_f32 += shared
+// PDL-enabled vectorized epilogue: y_out_bf16[i] = bf16(y_acc_f32[i] + shared_out_f32[i]) or in-place y_acc_f32 += shared
 __global__ void moe_fuse_shared_epilogue_kernel(
     float* __restrict__ y_acc_f32,
     const float* __restrict__ shared_out_f32,
     __nv_bfloat16* __restrict__ y_out_bf16,
     size_t n) {
-    size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i < n) {
-        float v = y_acc_f32[i] + (shared_out_f32 ? shared_out_f32[i] : 0.0f);
-        if (y_out_bf16) {
-            y_out_bf16[i] = __float2bfloat16_rn(v);
-        } else {
-            y_acc_f32[i] = v;
+    pdl_wait_producer();
+    const bool vec4 = ((n & 3u) == 0u) &&
+                      ((reinterpret_cast<uintptr_t>(y_acc_f32) & 15u) == 0u) &&
+                      (!shared_out_f32 || ((reinterpret_cast<uintptr_t>(shared_out_f32) & 15u) == 0u)) &&
+                      (!y_out_bf16 || ((reinterpret_cast<uintptr_t>(y_out_bf16) & 7u) == 0u));
+    if (vec4) {
+        const size_t i4 = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+        if (i4 < (n >> 2)) {
+            float4 yv = reinterpret_cast<const float4*>(y_acc_f32)[i4];
+            if (shared_out_f32) {
+                const float4 sv = reinterpret_cast<const float4*>(shared_out_f32)[i4];
+                yv.x += sv.x; yv.y += sv.y; yv.z += sv.z; yv.w += sv.w;
+            }
+            if (y_out_bf16) {
+                __nv_bfloat162* dst2 = reinterpret_cast<__nv_bfloat162*>(y_out_bf16) + (i4 << 1);
+                dst2[0] = __float22bfloat162_rn(make_float2(yv.x, yv.y));
+                dst2[1] = __float22bfloat162_rn(make_float2(yv.z, yv.w));
+            } else {
+                reinterpret_cast<float4*>(y_acc_f32)[i4] = yv;
+            }
+        }
+    } else {
+        const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+        if (i < n) {
+            float v = y_acc_f32[i] + (shared_out_f32 ? shared_out_f32[i] : 0.0f);
+            if (y_out_bf16) {
+                y_out_bf16[i] = __float2bfloat16_rn(v);
+            } else {
+                y_acc_f32[i] = v;
+            }
         }
     }
+    pdl_trigger_next();
 }
 
 }  // namespace
@@ -380,8 +423,16 @@ void launch_moe_decode_w13_swiglu_mxfp4(
     int inter_dim,
     float swiglu_limit,
     cudaStream_t stream,
-    int M) {
-    if (M <= 0 || topk <= 0 || n_local_experts <= 0 || hidden_size <= 0 || inter_dim <= 0) return;
+    int M,
+    float* zero_y_acc_f32) {
+    if (M <= 0 || hidden_size <= 0) return;
+    const size_t zero_elems = static_cast<size_t>(M) * static_cast<size_t>(hidden_size);
+    if (topk <= 0 || n_local_experts <= 0 || inter_dim <= 0) {
+        if (zero_y_acc_f32 != nullptr) {
+            SPARK_CUDA_CHECK(cudaMemsetAsync(zero_y_acc_f32, 0, zero_elems * sizeof(float), stream));
+        }
+        return;
+    }
     if ((hidden_size % 32) != 0) {
         throw std::invalid_argument("launch_moe_decode_w13_swiglu_mxfp4: hidden_size must be a multiple of 32");
     }
@@ -393,12 +444,12 @@ void launch_moe_decode_w13_swiglu_mxfp4(
     if (M >= 2 && n_slots <= MoeGroupScratch::MAX_SLOTS) {
         auto& sc = moe_group_scratch(stream);
         sc.ensure(stream);
-        moe_group_slots_kernel<<<1, 32, 0, stream>>>(
+        const int g_blocks = (zero_y_acc_f32 != nullptr) ? 8 : 1;
+        launch_pdl(moe_group_and_zero_kernel, dim3(g_blocks), dim3(256), 0, stream,
             topk_indices, exp_start, n_local_experts, topk, n_slots,
             sc.d_n_groups, sc.d_group_local_e,
             sc.d_group_cnt, sc.d_group_slots,
-            sc.d_group_toks);
-        SPARK_KERNEL_CHECK();
+            sc.d_group_toks, zero_y_acc_f32, zero_elems);
         dim3 grid((inter_dim + 7) / 8, n_slots);
         launch_pdl(moe_grouped_w13_swiglu_mxfp4_kernel<MoeGroupScratch::MAX_G>, grid, dim3(256), 0, stream,
             x, local_experts, sc.d_n_groups, sc.d_group_local_e,
@@ -406,6 +457,9 @@ void launch_moe_decode_w13_swiglu_mxfp4(
             sc.d_group_toks, topk_weights, inter_act_out,
             hidden_size, inter_dim, swiglu_limit);
         return;
+    }
+    if (zero_y_acc_f32 != nullptr) {
+        SPARK_CUDA_CHECK(cudaMemsetAsync(zero_y_acc_f32, 0, zero_elems * sizeof(float), stream));
     }
     dim3 grid((inter_dim + 7) / 8, std::min(n_slots, 65535));
     launch_pdl(moe_decode_w13_swiglu_mxfp4_kernel, grid, dim3(256), 0, stream,
@@ -437,9 +491,8 @@ void launch_moe_decode_w2_reduce_mxfp4(
         if (shared_out_f32 || y_out_bf16) {
             size_t total = static_cast<size_t>(M) * hidden_size;
             int blocks = static_cast<int>((total + 255) / 256);
-            moe_fuse_shared_epilogue_kernel<<<blocks, 256, 0, stream>>>(
+            launch_pdl(moe_fuse_shared_epilogue_kernel, dim3(blocks), dim3(256), 0, stream,
                 y_acc_f32, shared_out_f32, y_out_bf16, total);
-            SPARK_KERNEL_CHECK();
         }
         return;
     }
@@ -475,12 +528,11 @@ void launch_moe_decode_w2_reduce_mxfp4(
         auto& sc = moe_group_scratch(stream);
         sc.ensure(stream);
         if (!reuse_groups) {
-            moe_group_slots_kernel<<<1, 32, 0, stream>>>(
+            launch_pdl(moe_group_and_zero_kernel, dim3(1), dim3(256), 0, stream,
                 topk_indices, exp_start, n_local_experts, topk, n_slots,
                 sc.d_n_groups, sc.d_group_local_e,
                 sc.d_group_cnt, sc.d_group_slots,
-                sc.d_group_toks);
-            SPARK_KERNEL_CHECK();
+                sc.d_group_toks, static_cast<float*>(nullptr), static_cast<size_t>(0));
         }
         const int k_blocks = inter_dim >> 5;
         if (k_blocks <= 24 && (k_blocks % 8 == 0)) {
@@ -514,10 +566,14 @@ void launch_moe_decode_w2_reduce_mxfp4(
             SPARK_CUDA_CHECK(cudaStreamWaitEvent(stream, wait_ev_before_reduce, 0));
         }
         size_t total = static_cast<size_t>(M) * hidden_size;
-        int blocks = static_cast<int>((total + 255) / 256);
-        moe_fuse_shared_epilogue_kernel<<<blocks, 256, 0, stream>>>(
+        const bool vec4 = ((total & 3u) == 0u) &&
+                          ((reinterpret_cast<uintptr_t>(y_acc_f32) & 15u) == 0u) &&
+                          (!shared_out_f32 || ((reinterpret_cast<uintptr_t>(shared_out_f32) & 15u) == 0u)) &&
+                          (!y_out_bf16 || ((reinterpret_cast<uintptr_t>(y_out_bf16) & 7u) == 0u));
+        size_t work = vec4 ? (total >> 2) : total;
+        int blocks = static_cast<int>((work + 255) / 256);
+        launch_pdl(moe_fuse_shared_epilogue_kernel, dim3(blocks), dim3(256), 0, stream,
             y_acc_f32, shared_out_f32, y_out_bf16, total);
-        SPARK_KERNEL_CHECK();
     }
 }
 
