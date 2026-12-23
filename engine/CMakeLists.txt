@@ -160,6 +160,7 @@ add_library(spark_kernels STATIC
     src/kernels/moe_decode_exl3.cu
     src/kernels/moe_decode_exl3_multi.cu
     src/kernels/moe_prefill_tc.cu
+    src/kernels/moe_prefill_mxf4_tc.cu
     src/kernels/moe_prefill_exl3_tc.cu
     src/kernels/moe_mxfp4.cu
     src/kernels/csa2_attn.cu
@@ -185,6 +186,7 @@ add_library(spark_model STATIC
     src/model/model_forward.cpp
     src/model/model_layers.cpp
     src/model/model_attention.cpp
+    src/model/model_attention_batch.cpp
     src/model/model_moe.cpp
     src/model/model_dspark.cpp
     src/model/model_dspark_batch.cpp

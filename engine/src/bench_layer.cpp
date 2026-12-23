@@ -486,6 +486,10 @@ void bench_tp3_bottleneck_roofline() {
             SPARK_CUDA_CHECK(cudaMemsetAsync(y_acc.data(), 0, static_cast<size_t>(M_pf) * D * 4, stream));
             kernels::launch_moe_prefill_mxfp4_tc(x_norm.as<__nv_bfloat16>(), p.d_descs384.as<kernels::ExpertWeightDesc>(), d_id384.as<int32_t>(), d_wt.as<float>(), x2_fp8.as<uint8_t>(), x2_sc.as<uint8_t>(), y_acc.as<float>(), 0, n_full_exp, topk, D, I_local, 10.0f, M_pf, stream);
         });
+        time_tp3_cold(stream, "prefill_mxf4  ", M_pf, n_full_exp * 6.26688, 6, [&](int) {
+            SPARK_CUDA_CHECK(cudaMemsetAsync(y_acc.data(), 0, static_cast<size_t>(M_pf) * D * 4, stream));
+            kernels::launch_moe_prefill_mxf4_tc(x_norm.as<__nv_bfloat16>(), p.d_descs384.as<kernels::ExpertWeightDesc>(), d_id384.as<int32_t>(), d_wt.as<float>(), x2_fp8.as<uint8_t>(), x2_sc.as<uint8_t>(), y_acc.as<float>(), 0, n_full_exp, topk, D, I_local, 10.0f, M_pf, stream);
+        });
     }
 
     kernels::release_stream_scratch(stream);

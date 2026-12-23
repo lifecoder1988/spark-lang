@@ -105,7 +105,9 @@ RuntimeConfig RuntimeConfig::from_env() {
     if (const char* pc_env = std::getenv("SPARK_PREFILL_CHUNK"); pc_env && pc_env[0] != '\0') {
         c.prefill_chunk_explicit = true;
     }
-    c.prefill_chunk          = static_cast<int>(parse_long_env("SPARK_PREFILL_CHUNK", 4096, 64, 8192));
+    c.prefill_chunk          = static_cast<int>(parse_long_env("SPARK_PREFILL_CHUNK", 4096, 64, 32768));
+    c.disable_pyramid_prefill = parse_bool_env("SPARK_DISABLE_PYRAMID_PREFILL", false);
+    c.fp4_tc_prefill          = parse_bool_env("SPARK_FP4_TC_PREFILL", false);
     c.expert_topp            = parse_float_env("SPARK_EXPERT_TOPP", 1.0f, 0.0f, 1.0f, true);
     c.exl3_tc_prefill_min_m  = static_cast<int>(parse_long_env("SPARK_EXL3_TC_PREFILL_MIN_M", 192, 1, 65536));
     c.exl3_dequant_min_m     = static_cast<int>(parse_long_env("SPARK_EXL3_DEQUANT_MIN_M", 4096, 1, 1000000));
@@ -183,6 +185,8 @@ uint64_t RuntimeConfig::cluster_consistency_hash() const {
     fnv1a_val(h, static_cast<uint64_t>(radix_cache_mb));
     fnv1a_val(h, static_cast<uint8_t>(allow_synthetic_engram));
     fnv1a_val(h, static_cast<int32_t>(prefill_chunk));
+    fnv1a_val(h, static_cast<uint8_t>(disable_pyramid_prefill));
+    fnv1a_val(h, static_cast<uint8_t>(fp4_tc_prefill));
     uint32_t topp_bits = 0;
     std::memcpy(&topp_bits, &expert_topp, sizeof(uint32_t));
     fnv1a_val(h, topp_bits);
@@ -212,6 +216,8 @@ std::string RuntimeConfig::summary() const {
         << ", radix_cache=" << (!disable_radix_cache ? std::to_string(radix_cache_mb) + "MiB" : "off")
         << ", engram_cache=" << engram_cache_mb << "MiB"
         << ", prefill_chunk=" << prefill_chunk
+        << ", pyramid_prefill=" << (!disable_pyramid_prefill ? "on" : "off")
+        << ", fp4_tc_prefill=" << (fp4_tc_prefill ? "on" : "off")
         << ", expert_topp=" << expert_topp
         << ", rdma=" << (rdma_fp32 ? "fp32" : "bf16") << "(dual>=" << rdma_dual_kb << "KiB)"
         << ", max_batch=" << max_batch

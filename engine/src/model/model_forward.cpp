@@ -64,6 +64,20 @@ void reserve_vision_scratch_for_chunk(const ModelConfig& cfg,
     if (scratch.capacity() < need_vis) scratch.reserve(need_vis);
 }
 
+int compute_last_full_pyramid_layer(const ModelConfig& cfg) noexcept {
+    int last_full = -1;
+    for (int id : cfg.kv_source_layer_ids) {
+        if (id >= 0 && id < cfg.num_hidden_layers) last_full = std::max(last_full, id);
+    }
+    for (int id : cfg.engram_layer_ids) {
+        if (id >= 0 && id < cfg.num_hidden_layers) last_full = std::max(last_full, id);
+    }
+    if (cfg.candidate_source_layer_id >= 0 && cfg.candidate_source_layer_id < cfg.num_hidden_layers) {
+        last_full = std::max(last_full, cfg.candidate_source_layer_id);
+    }
+    return last_full;
+}
+
 }  // namespace
 
 std::future<void> DeepSeekV41Model::submit_engram_task(std::function<void()> fn) {
@@ -321,7 +335,9 @@ void DeepSeekV41Model::validate_and_record_images(const std::vector<int32_t>& to
 
     active_kv_source_layer_ = -1;
     shared_topk_seqlen_ = 0;
+    shared_topk_sw_k_ = 0;
     shared_topk_comp_k_ = 0;
+    shared_topk_sw_len_ = 0;
     shared_cand_seqlen_ = 0;
     shared_candidates_width_ = 0;
 }
@@ -587,8 +603,11 @@ std::vector<float> DeepSeekV41Model::forward_internal(const std::vector<int32_t>
     const int hc = cfg_.hc_mult;
     const bool capture_main = (capture_main_hidden_dev && has_dspark_ && !cfg_.dspark_target_layer_ids.empty());
     const int n_targets = static_cast<int>(cfg_.dspark_target_layer_ids.size());
+    const int block_pad = radix_cache_ ? radix_cache_->block_tokens() : 4;
+    const int cap_rows = all_logits ? seqlen : std::min(seqlen, std::max(1, cfg_.sliding_window + block_pad));
+    const int cap_start = seqlen - cap_rows;
     if (capture_main) {
-        const size_t need_mh = static_cast<size_t>(seqlen) * n_targets * D * sizeof(__nv_bfloat16);
+        const size_t need_mh = static_cast<size_t>(cap_rows) * n_targets * D * sizeof(__nv_bfloat16);
         if (main_hidden_dev_.bytes() < need_mh) main_hidden_dev_.allocate(need_mh);
     }
 
@@ -604,6 +623,12 @@ std::vector<float> DeepSeekV41Model::forward_internal(const std::vector<int32_t>
                                          cudaMemcpyHostToDevice, stream_));
     }
 
+    const int last_full_layer = compute_last_full_pyramid_layer(cfg_);
+    const int tail_keep = cfg_.sliding_window + std::max(4, block_pad);
+    const bool can_pyramid = (!all_logits && !is_tree_spec_active() &&
+                              !RuntimeConfig::global().disable_pyramid_prefill &&
+                              cfg_.sliding_window > 0 && seqlen > tail_keep &&
+                              last_full_layer < cfg_.num_hidden_layers - 1);
     const bool use_prefill_xnorm_pipe =
         (seqlen > kMaxGraphM || !use_decode_graph_ || profile_enabled_ || active_img_mask_dev != nullptr);
     __nv_bfloat16* shared_x_norm = nullptr;
@@ -619,14 +644,28 @@ std::vector<float> DeepSeekV41Model::forward_internal(const std::vector<int32_t>
             for (int ti = 0; ti < n_targets; ++ti) {
                 if (cfg_.dspark_target_layer_ids[ti] == l) {
                     kernels::launch_hc_mean_capture(
-                        h_buf_.as<__nv_bfloat16>(), main_hidden_dev_.as<__nv_bfloat16>(),
-                        seqlen, D, hc, n_targets, ti, stream_);
+                        h_buf_.as<__nv_bfloat16>() + static_cast<size_t>(cap_start) * hc * D,
+                        main_hidden_dev_.as<__nv_bfloat16>(),
+                        cap_rows, D, hc, n_targets, ti, stream_);
                 }
             }
         }
-        run_layer(l, h_buf_.as<__nv_bfloat16>(), pre_mix_buf_.as<float>(), seqlen, start_pos, token_history_,
-                  engram_prefetch.empty() ? nullptr : &engram_prefetch, active_img_mask_dev,
-                  shared_x_norm, use_prefill_xnorm_pipe ? &x_norm_ready : nullptr, layer_base_mark);
+        int sub_seqlen = seqlen;
+        if (can_pyramid && l > last_full_layer) {
+            const int64_t cone = static_cast<int64_t>(tail_keep) +
+                                 static_cast<int64_t>(cfg_.num_hidden_layers - 1 - l) *
+                                 static_cast<int64_t>(std::max(1, cfg_.sliding_window - 1));
+            if (cone < seqlen) sub_seqlen = static_cast<int>(cone);
+        }
+        const int row_off = seqlen - sub_seqlen;
+        run_layer(l,
+                  h_buf_.as<__nv_bfloat16>() + static_cast<size_t>(row_off) * hc * D,
+                  pre_mix_buf_.as<float>() + static_cast<size_t>(row_off) * hc,
+                  sub_seqlen, start_pos + row_off, token_history_,
+                  engram_prefetch.empty() ? nullptr : &engram_prefetch,
+                  active_img_mask_dev ? (active_img_mask_dev + row_off) : nullptr,
+                  shared_x_norm ? (shared_x_norm + static_cast<size_t>(row_off) * D) : nullptr,
+                  use_prefill_xnorm_pipe ? &x_norm_ready : nullptr, layer_base_mark, row_off);
     }
 
     return run_forward_lm_head(seqlen, all_logits, v_start, out_greedy_ids, gpu_topk, out_topk_pairs);

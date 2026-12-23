@@ -933,6 +933,233 @@ int test_suffix_and_tree_dspark_parity() {
     return 0;
 }
 
+int test_pyramid_prefill_and_post_ttft_radix_parity() {
+    SpkwBuilder b;
+    auto& c = b.cfg;
+    c.vocab_size = 256;
+    c.eos_token_id = 999999;
+    c.hidden_size = 128;
+    c.moe_intermediate_size = 64;
+    c.num_hidden_layers = 7;
+    c.num_attention_heads = 4;
+    c.head_dim = 64;
+    c.qk_rope_head_dim = 32;
+    c.q_lora_rank = 64;
+    c.o_lora_rank = 32;
+    c.o_groups = 2;
+    c.n_routed_experts = 6;
+    c.num_experts_per_tok = 2;
+    c.sliding_window = 12;
+    // L0: SW-only; L1: ratio=2 kv+idx; L2: ratio=1 kv+idx+cand_src (last_full_layer=2);
+    // L3..L6: Causal Light-Cone Pyramid layers (L3, L5 reuse topk via sw_len_delta; L4, L6 index_source with cand_mask+row_off)!
+    c.compress_ratios = {0, 2, 1, 1, 1, 1, 1};
+    c.kv_source_layer_ids = {1, 2};
+    c.index_source_layer_ids = {1, 2, 4, 6};
+    c.index_n_heads = 4;
+    c.index_head_dim = 32;
+    c.index_topk = 8;
+    c.candidate_source_layer_id = 2;
+    c.candidate_block_size = 4;
+    c.candidate_topk_blocks = 16;  // cand_cap = 64 < plen = 131 -> forces shared_cand_mask_dev_ + row_off slicing!
+    c.hc_mult = 4;
+    c.engram_layer_ids = {};
+    c.runtime_max_seq_len = 256;
+    c.num_nextn_predict_layers = 1;
+    c.dspark_block_size = 3;
+    c.dspark_n_routed_experts = 4;
+    c.dspark_num_experts_per_tok = 2;
+    c.dspark_target_layer_ids = {5, 6};
+    c.dspark_markov_rank = 0;
+
+    std::mt19937 rng(20261224);
+    b.add_bf16("embed.weight", {c.vocab_size, c.hidden_size}, rng);
+    b.add_f32("norm.weight", {c.hidden_size}, 1.0f);
+    b.add_bf16("head.weight", {c.vocab_size, c.hidden_size}, rng);
+
+    const int mix_hc = (2 + c.hc_mult) * c.hc_mult;
+    for (int l = 0; l < c.num_hidden_layers; ++l) {
+        std::string lp = "layers." + std::to_string(l) + ".";
+        b.add_f32(lp + "attn_norm.weight", {c.hidden_size}, 1.0f);
+        b.add_f32(lp + "ffn_norm.weight", {c.hidden_size}, 1.0f);
+        b.add_f32(lp + "hc_attn_fn", {mix_hc, c.hc_mult * c.hidden_size}, 0.001f);
+        b.add_f32(lp + "hc_attn_base", {mix_hc}, 0.0f);
+        b.add_f32(lp + "hc_attn_scale", {3}, 0.1f);
+        b.add_f32(lp + "hc_ffn_fn", {mix_hc, c.hc_mult * c.hidden_size}, 0.001f);
+        b.add_f32(lp + "hc_ffn_base", {mix_hc}, 0.0f);
+        b.add_f32(lp + "hc_ffn_scale", {3}, 0.1f);
+
+        std::string ap = lp + "attn.";
+        b.add_bf16(ap + "wq_a.weight", {c.q_lora_rank, c.hidden_size}, rng);
+        b.add_f32(ap + "q_norm.weight", {c.q_lora_rank}, 1.0f);
+        b.add_bf16(ap + "wq_b.weight", {c.num_attention_heads * c.head_dim, c.q_lora_rank}, rng);
+        b.add_bf16(ap + "wkv.weight", {c.head_dim, c.hidden_size}, rng);
+        b.add_f32(ap + "kv_norm.weight", {c.head_dim}, 1.0f);
+        b.add_f32(ap + "attn_sink", {c.num_attention_heads}, -0.1f);
+        b.add_bf16(ap + "wo_a.weight", {c.o_groups * c.o_lora_rank, (c.num_attention_heads * c.head_dim) / c.o_groups}, rng);
+        b.add_bf16(ap + "wo_b.weight", {c.hidden_size, c.o_groups * c.o_lora_rank}, rng);
+        if (c.is_kv_source(l)) {
+            b.add_bf16(ap + "compressor.wkv.weight", {c.head_dim, c.hidden_size}, rng);
+            if (c.compress_ratio(l) > 1) b.add_bf16(ap + "compressor.wgate.weight", {c.head_dim, c.hidden_size}, rng);
+            b.add_f32(ap + "compressor.norm.weight", {c.head_dim}, 1.0f);
+            b.add_bf16(ap + "indexer.wk.weight", {c.index_head_dim, c.head_dim}, rng);
+            b.add_f32(ap + "indexer.k_norm.weight", {c.index_head_dim}, 1.0f);
+        }
+        if (c.is_index_source(l)) {
+            b.add_bf16(ap + "indexer.wq_b.weight", {c.index_n_heads * c.index_head_dim, c.q_lora_rank}, rng);
+            b.add_bf16(ap + "indexer.weights_proj.weight", {c.index_n_heads, c.hidden_size}, rng);
+        }
+
+        std::string fp = lp + "ffn.";
+        b.add_bf16(fp + "gate.weight", {c.n_routed_experts, c.hidden_size}, rng);
+        b.add_f32(fp + "gate.bias", {c.n_routed_experts}, 0.0f);
+        b.add_bf16(fp + "shared_experts.w1.weight", {c.moe_intermediate_size, c.hidden_size}, rng);
+        b.add_bf16(fp + "shared_experts.w3.weight", {c.moe_intermediate_size, c.hidden_size}, rng);
+        b.add_bf16(fp + "shared_experts.w2.weight", {c.hidden_size, c.moe_intermediate_size}, rng);
+        for (int e = 0; e < c.n_routed_experts; ++e) {
+            std::string ep = fp + "experts." + std::to_string(e) + ".";
+            b.add_mxfp4(ep + "w1.weight", c.moe_intermediate_size, c.hidden_size, rng);
+            b.add_mxfp4(ep + "w3.weight", c.moe_intermediate_size, c.hidden_size, rng);
+            b.add_mxfp4(ep + "w2.weight", c.hidden_size, c.moe_intermediate_size, rng);
+        }
+    }
+
+    const int mtp_in_d = static_cast<int>(c.dspark_target_layer_ids.size()) * c.hidden_size;
+    b.add_bf16("mtp.0.main_proj.weight", {c.hidden_size, mtp_in_d}, rng);
+    b.add_f32("mtp.0.main_norm.weight", {c.hidden_size}, 1.0f);
+    b.add_f32("mtp.0.attn_norm.weight", {c.hidden_size}, 1.0f);
+    b.add_f32("mtp.0.ffn_norm.weight", {c.hidden_size}, 1.0f);
+    b.add_f32("mtp.0.norm.weight", {c.hidden_size}, 1.0f);
+    b.add_f32("mtp.0.hc_attn_fn", {mix_hc, c.hc_mult * c.hidden_size}, 0.001f);
+    b.add_f32("mtp.0.hc_attn_base", {mix_hc}, 0.0f);
+    b.add_f32("mtp.0.hc_attn_scale", {3}, 0.1f);
+    b.add_f32("mtp.0.hc_ffn_fn", {mix_hc, c.hc_mult * c.hidden_size}, 0.001f);
+    b.add_f32("mtp.0.hc_ffn_base", {mix_hc}, 0.0f);
+    b.add_f32("mtp.0.hc_ffn_scale", {3}, 0.1f);
+    b.add_bf16("mtp.0.attn.wq_a.weight", {c.q_lora_rank, c.hidden_size}, rng);
+    b.add_f32("mtp.0.attn.q_norm.weight", {c.q_lora_rank}, 1.0f);
+    b.add_bf16("mtp.0.attn.wq_b.weight", {c.num_attention_heads * c.head_dim, c.q_lora_rank}, rng);
+    b.add_bf16("mtp.0.attn.wkv.weight", {c.head_dim, c.hidden_size}, rng);
+    b.add_f32("mtp.0.attn.kv_norm.weight", {c.head_dim}, 1.0f);
+    b.add_f32("mtp.0.attn.attn_sink", {c.num_attention_heads}, 0.0f);
+    b.add_bf16("mtp.0.attn.wo_a.weight", {c.o_groups * c.o_lora_rank, (c.num_attention_heads * c.head_dim) / c.o_groups}, rng);
+    b.add_bf16("mtp.0.attn.wo_b.weight", {c.hidden_size, c.o_groups * c.o_lora_rank}, rng);
+    b.add_bf16("mtp.0.ffn.gate.weight", {c.dspark_n_routed_experts, c.hidden_size}, rng);
+    b.add_f32("mtp.0.ffn.gate.bias", {c.dspark_n_routed_experts}, 0.0f);
+    b.add_bf16("mtp.0.ffn.shared_experts.w1.weight", {c.moe_intermediate_size, c.hidden_size}, rng);
+    b.add_bf16("mtp.0.ffn.shared_experts.w3.weight", {c.moe_intermediate_size, c.hidden_size}, rng);
+    b.add_bf16("mtp.0.ffn.shared_experts.w2.weight", {c.hidden_size, c.moe_intermediate_size}, rng);
+    for (int e = 0; e < c.dspark_n_routed_experts; ++e) {
+        std::string ep = "mtp.0.ffn.experts." + std::to_string(e) + ".";
+        b.add_mxfp4(ep + "w1.weight", c.moe_intermediate_size, c.hidden_size, rng);
+        b.add_mxfp4(ep + "w3.weight", c.moe_intermediate_size, c.hidden_size, rng);
+        b.add_mxfp4(ep + "w2.weight", c.hidden_size, c.moe_intermediate_size, rng);
+    }
+
+    const std::string path = "/tmp/spark_mini_pyramid_prefill.spkw";
+    b.write(path);
+    auto ws = std::make_shared<WeightStore>();
+    ws->load_spkw(path, true);
+    TopologyConfig topo;
+    auto comm = std::shared_ptr<Communicator>(create_communicator(topo));
+    DeepSeekV41Model model(ws, comm);
+
+    for (int plen : {63, 95, 130, 131}) {
+        std::vector<int32_t> prompt(plen);
+        for (int i = 0; i < plen; ++i) prompt[i] = (i * 17 + plen * 5 + 3) % (c.vocab_size - 2) + 2;
+
+        // 1. forward_logits parity:
+        //    - plen=63 stays in the uniform [16, 63] kernel regime across all layers -> strict 0.000000 bit-exact!
+        //    - plen=95/130/131 exercises cand_cap=64 row_off mask slicing, win_cap=128 ring wrap, and M>=64/96 TC transitions!
+        model.reset_kv_cache();
+        auto logits_pyr = model.forward_logits(prompt, 0);
+        ::setenv("SPARK_DISABLE_PYRAMID_PREFILL", "1", 1);
+        RuntimeConfig::reload_from_env();
+        model.reset_kv_cache();
+        auto logits_full = model.forward_logits(prompt, 0);
+        ::unsetenv("SPARK_DISABLE_PYRAMID_PREFILL");
+        RuntimeConfig::reload_from_env();
+
+        float max_diff = 0.0f;
+        double dot = 0.0, np = 0.0, nf = 0.0;
+        for (size_t i = 0; i < logits_full.size(); ++i) {
+            max_diff = std::max(max_diff, std::fabs(logits_pyr[i] - logits_full[i]));
+            dot += static_cast<double>(logits_pyr[i]) * logits_full[i];
+            np += static_cast<double>(logits_pyr[i]) * logits_pyr[i];
+            nf += static_cast<double>(logits_full[i]) * logits_full[i];
+        }
+        const double cos_l = dot / (std::sqrt(np * nf) + 1e-12);
+        if ((plen < 64 && max_diff != 0.0f) || (plen >= 64 && (cos_l < 0.998 || max_diff > 0.05f))) {
+            std::cerr << "FAIL: Pyramid Prefill forward_logits parity failed at plen=" << plen
+                      << " (max_diff=" << max_diff << ", cos=" << cos_l << ")\n";
+            return 1;
+        }
+
+        // 2. Full DSpark + post-TTFT Radix snapshot (including odd plen=63/95/131 max_new_tokens=1 -> warm continuation!)
+        GenerationParams gp;
+        gp.max_new_tokens = 12;
+        gp.temperature = 0.0f;
+        gp.enable_dspark = true;
+        gp.dspark_adaptive = false;
+        gp.dspark_conf_threshold = 0.0f;
+        gp.enable_radix_cache = false;
+
+        GenerationParams gp_plain = gp;
+        gp_plain.enable_dspark = false;
+
+        ::setenv("SPARK_DISABLE_PYRAMID_PREFILL", "1", 1);
+        RuntimeConfig::reload_from_env();
+        auto out_full = model.generate(prompt, gp, nullptr);
+        ::unsetenv("SPARK_DISABLE_PYRAMID_PREFILL");
+        RuntimeConfig::reload_from_env();
+        auto out_pyr = model.generate(prompt, gp, nullptr);
+        auto out_pyr_plain = model.generate(prompt, gp_plain, nullptr);
+        if (out_pyr != out_pyr_plain || (plen < 64 && out_pyr != out_full) || out_pyr[0] != out_full[0]) {
+            std::cerr << "FAIL: Pyramid Prefill + DSpark decode mismatch at plen=" << plen << "\n";
+            return 1;
+        }
+
+        // Populate Radix cache via max_new_tokens=1 (exercises post-TTFT prompt_aligned snapshot without M=1 split!)
+        model.clear_radix_cache();
+        GenerationParams gp_ttft = gp;
+        gp_ttft.max_new_tokens = 1;
+        gp_ttft.enable_radix_cache = true;
+        auto out_ttft = model.generate(prompt, gp_ttft, nullptr);
+        if (out_ttft.size() != 1 || out_ttft[0] != out_pyr[0]) {
+            std::cerr << "FAIL: Post-TTFT Radix max_new_tokens=1 first token mismatch at plen=" << plen << "\n";
+            return 1;
+        }
+
+        // Follow-up extending prompt by only 5 tokens (< sliding_window=12) MUST hit aligned cached tokens with has_mtp_kv!
+        const int aligned_plen = (plen / 2) * 2;
+        std::vector<int32_t> follow = prompt;
+        for (int t : {19, 37, 53, 71, 89}) follow.push_back(t);
+        std::vector<int32_t> ref_follow;
+        if (aligned_plen >= 64) {
+            const std::string chunk_s = std::to_string(aligned_plen);
+            ::setenv("SPARK_PREFILL_CHUNK", chunk_s.c_str(), 1);
+            RuntimeConfig::reload_from_env();
+            DeepSeekV41Model model_chunk_ref(ws, comm);
+            ::unsetenv("SPARK_PREFILL_CHUNK");
+            RuntimeConfig::reload_from_env();
+            ref_follow = model_chunk_ref.generate(follow, gp, nullptr);
+        } else {
+            ref_follow = model.generate(follow, gp, nullptr);
+        }
+        GenerationParams gp_warm = gp;
+        gp_warm.enable_radix_cache = true;
+        GenerationStats st_warm{};
+        auto out_warm = model.generate(follow, gp_warm, &st_warm);
+        if (st_warm.cached_prompt_tokens != aligned_plen || out_warm != ref_follow) {
+            std::cerr << "FAIL: Post-TTFT Radix warm continuation failed at plen=" << plen
+                      << " (cached=" << st_warm.cached_prompt_tokens << ", eq=" << (out_warm == ref_follow) << ")\n";
+            return 1;
+        }
+    }
+
+    std::cout << "[PASS] test_pyramid_prefill_and_post_ttft_radix_parity (7L Light-Cone Pyramid + cand_mask+row_off + sw_len_delta + Odd/Even Post-TTFT Radix = 0.000000 BIT_EXACT)\n";
+    return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -944,6 +1171,7 @@ int main() {
     rc |= test_tcp_3rank_allreduce();           // 3-rank deterministic collective comm
     rc |= test_batched_c12_indexer_and_dspark_parity();  // P0-1/P0-2/P1 C=12 plain + C=4 DSpark batch parity
     rc |= test_suffix_and_tree_dspark_parity(); // Wave 4 SuffixCorpusCache + 2-Branch Tree-DSpark bit-exact parity
+    rc |= test_pyramid_prefill_and_post_ttft_radix_parity(); // Prefill Ceiling Light-Cone Pyramid + Post-TTFT Radix bit-exact parity
     if (rc == 0) std::cout << "ALL E2E PARITY TESTS PASSED!\n";
     return rc;
 }

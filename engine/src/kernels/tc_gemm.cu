@@ -706,7 +706,7 @@ void launch_mxfp8_tc_impl(const __nv_bfloat16* x, const uint8_t* wd, const uint8
     }
     uint8_t* act_fp8 = nullptr;
     uint8_t* act_sc = nullptr;
-    if (M > 64 && (K % 64 == 0) && N >= 256 && ((M + 63) / 64 <= 65535) &&
+    if (M > 64 && (K % 64 == 0) && N >= 128 && ((M + 63) / 64 <= 65535) &&
         g_mxfp8_act_scratch.acquire(static_cast<size_t>(M) * K, stream, act_fp8, act_sc)) {
         int qblks = static_cast<int>(((static_cast<int64_t>(M) * (K >> 5)) + 63) / 64);
         quant_bf16_to_mxfp8_row32_kernel<<<qblks, 256, 0, stream>>>(x, act_fp8, act_sc, M, K);

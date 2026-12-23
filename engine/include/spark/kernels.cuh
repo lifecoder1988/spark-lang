@@ -433,6 +433,24 @@ bool launch_moe_prefill_mxfp4_tc(
     const uint8_t* prequant_x_fp8 = nullptr,
     const uint8_t* prequant_x_sc = nullptr);
 
+// Opt-in GB10 native 446.8 TFLOPS mxf4.m16n8k64 (FP4 x FP4) grouped MoE Prefill (SPARK_FP4_TC_PREFILL=1).
+bool launch_moe_prefill_mxf4_tc(
+    const __nv_bfloat16* x,
+    const ExpertWeightDesc* local_experts,
+    const int32_t* topk_indices,
+    const float* topk_weights,
+    uint8_t* x2_fp4_buf,
+    uint8_t* x2_sc_buf,
+    float* y_acc_f32,
+    int exp_start,
+    int n_local_experts,
+    int topk,
+    int hidden_size,
+    int inter_dim,
+    float swiglu_limit,
+    int M,
+    cudaStream_t stream);
+
 void launch_moe_decode_w13_swiglu(
     const __nv_bfloat16* x,                  // [M, hidden_size]
     const ExpertWeightDesc* local_experts,   // [n_local_experts] on device
@@ -449,10 +467,7 @@ void launch_moe_decode_w13_swiglu(
     int M,
     int uniform_bpw_x100 = 0);
 
-// Zero-host-sync GPU-driven Batched/Decode (M = 1..32) MoE Stage 2:
-// Runs w2 for all active local experts in parallel and reduces into y_acc_f32[M, hidden_size]!
-// Concurrent 3-stream fork-join EXL3 MoE (s1, g2, g4 each run w13->w2 simultaneously,
-// eliminating 4 of 6 serial GPU pipeline drains & tail-wave stalls per layer; CUDA Graph safe!).
+// Concurrent 3-stream fork-join EXL3 MoE (s1, g2, g4 run w13->w2 simultaneously; CUDA Graph safe).
 bool launch_moe_decode_exl3_paired(
     const __nv_bfloat16* x,
     const ExpertWeightDesc* local_experts,
@@ -630,13 +645,7 @@ void launch_pack_fp4_kv(
     int head_dim,
     cudaStream_t stream);
 
-// Sparse Multi-Head Attention with online softmax + learnable attn_sink bias.
-// Supports both BF16 sliding-window KV cache and compact FP4 compressed KV cache!
-// q: [seqlen, n_heads, head_dim]
-// sw_kv: [sw_len, head_dim] (BF16)
-// comp_kv_fp4: [comp_len, head_dim/2] (optional, nullptr if compress_ratio==0)
-// comp_kv_scale: [comp_len, head_dim/16] (E4M3 raw, optional)
-// topk_idxs: [seqlen, total_topk] int32; [0..sw_len-1] indexes sw_kv, [sw_len..] indexes comp_kv, -1 = masked.
+// Sparse Multi-Head Attention with online softmax + learnable attn_sink bias (BF16 SW + FP4 compressed KV).
 void launch_csa2_sparse_attn(
     const __nv_bfloat16* q,
     const __nv_bfloat16* sw_kv,
@@ -699,7 +708,8 @@ void launch_csa2_gpu_topk_merge(
     int ratio,
     int mode,
     cudaStream_t stream,
-    int sw_hist_len = -1);
+    int sw_hist_len = -1,
+    int sw_len_delta = 0);
 
 // Tree-DSpark 2-branch causal Top-K merge (Trunk+BranchA in [0..len_a-1], divergent BranchB in [len_a..total_seqlen-1]).
 void launch_csa2_tree_2branch_topk_merge(

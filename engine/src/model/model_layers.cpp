@@ -494,21 +494,11 @@ void DeepSeekV41Model::run_layer_engram(int layer_id,
     if (wkv_sharded && comm_->world_size() > 1) {
         if (use_bf16_rdma_) {
             kernels::launch_linear(eng_in, wkv_t, eng_kv, seqlen, out_dim, in_dim, false, stream_);
-            constexpr int kArChunkRows = 160;
-            for (int r0 = 0; r0 < seqlen; r0 += kArChunkRows) {
-                const int nr = std::min(kArChunkRows, seqlen - r0);
-                comm_->all_reduce_sum_bf16(reinterpret_cast<uint16_t*>(eng_kv) + static_cast<size_t>(r0) * out_dim,
-                                           static_cast<size_t>(nr) * out_dim, stream_);
-            }
+            comm_->all_reduce_sum_bf16(reinterpret_cast<uint16_t*>(eng_kv), static_cast<size_t>(seqlen) * out_dim, stream_);
         } else {
             auto* eng_kv_f32 = scratch_.alloc<float>(static_cast<size_t>(seqlen) * out_dim);
             kernels::launch_linear_f32_out(eng_in, wkv_t, eng_kv_f32, seqlen, out_dim, in_dim, false, stream_);
-            constexpr int kArChunkRows = 64;
-            for (int r0 = 0; r0 < seqlen; r0 += kArChunkRows) {
-                const int nr = std::min(kArChunkRows, seqlen - r0);
-                comm_->all_reduce_sum_f32(eng_kv_f32 + static_cast<size_t>(r0) * out_dim,
-                                          static_cast<size_t>(nr) * out_dim, stream_);
-            }
+            comm_->all_reduce_sum_f32(eng_kv_f32, static_cast<size_t>(seqlen) * out_dim, stream_);
             kernels::launch_copy_f32_to_bf16(eng_kv, eng_kv_f32, static_cast<size_t>(seqlen) * out_dim, stream_);
         }
     } else {
@@ -534,7 +524,8 @@ void DeepSeekV41Model::run_layer(int layer_id,
                                  const uint8_t* image_mask_dev,
                                  __nv_bfloat16* shared_x_norm_buf,
                                  bool* inout_x_norm_ready,
-                                 size_t scratch_base_mark) {
+                                 size_t scratch_base_mark,
+                                 int row_off) {
     if (shared_x_norm_buf != nullptr) scratch_.restore(scratch_base_mark);
     else scratch_.reset();
     const bool precomputed_attn_xnorm = (shared_x_norm_buf != nullptr && inout_x_norm_ready != nullptr && *inout_x_norm_ready);
@@ -578,7 +569,7 @@ void DeepSeekV41Model::run_layer(int layer_id,
     }
     detail::record_profile_span(profile_enabled_, stream_, prof_.mhc_ms, tpl);
     const size_t attn_mark = scratch_.mark();
-    run_attention(layer_id, x_norm, sub_out, seqlen, start_pos);
+    run_attention(layer_id, x_norm, sub_out, seqlen, start_pos, false, nullptr, false, nullptr, row_off);
     scratch_.restore(attn_mark);
     if (profile_enabled_) tpl = std::chrono::steady_clock::now();
 

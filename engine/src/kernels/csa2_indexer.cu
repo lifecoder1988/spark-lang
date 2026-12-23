@@ -333,23 +333,31 @@ static __device__ __forceinline__ void csa2_radix_select_kth_u32(
     KeyFn&& get_key,
     uint32_t& out_thresh,
     int& out_rem_ties) {
+    const int lane = tid & 31;
     uint32_t prefix = 0u;
     int rem_k = k_keep;
     bool underfull = false;
     for (int pass = 0; pass < 4; ++pass) {
         const int shift = (3 - pass) * 8;
+        const uint32_t mask = (pass == 0) ? 0u : (0xFFFFFFFFu << (shift + 8));
         s_hist[tid] = 0;
         __syncthreads();
-        if (pass == 0) {
-            for (int i = tid; i < limit; i += 256) {
-                if (is_valid(i)) atomicAdd(&s_hist[get_key(i) >> 24], 1);
+        for (int i0 = 0; i0 < limit; i0 += 256) {
+            const int i = i0 + tid;
+            bool active = false;
+            uint32_t b = 0u;
+            if (i < limit && is_valid(i)) {
+                const uint32_t u = get_key(i);
+                if (pass == 0 || (u & mask) == prefix) {
+                    active = true;
+                    b = (u >> shift) & 0xFFu;
+                }
             }
-        } else {
-            const uint32_t mask = 0xFFFFFFFFu << (shift + 8);
-            for (int i = tid; i < limit; i += 256) {
-                if (is_valid(i)) {
-                    const uint32_t u = get_key(i);
-                    if ((u & mask) == prefix) atomicAdd(&s_hist[(u >> shift) & 0xFFu], 1);
+            const uint32_t act_mask = __ballot_sync(0xFFFFFFFFu, active);
+            if (active) {
+                const uint32_t peer_mask = __match_any_sync(act_mask, b);
+                if (lane == (__ffs(peer_mask) - 1)) {
+                    atomicAdd(&s_hist[b], __popc(peer_mask));
                 }
             }
         }
@@ -482,7 +490,8 @@ static __device__ __forceinline__ void csa2_topk_merge_body(
     int comp_topk,
     int ratio,
     int mode,
-    int sw_hist_len) {
+    int sw_hist_len,
+    int sw_len_delta = 0) {
     int tid = threadIdx.x;
 
     int cur_pos = start_pos + s;
@@ -508,7 +517,17 @@ static __device__ __forceinline__ void csa2_topk_merge_body(
         }
     }
 
-    if (comp_topk <= 0 || mode == 1) return;
+    if (comp_topk <= 0) return;
+    if (mode == 1) {
+        if (sw_len_delta != 0) {
+            int32_t* cdst = dst + sw_topk;
+            for (int j = tid; j < comp_topk; j += 256) {
+                int32_t v = cdst[j];
+                if (v >= 0) cdst[j] = v + sw_len_delta;
+            }
+        }
+        return;
+    }
 
     int reach = (ratio > 0) ? min((cur_pos + 1) / ratio, comp_len) : 0;
     int32_t* cdst = dst + sw_topk;
@@ -610,13 +629,15 @@ __global__ void csa2_gpu_topk_merge_kernel(
     int comp_topk,
     int ratio,
     int mode,
-    int sw_hist_len) {
+    int sw_hist_len,
+    int sw_len_delta) {
     const int s = blockIdx.x;
     const int total_topk = sw_topk + comp_topk;
     const float* sc_row = scores ? (scores + static_cast<size_t>(s) * comp_len) : nullptr;
     const uint8_t* cm_row = cand_mask ? (cand_mask + static_cast<size_t>(s) * comp_len) : nullptr;
     csa2_topk_merge_body(sc_row, cm_row, out_idxs + static_cast<size_t>(s) * total_topk,
-                         s, start_pos, win, sw_len, sw_topk, comp_len, comp_topk, ratio, mode, sw_hist_len);
+                         s, start_pos, win, sw_len, sw_topk, comp_len, comp_topk, ratio,
+                         mode, sw_hist_len, sw_len_delta);
 }
 
 __global__ void csa2_batched_topk_merge_kernel(
@@ -845,10 +866,12 @@ void launch_csa2_gpu_topk_merge(
     int ratio,
     int mode,
     cudaStream_t stream,
-    int sw_hist_len) {
+    int sw_hist_len,
+    int sw_len_delta) {
     if (seqlen <= 0) return;
     csa2_gpu_topk_merge_kernel<<<seqlen, 256, 0, stream>>>(
-        scores, cand_mask, out_idxs, start_pos, win, sw_len, sw_topk, comp_len, comp_topk, ratio, mode, sw_hist_len);
+        scores, cand_mask, out_idxs, start_pos, win, sw_len, sw_topk, comp_len, comp_topk,
+        ratio, mode, sw_hist_len, sw_len_delta);
     SPARK_KERNEL_CHECK();
 }
 

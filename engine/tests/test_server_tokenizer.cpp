@@ -736,15 +736,17 @@ int test_runtime_config() {
         std::cerr << "FAIL: rdma_fp32 change did not change cluster_consistency_hash\n";
         return 1;
     }
-    // Valid 8192 prefill chunk must succeed; > 8192 must throw std::invalid_argument
-    ::setenv("SPARK_PREFILL_CHUNK", "8192", 1);
-    RuntimeConfig c8k = RuntimeConfig::from_env();
+    // Valid 16384 & 32768 prefill chunk must succeed; > 32768 must throw std::invalid_argument
+    ::setenv("SPARK_PREFILL_CHUNK", "16384", 1);
+    RuntimeConfig c16k = RuntimeConfig::from_env();
+    ::setenv("SPARK_PREFILL_CHUNK", "32768", 1);
+    RuntimeConfig c32k = RuntimeConfig::from_env();
     ::unsetenv("SPARK_PREFILL_CHUNK");
-    if (c8k.prefill_chunk != 8192) {
-        std::cerr << "FAIL: SPARK_PREFILL_CHUNK=8192 was not accepted\n";
+    if (c16k.prefill_chunk != 16384 || c32k.prefill_chunk != 32768) {
+        std::cerr << "FAIL: SPARK_PREFILL_CHUNK=16384/32768 was not accepted\n";
         return 1;
     }
-    ::setenv("SPARK_PREFILL_CHUNK", "8193", 1);
+    ::setenv("SPARK_PREFILL_CHUNK", "32769", 1);
     bool caught_hi = false;
     try {
         (void)RuntimeConfig::from_env();
@@ -753,7 +755,21 @@ int test_runtime_config() {
     }
     ::unsetenv("SPARK_PREFILL_CHUNK");
     if (!caught_hi) {
-        std::cerr << "FAIL: SPARK_PREFILL_CHUNK=8193 above 8192 cap was not rejected\n";
+        std::cerr << "FAIL: SPARK_PREFILL_CHUNK=32769 above 32768 cap was not rejected\n";
+        return 1;
+    }
+    // Prefill pyramid & FP4 TC toggles must parse and perturb cluster_consistency_hash
+    RuntimeConfig c_base = RuntimeConfig::from_env();
+    ::setenv("SPARK_DISABLE_PYRAMID_PREFILL", "1", 1);
+    RuntimeConfig c_nopyr = RuntimeConfig::from_env();
+    ::unsetenv("SPARK_DISABLE_PYRAMID_PREFILL");
+    ::setenv("SPARK_FP4_TC_PREFILL", "1", 1);
+    RuntimeConfig c_fp4 = RuntimeConfig::from_env();
+    ::unsetenv("SPARK_FP4_TC_PREFILL");
+    if (!c_nopyr.disable_pyramid_prefill || c_fp4.disable_pyramid_prefill || !c_fp4.fp4_tc_prefill ||
+        c_nopyr.cluster_consistency_hash() == c_base.cluster_consistency_hash() ||
+        c_fp4.cluster_consistency_hash() == c_base.cluster_consistency_hash()) {
+        std::cerr << "FAIL: pyramid/fp4_tc prefill knobs failed parse or hash check\n";
         return 1;
     }
     // Invalid environment value must throw std::invalid_argument

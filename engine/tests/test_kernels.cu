@@ -3157,6 +3157,231 @@ int test_sota_prefill_and_c2c_kernels() {
     return 0;
 }
 
+int test_prefill_ceiling_mxf4_and_bh24() {
+    std::mt19937 rng(20261223);
+    std::normal_distribution<float> nd(0.0f, 0.8f);
+
+    // 1. Native 446.8 TFLOPS mxf4.m16n8k64 (FP4 x FP4) grouped MoE prefill (including 255u zero-sentinel scales)
+    {
+        const int M = 256, n_local = 4, topk = 2, D = 128, I = 128;
+        std::vector<uint16_t> hx(M * D);
+        for (auto& v : hx) v = f32_to_bf16(nd(rng));
+        std::vector<int32_t> hti(M * topk);
+        std::vector<float> htw(M * topk);
+        for (int m = 0; m < M; ++m) {
+            int e0 = m % n_local;
+            int e1 = (e0 + 1 + (m % (n_local - 1))) % n_local;
+            hti[m * topk + 0] = e0;
+            hti[m * topk + 1] = e1;
+            htw[m * topk + 0] = 0.65f;
+            htw[m * topk + 1] = 0.85f;
+        }
+        std::vector<GpuBuffer> keep;
+        auto put_mxfp4 = [&](int N, int K, bool inject_zero_blk) -> std::pair<const void*, const void*> {
+            std::vector<uint8_t> d(N * (K / 2));
+            std::vector<uint8_t> s(N * (K / 32));
+            for (auto& b : d) b = static_cast<uint8_t>(rng() & 0xFFu);
+            for (size_t i = 0; i < s.size(); ++i) {
+                s[i] = (inject_zero_blk && (i % 19 == 0)) ? 255u : static_cast<uint8_t>(122 + (rng() % 3));
+            }
+            keep.emplace_back(d.size());
+            SPARK_CUDA_CHECK(cudaMemcpy(keep.back().data(), d.data(), d.size(), cudaMemcpyHostToDevice));
+            const void* dp = keep.back().data();
+            keep.emplace_back(s.size());
+            SPARK_CUDA_CHECK(cudaMemcpy(keep.back().data(), s.data(), s.size(), cudaMemcpyHostToDevice));
+            return {dp, keep.back().data()};
+        };
+        std::vector<kernels::ExpertWeightDesc> hd(n_local);
+        for (int e = 0; e < n_local; ++e) {
+            auto [d1, s1] = put_mxfp4(I, D, true);
+            auto [d3, s3] = put_mxfp4(I, D, false);
+            auto [d2, s2] = put_mxfp4(D, I, true);
+            hd[e] = {e, static_cast<uint32_t>(TensorDType::MXFP4_UE8M0), 425u, 0u,
+                     d1, s1, nullptr, d3, s3, nullptr, d2, s2, nullptr};
+        }
+        GpuBuffer ddesc(hd.size() * sizeof(kernels::ExpertWeightDesc));
+        GpuBuffer dx(hx.size() * 2), dti(hti.size() * 4), dtw(htw.size() * 4);
+        GpuBuffer dact_bf16(static_cast<size_t>(M) * topk * I * 2);
+        GpuBuffer dx2_fp4((static_cast<size_t>(M) * topk * I + 1) / 2);
+        GpuBuffer dx2_sc((static_cast<size_t>(M) * topk * I + 31) / 32);
+        GpuBuffer dy_ref(M * D * 4), dy_mxf4(M * D * 4);
+        SPARK_CUDA_CHECK(cudaMemcpy(ddesc.data(), hd.data(), hd.size() * sizeof(kernels::ExpertWeightDesc), cudaMemcpyHostToDevice));
+        SPARK_CUDA_CHECK(cudaMemcpy(dx.data(), hx.data(), hx.size() * 2, cudaMemcpyHostToDevice));
+        SPARK_CUDA_CHECK(cudaMemcpy(dti.data(), hti.data(), hti.size() * 4, cudaMemcpyHostToDevice));
+        SPARK_CUDA_CHECK(cudaMemcpy(dtw.data(), htw.data(), htw.size() * 4, cudaMemcpyHostToDevice));
+        dy_ref.zero();
+        dy_mxf4.zero();
+
+        kernels::launch_moe_decode_w13_swiglu_mxfp4(
+            dx.as<__nv_bfloat16>(), ddesc.as<kernels::ExpertWeightDesc>(),
+            dti.as<int32_t>(), dtw.as<float>(), dact_bf16.as<__nv_bfloat16>(),
+            0, n_local, topk, D, I, 10.0f, nullptr, M, nullptr);
+        kernels::launch_moe_decode_w2_reduce_mxfp4(
+            dact_bf16.as<__nv_bfloat16>(), ddesc.as<kernels::ExpertWeightDesc>(),
+            dti.as<int32_t>(), dy_ref.as<float>(), 0, n_local, topk, D, I, nullptr, M, true);
+
+        bool ok = kernels::launch_moe_prefill_mxf4_tc(
+            dx.as<__nv_bfloat16>(), ddesc.as<kernels::ExpertWeightDesc>(),
+            dti.as<int32_t>(), dtw.as<float>(), dx2_fp4.as<uint8_t>(), dx2_sc.as<uint8_t>(),
+            dy_mxf4.as<float>(), 0, n_local, topk, D, I, 10.0f, M, nullptr);
+        ASSERT_TRUE(ok, "launch_moe_prefill_mxf4_tc returned false");
+        SPARK_CUDA_CHECK(cudaDeviceSynchronize());
+
+        std::vector<float> yr(M * D), ym(M * D);
+        SPARK_CUDA_CHECK(cudaMemcpy(yr.data(), dy_ref.data(), yr.size() * 4, cudaMemcpyDeviceToHost));
+        SPARK_CUDA_CHECK(cudaMemcpy(ym.data(), dy_mxf4.data(), ym.size() * 4, cudaMemcpyDeviceToHost));
+        double dot = 0.0, nr = 0.0, nm = 0.0;
+        for (int i = 0; i < M * D; ++i) {
+            ASSERT_TRUE(std::isfinite(ym[i]), "Non-finite output in launch_moe_prefill_mxf4_tc");
+            dot += static_cast<double>(yr[i]) * ym[i];
+            nr += static_cast<double>(yr[i]) * yr[i];
+            nm += static_cast<double>(ym[i]) * ym[i];
+        }
+        const double cos_v = dot / (std::sqrt(nr * nm) + 1e-12);
+        ASSERT_TRUE(cos_v > 0.975, "mxf4.m16n8k64 MoE prefill vs BF16xFP4 cosine too low: " + std::to_string(cos_v));
+
+        // Also verify exact PTX mxf4.m16n8k64 mathematical parity against CPU FP4xFP4 block-scaled reference
+        auto q_fp4_row32 = [](std::vector<float>& vec, int cols) {
+            static constexpr float kLut[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+            auto q_e2m1 = [](float u) -> float {
+                const float sgn = (u < 0.0f) ? -1.0f : 1.0f;
+                const float a = std::fabs(u);
+                int mag = 0;
+                if      (a <= 0.25f) mag = 0;
+                else if (a <  0.75f) mag = 1;
+                else if (a <= 1.25f) mag = 2;
+                else if (a <  1.75f) mag = 3;
+                else if (a <= 2.50f) mag = 4;
+                else if (a <  3.50f) mag = 5;
+                else if (a <= 5.00f) mag = 6;
+                else                 mag = 7;
+                return sgn * kLut[mag];
+            };
+            const int rows = static_cast<int>(vec.size()) / cols;
+            for (int r = 0; r < rows; ++r) {
+                for (int c0 = 0; c0 < cols; c0 += 32) {
+                    float am = 1e-12f;
+                    for (int j = 0; j < 32; ++j) am = std::max(am, std::fabs(vec[r * cols + c0 + j]));
+                    uint32_t bits = 0;
+                    const float target = am * (1.0f / 7.0f);
+                    std::memcpy(&bits, &target, 4);
+                    int exp = static_cast<int>((bits >> 23) & 0xFFu) + ((bits & 0x7FFFFFu) ? 1 : 0);
+                    exp = std::clamp(exp, 0, 254);
+                    uint32_t sb = static_cast<uint32_t>(exp) << 23;
+                    float sc = 0.0f;
+                    std::memcpy(&sc, &sb, 4);
+                    const float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+                    for (int j = 0; j < 32; ++j) vec[r * cols + c0 + j] = q_e2m1(vec[r * cols + c0 + j] * inv) * sc;
+                }
+            }
+        };
+        std::vector<float> x_q(M * D);
+        for (int i = 0; i < M * D; ++i) x_q[i] = bf16_to_f32(hx[i]);
+        q_fp4_row32(x_q, D);
+        std::vector<uint16_t> hx_q(M * D);
+        for (int i = 0; i < M * D; ++i) hx_q[i] = f32_to_bf16(x_q[i]);
+        SPARK_CUDA_CHECK(cudaMemcpy(dx.data(), hx_q.data(), hx_q.size() * 2, cudaMemcpyHostToDevice));
+        kernels::launch_moe_decode_w13_swiglu_mxfp4(
+            dx.as<__nv_bfloat16>(), ddesc.as<kernels::ExpertWeightDesc>(),
+            dti.as<int32_t>(), dtw.as<float>(), dact_bf16.as<__nv_bfloat16>(),
+            0, n_local, topk, D, I, 10.0f, nullptr, M, nullptr);
+        std::vector<uint16_t> hact(static_cast<size_t>(M) * topk * I);
+        SPARK_CUDA_CHECK(cudaMemcpy(hact.data(), dact_bf16.data(), hact.size() * 2, cudaMemcpyDeviceToHost));
+        std::vector<float> act_q(hact.size());
+        for (size_t i = 0; i < hact.size(); ++i) act_q[i] = bf16_to_f32(hact[i]);
+        q_fp4_row32(act_q, I);
+        for (size_t i = 0; i < hact.size(); ++i) hact[i] = f32_to_bf16(act_q[i]);
+        SPARK_CUDA_CHECK(cudaMemcpy(dact_bf16.data(), hact.data(), hact.size() * 2, cudaMemcpyHostToDevice));
+        dy_ref.zero();
+        kernels::launch_moe_decode_w2_reduce_mxfp4(
+            dact_bf16.as<__nv_bfloat16>(), ddesc.as<kernels::ExpertWeightDesc>(),
+            dti.as<int32_t>(), dy_ref.as<float>(), 0, n_local, topk, D, I, nullptr, M, true);
+        SPARK_CUDA_CHECK(cudaMemcpy(yr.data(), dy_ref.data(), yr.size() * 4, cudaMemcpyDeviceToHost));
+        double dot_ex = 0.0, nr_ex = 0.0;
+        for (int i = 0; i < M * D; ++i) {
+            dot_ex += static_cast<double>(yr[i]) * ym[i];
+            nr_ex += static_cast<double>(yr[i]) * yr[i];
+        }
+        const double cos_exact = dot_ex / (std::sqrt(nr_ex * nm) + 1e-12);
+        ASSERT_TRUE(cos_exact > 0.999, "mxf4.m16n8k64 exact FP4xFP4 parity failed: " + std::to_string(cos_exact));
+    }
+
+    // 2. Q-in-register 2-CTA/SM CSA2 Sparse Attention across BH=16, BH=24 (TP=3 Rank 0/1), and BH=32
+    for (int nh : {16, 24, 32}) {
+        const int S_tc = 20, S_ref = 4, D = 512, sw_len = 24, comp_len = 40, topk = 48;
+        std::vector<uint16_t> hq(static_cast<size_t>(S_tc) * nh * D), hsw(sw_len * D), hcomp_bf(comp_len * D);
+        for (auto& v : hq) v = f32_to_bf16(nd(rng) * 0.25f);
+        for (auto& v : hsw) v = f32_to_bf16(nd(rng) * 0.25f);
+        for (auto& v : hcomp_bf) v = f32_to_bf16(nd(rng) * 0.25f);
+        std::vector<float> hsink(nh);
+        for (int h = 0; h < nh; ++h) hsink[h] = -0.2f * static_cast<float>(h % 5);
+        std::vector<int32_t> hidxs(S_tc * topk, -1);
+        for (int s = 0; s < S_tc; ++s) {
+            for (int j = 0; j < topk - 5; ++j) hidxs[s * topk + j] = (s * 3 + j) % (sw_len + comp_len);
+        }
+        GpuBuffer dq(hq.size() * 2), dsw(hsw.size() * 2), dcomp_bf(hcomp_bf.size() * 2);
+        GpuBuffer dcfp4(comp_len * (D / 2)), dcsc(comp_len * (D / 16));
+        GpuBuffer dsink(hsink.size() * 4), didx(hidxs.size() * 4);
+        GpuBuffer dout_tc(hq.size() * 2), dout_ref(static_cast<size_t>(S_ref) * nh * D * 2);
+        SPARK_CUDA_CHECK(cudaMemcpy(dq.data(), hq.data(), hq.size() * 2, cudaMemcpyHostToDevice));
+        SPARK_CUDA_CHECK(cudaMemcpy(dsw.data(), hsw.data(), hsw.size() * 2, cudaMemcpyHostToDevice));
+        SPARK_CUDA_CHECK(cudaMemcpy(dcomp_bf.data(), hcomp_bf.data(), hcomp_bf.size() * 2, cudaMemcpyHostToDevice));
+        SPARK_CUDA_CHECK(cudaMemcpy(dsink.data(), hsink.data(), hsink.size() * 4, cudaMemcpyHostToDevice));
+        SPARK_CUDA_CHECK(cudaMemcpy(didx.data(), hidxs.data(), hidxs.size() * 4, cudaMemcpyHostToDevice));
+        kernels::launch_pack_fp4_kv(dcomp_bf.as<__nv_bfloat16>(), dcfp4.as<uint8_t>(), dcsc.as<uint8_t>(), comp_len, D, nullptr);
+        const float sm_scale = 1.0f / std::sqrt(static_cast<float>(D));
+        kernels::launch_csa2_sparse_attn(dq.as<__nv_bfloat16>(), dsw.as<__nv_bfloat16>(), dcfp4.as<uint8_t>(), dcsc.as<uint8_t>(),
+                                         dsink.as<float>(), didx.as<int32_t>(), dout_tc.as<__nv_bfloat16>(),
+                                         S_tc, nh, D, sw_len, comp_len, topk, sm_scale, nullptr);
+        // S_ref = 4 < 16 forces the non-TC reference CSA2 kernel on the exact same first 4 query rows!
+        kernels::launch_csa2_sparse_attn(dq.as<__nv_bfloat16>(), dsw.as<__nv_bfloat16>(), dcfp4.as<uint8_t>(), dcsc.as<uint8_t>(),
+                                         dsink.as<float>(), didx.as<int32_t>(), dout_ref.as<__nv_bfloat16>(),
+                                         S_ref, nh, D, sw_len, comp_len, topk, sm_scale, nullptr);
+        SPARK_CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<uint16_t> ho_tc(static_cast<size_t>(S_ref) * nh * D), ho_ref(static_cast<size_t>(S_ref) * nh * D);
+        SPARK_CUDA_CHECK(cudaMemcpy(ho_tc.data(), dout_tc.data(), ho_tc.size() * 2, cudaMemcpyDeviceToHost));
+        SPARK_CUDA_CHECK(cudaMemcpy(ho_ref.data(), dout_ref.data(), ho_ref.size() * 2, cudaMemcpyDeviceToHost));
+        float max_diff = 0.0f;
+        for (size_t i = 0; i < ho_ref.size(); ++i) {
+            max_diff = std::max(max_diff, std::fabs(bf16_to_f32(ho_tc[i]) - bf16_to_f32(ho_ref[i])));
+        }
+        ASSERT_TRUE(max_diff < 8e-3f, "CSA2 Q-in-reg TC prefill mismatch at n_heads=" + std::to_string(nh) + ": " + std::to_string(max_diff));
+    }
+
+    // 3. Warp-aggregated radix select with 90% 0.0f ReLU ties + mode==1 sw_len_delta shift
+    {
+        const int S = 4, win = 8, sw_len0 = 400, sw_len1 = 100, sw_topk = 8, comp_len = 1024, comp_topk = 64;
+        const int tot_k = sw_topk + comp_topk;
+        std::vector<float> hsc(S * comp_len, 0.0f);
+        for (int s = 0; s < S; ++s) {
+            for (int j = 0; j < 20; ++j) hsc[s * comp_len + j * 7 + 3] = static_cast<float>(25 - j) * 0.5f;
+        }
+        GpuBuffer dsc(hsc.size() * 4), didx(S * tot_k * 4);
+        SPARK_CUDA_CHECK(cudaMemcpy(dsc.data(), hsc.data(), hsc.size() * 4, cudaMemcpyHostToDevice));
+        kernels::launch_csa2_gpu_topk_merge(dsc.as<float>(), nullptr, didx.as<int32_t>(),
+                                            S, /*start_pos=*/600, win, sw_len0, sw_topk, comp_len, comp_topk,
+                                            /*ratio=*/1, /*mode=*/0, nullptr, /*sw_hist_len=*/0, 0);
+        std::vector<int32_t> h0(S * tot_k);
+        SPARK_CUDA_CHECK(cudaMemcpy(h0.data(), didx.data(), h0.size() * 4, cudaMemcpyDeviceToHost));
+        kernels::launch_csa2_gpu_topk_merge(nullptr, nullptr, didx.as<int32_t>(),
+                                            S, /*start_pos=*/600, win, sw_len1, sw_topk, comp_len, comp_topk,
+                                            /*ratio=*/1, /*mode=*/1, nullptr, /*sw_hist_len=*/0, sw_len1 - sw_len0);
+        std::vector<int32_t> h1(S * tot_k);
+        SPARK_CUDA_CHECK(cudaMemcpy(h1.data(), didx.data(), h1.size() * 4, cudaMemcpyDeviceToHost));
+        for (int s = 0; s < S; ++s) {
+            for (int j = 0; j < comp_topk; ++j) {
+                const int32_t v0 = h0[s * tot_k + sw_topk + j];
+                const int32_t v1 = h1[s * tot_k + sw_topk + j];
+                ASSERT_TRUE(v0 >= sw_len0 && v0 < sw_len0 + 601 + s, "Invalid mode=0 comp idx");
+                ASSERT_TRUE(v1 == v0 + (sw_len1 - sw_len0), "mode=1 sw_len_delta shift failed");
+                if (j > 0) ASSERT_TRUE(v1 > h1[s * tot_k + sw_topk + j - 1], "Duplicate/unsorted tie-break in radix select");
+            }
+        }
+    }
+    std::cout << "[PASS] test_prefill_ceiling_mxf4_and_bh24 (mxf4.m16n8k64 MoE, CSA2 Q-in-reg BH=16/24/32, Warp-Agg Radix + sw_len_delta)\n";
+    return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -3180,6 +3405,7 @@ int main() {
     rc |= test_tp3_roofline_kernels();
     rc |= test_stage2_roofline_and_c2c();
     rc |= test_sota_prefill_and_c2c_kernels();
+    rc |= test_prefill_ceiling_mxf4_and_bh24();
     if (rc == 0) std::cout << "ALL CUDA KERNEL TESTS PASSED!\n";
     return rc;
 }

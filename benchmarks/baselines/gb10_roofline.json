@@ -25,6 +25,8 @@
       "moe_decode_w2_reduce_mxfp4",
       "mxfp4_grouped_tc_w13_swiglu_kernel",
       "mxfp4_grouped_tc_w2_kernel",
+      "mxf4_grouped_tc_w13_swiglu_kernel",
+      "mxf4_grouped_tc_w2_kernel",
       "moe_u4_w13_exl3",
       "moe_u4_w2_exl3",
       "hc_post_fused_pre_rmsnorm_vec4_kernel",
@@ -71,6 +73,10 @@
         "baseline_us_per_layer": 13697.0,
         "min_gbps": 165.0
       },
+      "M=2048::prefill_mxf4": {
+        "baseline_us_per_layer": 13050.0,
+        "min_gbps": 175.0
+      },
       "M=4096::prefill_mhc_2x": {
         "baseline_us_per_layer": 5547.0,
         "min_gbps": 170.0
@@ -83,9 +89,17 @@
         "baseline_us_per_layer": 18733.0,
         "min_gbps": 120.0
       },
+      "M=4096::prefill_mxf4": {
+        "baseline_us_per_layer": 14900.0,
+        "min_gbps": 152.0
+      },
       "M=8192::prefill_moe384": {
         "baseline_us_per_layer": 32857.0,
         "min_gbps": 68.0
+      },
+      "M=8192::prefill_mxf4": {
+        "baseline_us_per_layer": 22700.0,
+        "min_gbps": 100.0
       }
     }
   }

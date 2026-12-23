@@ -171,7 +171,9 @@ private:
         int active_kv_source_layer = -1;
         GpuBuffer shared_topk_idxs_dev;
         int shared_topk_seqlen = 0;
+        int shared_topk_sw_k = 0;
         int shared_topk_comp_k = 0;
+        int shared_topk_sw_len = 0;
         GpuBuffer shared_cand_mask_dev;
         int shared_cand_seqlen = 0;
         int shared_candidates_width = 0;
@@ -240,7 +242,8 @@ private:
                                 __nv_bfloat16* attn_o,
                                 int seqlen,
                                 int start_pos,
-                                int n_local_heads);
+                                int n_local_heads,
+                                int row_off = 0);
     void run_attention_kv_batch(int layer_id,
                                 const __nv_bfloat16* x_norm,
                                 const __nv_bfloat16* qr_norm,
@@ -296,7 +299,8 @@ private:
                    const uint8_t* image_mask_dev = nullptr,
                    __nv_bfloat16* shared_x_norm_buf = nullptr,
                    bool* inout_x_norm_ready = nullptr,
-                   size_t scratch_base_mark = 0);
+                   size_t scratch_base_mark = 0,
+                   int row_off = 0);
     void run_attention(int layer_id,
                        const __nv_bfloat16* x_norm,
                        __nv_bfloat16* attn_out,
@@ -305,7 +309,8 @@ private:
                        bool precomputed_qkv = false,
                        float* out_tp_partial_f32 = nullptr,
                        bool use_seg_post_graph = false,
-                       __nv_bfloat16* out_tp_partial_bf16 = nullptr);
+                       __nv_bfloat16* out_tp_partial_bf16 = nullptr,
+                       int row_off = 0);
     void run_moe(int layer_id,
                  const __nv_bfloat16* x_norm,
                  __nv_bfloat16* moe_out,
@@ -409,6 +414,7 @@ private:
                                       bool& out_stop_decode_loop);
 
     void generate_match_and_restore_radix(const std::vector<int32_t>& prompt_tokens, GenerateCtx& ctx);
+    void generate_commit_prompt_radix(const std::vector<int32_t>& prompt_tokens, GenerateCtx& ctx);
     void generate_commit_final_radix(const GenerateCtx& ctx);
     bool generate_run_prefill(const std::vector<int32_t>& prompt_tokens, const std::vector<ImageInput>* images,
                               const std::function<bool()>& should_stop, GenerateCtx& ctx);
@@ -508,19 +514,20 @@ private:
                           const uint8_t* image_mask_dev, bool restore_to_mark, size_t scratch_base_mark);
 
     void attn_update_sliding_window(LayerKVCache& kc, const __nv_bfloat16* kv_norm, int seqlen, int start_pos,
-                                    const __nv_bfloat16*& out_sw_kv, int& out_sw_len, int& out_sw_hist_len);
+                                    const __nv_bfloat16*& out_sw_kv, int& out_sw_len, int& out_sw_hist_len,
+                                    bool pyramid_sliced = false);
     int attn_pool_compressor_host(LayerKVCache& kc, const __nv_bfloat16* x_norm,
                                   const MappedTensor& comp_wkv, const MappedTensor& comp_wgate,
                                   __nv_bfloat16* comp_lat, int seqlen, int start_pos, int ratio);
     void attn_update_kv_source_compressor(int layer_id, const __nv_bfloat16* x_norm, const int32_t* pos_dev,
                                           const float* cos_tbl, const float* sin_tbl,
                                           int seqlen, int start_pos, int ratio);
-    void attn_select_sparse_candidates(int layer_id, const __nv_bfloat16* x_norm, const __nv_bfloat16* qr_norm,
+    bool attn_select_sparse_candidates(int layer_id, const __nv_bfloat16* x_norm, const __nv_bfloat16* qr_norm,
                                        const int32_t* pos_dev, const float* cos_tbl, const float* sin_tbl,
-                                       int seqlen, int start_pos, int ratio,
+                                       int seqlen, int start_pos, int ratio, int row_off,
+                                       int sw_len, int sw_topk, int sw_hist_len, int32_t* topk_out,
                                        const uint8_t*& comp_fp4_ptr, const uint8_t*& comp_sc_ptr,
-                                       int& comp_len, int& comp_topk, int& merge_mode,
-                                       const float*& idx_sc_ptr, const uint8_t*& cand_mask_ptr);
+                                       int& comp_len, int& comp_topk, int& merge_mode, int& sw_len_delta);
     int attn_batch_check_fast_path(int layer_id, int total_tokens,
                                    const std::vector<BatchSlice>& slices, const std::vector<int>& offsets) const;
     __nv_bfloat16* attn_batch_compute_comp_latents(int layer_id, int total_tokens, int n_active, int ratio,
@@ -677,7 +684,9 @@ private:
     int active_kv_source_layer_ = -1;
     GpuBuffer shared_topk_idxs_dev_;
     int shared_topk_seqlen_ = 0;
+    int shared_topk_sw_k_ = 0;
     int shared_topk_comp_k_ = 0;
+    int shared_topk_sw_len_ = 0;
     GpuBuffer shared_cand_mask_dev_;
     int shared_cand_seqlen_ = 0;
     int shared_candidates_width_ = 0;

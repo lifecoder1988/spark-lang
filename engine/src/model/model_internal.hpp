@@ -167,6 +167,43 @@ inline void update_adaptive_dspark_thresh(float& ema_accept_rate,
     }
 }
 
+inline void check_comp_kv_capacity(const LayerKVCache& kc, const ModelConfig& cfg, bool has_idx_wk,
+                                   int base_g, int new_groups, const char* caller) {
+    const size_t fp4_row_b = static_cast<size_t>(cfg.head_dim / 2);
+    const size_t sc_row_b = static_cast<size_t>(cfg.head_dim / 16);
+    const size_t idx_row_b = static_cast<size_t>(cfg.index_head_dim) * sizeof(__nv_bfloat16);
+    size_t comp_slots = (fp4_row_b > 0 && sc_row_b > 0)
+                            ? std::min(kc.comp_kv_fp4.bytes() / fp4_row_b, kc.comp_kv_scale.bytes() / sc_row_b)
+                            : 0;
+    if (has_idx_wk && idx_row_b > 0) comp_slots = std::min(comp_slots, kc.index_k.bytes() / idx_row_b);
+    if (base_g < 0 || static_cast<size_t>(base_g + new_groups) > comp_slots) {
+        throw std::out_of_range(std::string("CSA2 compressed KV cache capacity exceeded in ") + caller);
+    }
+}
+
+inline void project_indexer_qw(const ModelConfig& cfg, const MappedTensor& idx_wqb, const MappedTensor& idx_wp,
+                               const __nv_bfloat16* x_norm, const __nv_bfloat16* qr_norm,
+                               const float* cos_tbl, const float* sin_tbl, const int32_t* pos_dev,
+                               __nv_bfloat16* idx_q, __nv_bfloat16* idx_w, int rows, int n_idx_local_h,
+                               int rope_len, cudaStream_t stream) {
+    kernels::launch_linear(qr_norm, idx_wqb, idx_q, rows, n_idx_local_h * cfg.index_head_dim, cfg.q_lora_rank, false, stream);
+    kernels::launch_apply_rope_tail(idx_q, cos_tbl, sin_tbl, pos_dev, rows, n_idx_local_h,
+                                    cfg.index_head_dim, cfg.qk_rope_head_dim, false, stream, rope_len);
+    kernels::launch_act_quant_fp4_inplace(idx_q, rows * n_idx_local_h, cfg.index_head_dim, 32, false, stream);
+    kernels::launch_linear(x_norm, idx_wp, idx_w, rows, n_idx_local_h, cfg.hidden_size, false, stream);
+}
+
+inline void project_indexer_k(const ModelConfig& cfg, const MappedTensor& idx_wk, const MappedTensor& ikn,
+                              const __nv_bfloat16* lat_norm, const int32_t* gpos_dev, const float* cos_tbl,
+                              const float* sin_tbl, __nv_bfloat16* idx_k_raw, __nv_bfloat16* idx_k_dst,
+                              int groups, int rope_len, cudaStream_t stream) {
+    kernels::launch_linear(lat_norm, idx_wk, idx_k_raw, groups, cfg.index_head_dim, cfg.head_dim, false, stream);
+    launch_rmsnorm_tensor(idx_k_raw, ikn, idx_k_dst, groups, cfg.index_head_dim, cfg.rms_norm_eps, stream);
+    kernels::launch_apply_rope_tail(idx_k_dst, cos_tbl, sin_tbl, gpos_dev, groups, 1,
+                                    cfg.index_head_dim, cfg.qk_rope_head_dim, false, stream, rope_len);
+    kernels::launch_act_quant_fp4_inplace(idx_k_dst, groups, cfg.index_head_dim, 32, false, stream);
+}
+
 }  // namespace detail
 
 struct DeepSeekV41Model::EngramPrefetchWorker {
@@ -225,6 +262,8 @@ struct DeepSeekV41Model::GenerateCtx {
     size_t mh_stride = 0;
     bool has_last_mh = false;
     int matched_len = 0;
+    int pending_radix_snap_len = 0;
+    int last_cap_rows = 0;
     bool prefill_cancelled = false;
     bool cancelled_any = false;
     int cur_pos = 0;

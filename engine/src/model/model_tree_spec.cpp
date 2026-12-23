@@ -131,7 +131,9 @@ void DeepSeekV41Model::tree_update_kv_source_compressor(int layer_id,
                                                         int ratio) {
     active_kv_source_layer_ = layer_id;
     shared_topk_seqlen_ = 0;
+    shared_topk_sw_k_ = 0;
     shared_topk_comp_k_ = 0;
+    shared_topk_sw_len_ = 0;
     auto& ts = *tree_spec_;
     auto& kc = kv_caches_[layer_id];
     ts.comp_base_g[layer_id] = kc.comp_len;
@@ -273,7 +275,7 @@ void DeepSeekV41Model::run_tree_attention_kv_slice(int layer_id,
 
     const int sw_len = hist_len + seqlen;
     const int sw_topk = std::min(hist_len + std::max(ts.len_a, 1 + ts.shared_p + ts.len_b), win);
-    const uint8_t *comp_fp4_ptr = nullptr, *comp_sc_ptr = nullptr, *cand_mask_ptr = nullptr;
+    const uint8_t *comp_fp4_ptr = nullptr, *comp_sc_ptr = nullptr;
     const float* idx_sc_ptr = nullptr;
     int total_comp_len = 0, comp_topk = 0, merge_mode = 2;
     int comp_a_end = 0, fork_g = 0;
@@ -281,11 +283,41 @@ void DeepSeekV41Model::run_tree_attention_kv_slice(int layer_id,
         if (cfg_.is_kv_source(layer_id)) {
             tree_update_kv_source_compressor(layer_id, x_norm, cos_tbl, sin_tbl, seqlen, ratio);
         }
-        attn_select_sparse_candidates(layer_id, x_norm, qr_norm, pos_dev, cos_tbl, sin_tbl,
-                                      seqlen, ts.start_pos, ratio, comp_fp4_ptr, comp_sc_ptr,
-                                      total_comp_len, comp_topk, merge_mode, idx_sc_ptr, cand_mask_ptr);
         const int src_l = active_kv_source_layer_;
-        if (src_l >= 0) {
+        if (src_l >= 0 && kv_caches_[src_l].comp_len > 0) {
+            auto& src_kc = kv_caches_[src_l];
+            total_comp_len = src_kc.comp_len;
+            comp_fp4_ptr = src_kc.comp_kv_fp4.as<uint8_t>();
+            comp_sc_ptr = src_kc.comp_kv_scale.as<uint8_t>();
+            comp_topk = std::min(cfg_.index_topk, total_comp_len);
+            const std::string ap = "layers." + std::to_string(layer_id) + ".attn.";
+            const auto* idx_wqb = weights_->find(ap + "indexer.wq_b.weight");
+            const auto* idx_wp = weights_->find(ap + "indexer.weights_proj.weight");
+            if (cfg_.is_index_source(layer_id) && idx_wqb && idx_wp && total_comp_len > cfg_.index_topk) {
+                const int n_idx_h = static_cast<int>(idx_wp->shape[0]);
+                auto* idx_q = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(seqlen) * n_idx_h * cfg_.index_head_dim);
+                auto* idx_w = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(seqlen) * n_idx_h);
+                auto* idx_sc = scratch_.alloc<float>(static_cast<size_t>(seqlen) * total_comp_len);
+                detail::project_indexer_qw(cfg_, *idx_wqb, *idx_wp, x_norm, qr_norm, cos_tbl, sin_tbl, pos_dev,
+                                           idx_q, idx_w, seqlen, n_idx_h, rope_len_, stream_);
+                const float hw_sc = 1.0f / (std::sqrt(static_cast<float>(cfg_.index_head_dim)) *
+                                            std::sqrt(static_cast<float>(cfg_.index_n_heads)));
+                kernels::launch_csa2_indexer_scores(idx_q, src_kc.index_k.as<__nv_bfloat16>(), idx_w, idx_sc,
+                                                    seqlen, total_comp_len, n_idx_h, cfg_.index_head_dim, hw_sc, stream_);
+                if (tp_attn_ && n_idx_h < cfg_.index_n_heads) {
+                    comm_->all_reduce_sum_f32(idx_sc, static_cast<size_t>(seqlen) * total_comp_len, stream_);
+                }
+                idx_sc_ptr = idx_sc;
+                merge_mode = 0;
+                shared_topk_seqlen_ = seqlen; shared_topk_sw_k_ = sw_topk;
+                shared_topk_comp_k_ = comp_topk; shared_topk_sw_len_ = sw_len;
+            } else if (shared_topk_seqlen_ == seqlen && shared_topk_sw_k_ == sw_topk && shared_topk_comp_k_ == comp_topk) {
+                merge_mode = 1;
+            } else {
+                merge_mode = 2;
+                shared_topk_seqlen_ = seqlen; shared_topk_sw_k_ = sw_topk;
+                shared_topk_comp_k_ = comp_topk; shared_topk_sw_len_ = sw_len;
+            }
             comp_a_end = ts.comp_base_g[src_l] + ts.comp_ng_a[src_l];
             fork_g = (ts.start_pos + 1 + ts.shared_p) / ratio;
         }

@@ -70,7 +70,9 @@ curl -sf http://127.0.0.1:8888/metrics
 | `SPARK_DISABLE_PDL` | `0` | **是** | 设为 `1` 禁用 Blackwell Programmatic Dependent Launch（PDL 尾头重叠） |
 | `SPARK_DISABLE_RADIX_CACHE` | `0` | **是** | 设为 `1` 禁用 RadixAttention 前缀复用 |
 | `SPARK_ALLOW_SYNTHETIC_ENGRAM` | `0` | **是** | 仅调试用：允许生产大模型缺失 `engram_meta.bin` 时降级 |
-| `SPARK_PREFILL_CHUNK` | `4096` | **是** | Prefill 分块长度 `[64, 8192]`（Native TP=3 且全节点 `MemAvailable >= 11 GiB` 时自动升至 `8192` 单块执行） |
+| `SPARK_PREFILL_CHUNK` | `4096` | **是** | Prefill 分块长度 `[64, 32768]`（Native TP=3 且全节点 `MemAvailable >= 12 GiB` 时自动升至 `16384` 单块执行） |
+| `SPARK_DISABLE_PYRAMID_PREFILL` | `0` | **是** | 设为 `1` 禁用解码尾层（L21–L39）因果光锥金字塔无损裁剪 |
+| `SPARK_FP4_TC_PREFILL` | `0` | **是** | 设为 `1` 启用 GB10 原生 `mxf4.m16n8k64`（`FP4 × FP4`，446.8 TFLOPS）MoE Prefill 加速模式 |
 | `SPARK_EXPERT_TOPP` | `1.0` | **是** | MoE 专家 top-p 裁剪阈值（`1.0` = 严格无损） |
 | `SPARK_EXL3_TC_PREFILL_MIN_M` | `192` | **是** | EXL3 硬件 MXFP8 TC Prefill 启用 token 阈值 |
 | `SPARK_EXL3_DEQUANT_MIN_M` | `4096` | **是** | Legacy EXL3 解压回退阈值 |

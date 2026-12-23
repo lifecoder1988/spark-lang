@@ -79,7 +79,9 @@ void DeepSeekV41Model::swap_in_slot(SeqKVState& st) {
     std::swap(active_kv_source_layer_, st.active_kv_source_layer);
     std::swap(shared_topk_idxs_dev_, st.shared_topk_idxs_dev);
     std::swap(shared_topk_seqlen_, st.shared_topk_seqlen);
+    std::swap(shared_topk_sw_k_, st.shared_topk_sw_k);
     std::swap(shared_topk_comp_k_, st.shared_topk_comp_k);
+    std::swap(shared_topk_sw_len_, st.shared_topk_sw_len);
     std::swap(shared_cand_mask_dev_, st.shared_cand_mask_dev);
     std::swap(shared_cand_seqlen_, st.shared_cand_seqlen);
     std::swap(shared_candidates_width_, st.shared_candidates_width);
@@ -114,7 +116,9 @@ int DeepSeekV41Model::batch_prepare_flat_inputs(const std::vector<BatchSlice>& s
         auto& slot_st = batch_slots_[sl.slot_idx];
         slot_st.active_kv_source_layer = -1;
         slot_st.shared_topk_seqlen = 0;
+        slot_st.shared_topk_sw_k = 0;
         slot_st.shared_topk_comp_k = 0;
+        slot_st.shared_topk_sw_len = 0;
         slot_st.shared_cand_seqlen = 0;
         slot_st.shared_candidates_width = 0;
         auto& hist = slot_st.token_history;

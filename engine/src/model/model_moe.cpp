@@ -359,13 +359,25 @@ void DeepSeekV41Model::run_moe(int layer_id, const __nv_bfloat16* x_norm, __nv_b
     bool tc_prefill_done = false;
     if (ctx.use_mxfp4_tc_prefill) {
         const size_t x2_elems = static_cast<size_t>(seqlen) * ctx.topk * ctx.local_inter;
-        auto* tc_x2_fp8 = scratch_.alloc<uint8_t>(x2_elems);
+        const bool want_fp4_tc = (RuntimeConfig::global().fp4_tc_prefill &&
+                                  (cfg_.hidden_size % 64 == 0) && (ctx.local_inter % 64 == 0));
+        auto* tc_x2_buf = scratch_.alloc<uint8_t>(want_fp4_tc ? ((x2_elems + 1) / 2) : x2_elems);
         auto* tc_x2_sc  = scratch_.alloc<uint8_t>((x2_elems + 31) / 32);
-        tc_prefill_done = kernels::launch_moe_prefill_mxfp4_tc(
-            x_norm, ctx.desc_buf->as<kernels::ExpertWeightDesc>(),
-            ctx.topk_i, ctx.topk_w, tc_x2_fp8, tc_x2_sc, ctx.y_acc_f32,
-            ctx.exp_start, ctx.exp_count, ctx.topk, cfg_.hidden_size, ctx.local_inter,
-            cfg_.swiglu_limit, seqlen, stream_, ctx.prequant_x_fp8, ctx.prequant_x_sc);
+        if (want_fp4_tc) {
+            tc_prefill_done = kernels::launch_moe_prefill_mxf4_tc(
+                x_norm, ctx.desc_buf->as<kernels::ExpertWeightDesc>(),
+                ctx.topk_i, ctx.topk_w, tc_x2_buf, tc_x2_sc, ctx.y_acc_f32,
+                ctx.exp_start, ctx.exp_count, ctx.topk, cfg_.hidden_size, ctx.local_inter,
+                cfg_.swiglu_limit, seqlen, stream_);
+        }
+        if (!tc_prefill_done) {
+            if (want_fp4_tc) tc_x2_buf = scratch_.alloc<uint8_t>(x2_elems);
+            tc_prefill_done = kernels::launch_moe_prefill_mxfp4_tc(
+                x_norm, ctx.desc_buf->as<kernels::ExpertWeightDesc>(),
+                ctx.topk_i, ctx.topk_w, tc_x2_buf, tc_x2_sc, ctx.y_acc_f32,
+                ctx.exp_start, ctx.exp_count, ctx.topk, cfg_.hidden_size, ctx.local_inter,
+                cfg_.swiglu_limit, seqlen, stream_, ctx.prequant_x_fp8, ctx.prequant_x_sc);
+        }
         scratch_.restore(ctx.moe_tmp_mark);
     } else if (ctx.use_tc_prefill) {
         const size_t tc_elems = static_cast<size_t>(seqlen) * ctx.topk * ctx.local_inter;

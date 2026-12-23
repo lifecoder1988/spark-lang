@@ -69,10 +69,7 @@ void DeepSeekV41Model::invalidate_decode_graphs() {
     release_graph_vec(seg_ffn_graphs_, false);
     release_graph_vec(dspark_attn_graphs_, false);
     release_graph_vec(dspark_ffn_graphs_, false);
-    if (dspark_head_graph_ != nullptr) {
-        cudaGraphExecDestroy(dspark_head_graph_);
-        dspark_head_graph_ = nullptr;
-    }
+    if (dspark_head_graph_ != nullptr) { cudaGraphExecDestroy(dspark_head_graph_); dspark_head_graph_ = nullptr; }
     std::fill(decode_ffn_warmed_.begin(), decode_ffn_warmed_.end(), 0);
     std::fill(seg_attn_pre_warmed_.begin(), seg_attn_pre_warmed_.end(), 0);
     std::fill(seg_attn_post_warmed_.begin(), seg_attn_post_warmed_.end(), 0);
@@ -91,10 +88,7 @@ void DeepSeekV41Model::destroy_decode_graphs() {
     release_graph_vec(seg_ffn_graphs_, true);
     release_graph_vec(dspark_attn_graphs_, true);
     release_graph_vec(dspark_ffn_graphs_, true);
-    if (dspark_head_graph_ != nullptr) {
-        cudaGraphExecDestroy(dspark_head_graph_);
-        dspark_head_graph_ = nullptr;
-    }
+    if (dspark_head_graph_ != nullptr) { cudaGraphExecDestroy(dspark_head_graph_); dspark_head_graph_ = nullptr; }
     decode_ffn_warmed_.clear();
     seg_attn_pre_warmed_.clear();
     seg_attn_post_warmed_.clear();
@@ -131,22 +125,16 @@ uint64_t DeepSeekV41Model::runtime_feature_hash() const {
         }
     };
     auto mix_pod = [&](const auto& v) { mix_bytes(&v, sizeof(v)); };
-    const uint8_t vis = has_vision() ? 1u : 0u;
-    const uint64_t n_eng = static_cast<uint64_t>(engram_tables_.size());
-    const uint64_t n_sharded = static_cast<uint64_t>(engram_wkv_sharded_.size());
-    const int32_t max_seq = static_cast<int32_t>(cfg_.runtime_max_seq_len);
-    const uint32_t pmode = weights_ ? static_cast<uint32_t>(weights_->parallel_mode()) : 0u;
-    const uint64_t n_tens = weights_ ? static_cast<uint64_t>(weights_->num_tensors()) : 0ULL;
-    float def_topp = default_expert_topp();
-    if (def_topp == 0.0f) def_topp = 0.0f;
-    mix_pod(vis);
-    mix_pod(n_eng);
-    mix_pod(n_sharded);
+    float def_topp = (default_expert_topp() == 0.0f) ? 0.0f : default_expert_topp();
+    mix_pod(static_cast<uint8_t>(has_vision() ? 1u : 0u));
+    mix_pod(static_cast<uint64_t>(engram_tables_.size()));
+    mix_pod(static_cast<uint64_t>(engram_wkv_sharded_.size()));
     if (!engram_wkv_sharded_.empty()) mix_bytes(engram_wkv_sharded_.data(), engram_wkv_sharded_.size());
-    mix_pod(max_seq);
-    mix_pod(pmode);
-    mix_pod(n_tens);
+    mix_pod(static_cast<int32_t>(cfg_.runtime_max_seq_len));
+    mix_pod(weights_ ? static_cast<uint32_t>(weights_->parallel_mode()) : 0u);
+    mix_pod(weights_ ? static_cast<uint64_t>(weights_->num_tensors()) : 0ULL);
     mix_pod(def_topp);
+    mix_pod(static_cast<uint8_t>(RuntimeConfig::global().fp4_tc_prefill ? 1u : 0u));
     return h;
 }
 
@@ -350,14 +338,16 @@ void DeepSeekV41Model::init_activation_and_scratch_buffers() {
     if (!rcfg_init.prefill_chunk_explicit && tp_attn_ &&
         !layer_moe_part_.empty() && layer_moe_part_[0].is_tp &&
         cfg_.hidden_size > 1024 && max_seq > 4096) {
-        max_chunk = std::min(8192, max_seq);
+        max_chunk = std::min(16384, max_seq);
     }
     if (!tp_attn_ && cfg_.num_attention_heads >= 64) {
         max_chunk = std::min(max_chunk, 2048);
     }
     if (max_chunk > 4096 && cfg_.hidden_size > 1024) {
         const size_t avail_b = query_host_mem_available_bytes();
-        if (avail_b > 0 && avail_b < (11ULL * 1024 * 1024 * 1024)) max_chunk = 4096;
+        if (avail_b > 0 && avail_b < (10ULL << 30)) max_chunk = 4096;
+        else if (avail_b > 0 && avail_b < (12ULL << 30)) max_chunk = std::min(max_chunk, 8192);
+        else if (avail_b > 0 && avail_b < (15ULL << 30)) max_chunk = std::min(max_chunk, 16384);
         if (comm_->world_size() > 1) {
             int32_t local_mc = max_chunk;
             std::vector<int32_t> all_mc(static_cast<size_t>(comm_->world_size()), local_mc);
@@ -386,15 +376,20 @@ void DeepSeekV41Model::init_activation_and_scratch_buffers() {
     pos_dev_.allocate(static_cast<size_t>(max_chunk) * sizeof(int32_t));
     if (has_dspark_ && !cfg_.dspark_target_layer_ids.empty()) {
         const size_t mh_stride = cfg_.dspark_target_layer_ids.size() * static_cast<size_t>(cfg_.hidden_size);
-        main_hidden_dev_.allocate(static_cast<size_t>(max_chunk) * mh_stride * sizeof(__nv_bfloat16));
+        const size_t mh_cap_rows = static_cast<size_t>(std::min(max_chunk, std::max(cfg_.sliding_window + 4, 64)));
+        main_hidden_dev_.allocate(mh_cap_rows * mh_stride * sizeof(__nv_bfloat16));
         last_mh_dev_.allocate(mh_stride * sizeof(__nv_bfloat16));
     }
 
-    size_t scratch_bytes = (max_chunk > 4096)
-                               ? (1280ULL * 1024 * 1024)
-                               : ((max_chunk > 2048 || (!tp_attn_ && cfg_.num_attention_heads >= 64 && max_chunk > 1024))
-                                      ? (768ULL * 1024 * 1024)
-                                      : (512ULL * 1024 * 1024));
+    size_t scratch_bytes = (max_chunk > 16384)
+                               ? (4480ULL << 20)
+                               : ((max_chunk > 8192)
+                                      ? (2304ULL << 20)
+                                      : ((max_chunk > 4096)
+                                             ? (1280ULL << 20)
+                                             : ((max_chunk > 2048 || (!tp_attn_ && cfg_.num_attention_heads >= 64 && max_chunk > 1024))
+                                                    ? (768ULL << 20)
+                                                    : (512ULL << 20))));
     if (cfg_.hidden_size <= 1024) scratch_bytes = 32ULL * 1024 * 1024;
     scratch_.reserve(scratch_bytes);
     shared_topk_idxs_dev_.allocate(static_cast<size_t>(max_chunk) * (cfg_.sliding_window + cfg_.index_topk) * sizeof(int32_t));
@@ -468,10 +463,7 @@ void DeepSeekV41Model::init_decode_graph_and_aux_buffers() {
         dspark_head_graph_ = nullptr;
         dspark_head_warmed_ = 0;
     }
-    if (batch_host_ring_) {
-        cudaFreeHost(batch_host_ring_);
-        batch_host_ring_ = nullptr;
-    }
+    if (batch_host_ring_) { cudaFreeHost(batch_host_ring_); batch_host_ring_ = nullptr; }
     batch_host_cap_ = 512ULL * 1024;
     SPARK_CUDA_CHECK(cudaMallocHost(reinterpret_cast<void**>(&batch_host_ring_), batch_host_cap_));
     batch_host_off_ = 0;
@@ -587,7 +579,9 @@ void DeepSeekV41Model::reset_kv_cache() {
     image_mask_history_.clear();
     active_kv_source_layer_ = -1;
     shared_topk_seqlen_ = 0;
+    shared_topk_sw_k_ = 0;
     shared_topk_comp_k_ = 0;
+    shared_topk_sw_len_ = 0;
     shared_cand_seqlen_ = 0;
     shared_candidates_width_ = 0;
     for (int l = 0; l < cfg_.num_hidden_layers; ++l) {
@@ -638,7 +632,6 @@ void DeepSeekV41Model::print_profile(const char* label) const {
 RadixKVSnapshot DeepSeekV41Model::capture_kv_snapshot(int prefix_len,
                                                       const std::vector<uint16_t>* last_main_hidden,
                                                       bool capture_mtp_kv) {
-    SPARK_CUDA_CHECK(cudaStreamSynchronize(stream_));
     RadixKVSnapshot snap;
     snap.prefix_len = prefix_len;
     snap.active_kv_source_layer = active_kv_source_layer_;
@@ -657,28 +650,30 @@ RadixKVSnapshot DeepSeekV41Model::capture_kv_snapshot(int prefix_len,
         if (win_rows > 0) {
             const int h_start = (prefix_len - win_rows) % win_cap;
             const int first_chunk = std::min(win_rows, win_cap - h_start);
-            SPARK_CUDA_CHECK(cudaMemcpy(
+            SPARK_CUDA_CHECK(cudaMemcpyAsync(
                 dst.window_kv_bytes.data(),
                 kc.window_kv.as<__nv_bfloat16>() + static_cast<size_t>(h_start) * cfg_.head_dim,
-                static_cast<size_t>(first_chunk) * row_bytes, cudaMemcpyDeviceToHost));
+                static_cast<size_t>(first_chunk) * row_bytes, cudaMemcpyDeviceToHost, stream_));
             const int rem = win_rows - first_chunk;
             if (rem > 0) {
-                SPARK_CUDA_CHECK(cudaMemcpy(
+                SPARK_CUDA_CHECK(cudaMemcpyAsync(
                     dst.window_kv_bytes.data() + static_cast<size_t>(first_chunk) * row_bytes,
-                    kc.window_kv.data(), static_cast<size_t>(rem) * row_bytes, cudaMemcpyDeviceToHost));
+                    kc.window_kv.data(), static_cast<size_t>(rem) * row_bytes, cudaMemcpyDeviceToHost, stream_));
             }
         }
-        if (cfg_.is_kv_source(l) && kc.comp_len > 0) {
-            dst.comp_len = kc.comp_len;
-            dst.comp_kv_fp4.resize(static_cast<size_t>(kc.comp_len) * (cfg_.head_dim / 2));
-            dst.comp_kv_scale.resize(static_cast<size_t>(kc.comp_len) * (cfg_.head_dim / 16));
-            dst.index_k.resize(static_cast<size_t>(kc.comp_len) * cfg_.index_head_dim * sizeof(__nv_bfloat16));
-            SPARK_CUDA_CHECK(cudaMemcpy(dst.comp_kv_fp4.data(), kc.comp_kv_fp4.data(),
-                                        dst.comp_kv_fp4.size(), cudaMemcpyDeviceToHost));
-            SPARK_CUDA_CHECK(cudaMemcpy(dst.comp_kv_scale.data(), kc.comp_kv_scale.data(),
-                                        dst.comp_kv_scale.size(), cudaMemcpyDeviceToHost));
-            SPARK_CUDA_CHECK(cudaMemcpy(dst.index_k.data(), kc.index_k.data(),
-                                        dst.index_k.size(), cudaMemcpyDeviceToHost));
+        const int ratio = std::max(1, cfg_.compress_ratio(l));
+        const int snap_comp = std::min(kc.comp_len, prefix_len / ratio);
+        if (cfg_.is_kv_source(l) && snap_comp > 0) {
+            dst.comp_len = snap_comp;
+            dst.comp_kv_fp4.resize(static_cast<size_t>(snap_comp) * (cfg_.head_dim / 2));
+            dst.comp_kv_scale.resize(static_cast<size_t>(snap_comp) * (cfg_.head_dim / 16));
+            dst.index_k.resize(static_cast<size_t>(snap_comp) * cfg_.index_head_dim * sizeof(__nv_bfloat16));
+            SPARK_CUDA_CHECK(cudaMemcpyAsync(dst.comp_kv_fp4.data(), kc.comp_kv_fp4.data(),
+                                             dst.comp_kv_fp4.size(), cudaMemcpyDeviceToHost, stream_));
+            SPARK_CUDA_CHECK(cudaMemcpyAsync(dst.comp_kv_scale.data(), kc.comp_kv_scale.data(),
+                                             dst.comp_kv_scale.size(), cudaMemcpyDeviceToHost, stream_));
+            SPARK_CUDA_CHECK(cudaMemcpyAsync(dst.index_k.data(), kc.index_k.data(),
+                                             dst.index_k.size(), cudaMemcpyDeviceToHost, stream_));
         }
     }
     if (capture_mtp_kv && has_dspark_ && !mtp_window_kv_.empty()) {
@@ -687,11 +682,12 @@ RadixKVSnapshot DeepSeekV41Model::capture_kv_snapshot(int prefix_len,
         for (size_t m = 0; m < mtp_window_kv_.size(); ++m) {
             snap.mtp_window_kv_bytes[m].resize(static_cast<size_t>(win_rows) * row_bytes);
             if (win_rows > 0) {
-                SPARK_CUDA_CHECK(cudaMemcpy(snap.mtp_window_kv_bytes[m].data(), mtp_window_kv_[m].data(),
-                                            snap.mtp_window_kv_bytes[m].size(), cudaMemcpyDeviceToHost));
+                SPARK_CUDA_CHECK(cudaMemcpyAsync(snap.mtp_window_kv_bytes[m].data(), mtp_window_kv_[m].data(),
+                                                 snap.mtp_window_kv_bytes[m].size(), cudaMemcpyDeviceToHost, stream_));
             }
         }
     }
+    SPARK_CUDA_CHECK(cudaStreamSynchronize(stream_));
     if (last_main_hidden) snap.last_main_hidden_bf16 = *last_main_hidden;
     return snap;
 }
@@ -702,7 +698,9 @@ void DeepSeekV41Model::restore_kv_snapshot(const RadixKVSnapshot& snap,
     image_mask_history_.clear();
     active_kv_source_layer_ = snap.active_kv_source_layer;
     shared_topk_seqlen_ = 0;
+    shared_topk_sw_k_ = 0;
     shared_topk_comp_k_ = 0;
+    shared_topk_sw_len_ = 0;
     shared_cand_seqlen_ = 0;
     shared_candidates_width_ = 0;
 
