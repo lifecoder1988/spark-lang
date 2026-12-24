@@ -310,14 +310,17 @@ private:
                        float* out_tp_partial_f32 = nullptr,
                        bool use_seg_post_graph = false,
                        __nv_bfloat16* out_tp_partial_bf16 = nullptr,
-                       int row_off = 0);
+                       int row_off = 0,
+                       __nv_bfloat16* overlap_wo_mid_out = nullptr);
     void run_moe(int layer_id,
                  const __nv_bfloat16* x_norm,
                  __nv_bfloat16* moe_out,
                  int seqlen,
                  bool is_mtp = false,
                  int mtp_stage = 0,
-                 const uint8_t* image_mask_dev = nullptr);
+                 const uint8_t* image_mask_dev = nullptr,
+                 std::vector<Communicator::AsyncCommHandle>* out_async_ar = nullptr,
+                 int async_strip_rows = 0);
     void run_decode_ffn_block(int layer_id,
                               __nv_bfloat16* h_stream,
                               float* pre_mix,
@@ -475,6 +478,7 @@ private:
                                      std::vector<float>& logits, std::vector<int32_t>& greedy_ids,
                                      std::vector<kernels::TopKPair>& topk_pairs,
                                      bool& prefill_cancelled);
+    void batch_commit_prompt_radix(const BatchRequest& req, BatchActiveSlot& slot);
     void batch_admit_waiting_requests(const std::vector<BatchRequest>& requests,
                                       const std::function<void(int, int32_t)>& on_slot_token,
                                       const std::function<bool(int)>& should_stop_slot, BatchSchedulerCtx& ctx);
@@ -512,6 +516,21 @@ private:
                           const std::vector<int32_t>& token_history,
                           std::vector<std::future<std::vector<uint16_t>>>* engram_prefetch,
                           const uint8_t* image_mask_dev, bool restore_to_mark, size_t scratch_base_mark);
+    void run_attn_mhc_ffn_transition(int layer_id, int seqlen, const __nv_bfloat16* overlap_wo_mid,
+                                     __nv_bfloat16* sub_out, const __nv_bfloat16* h_stream,
+                                     const float* attn_pre, const float* attn_post, const float* attn_comb,
+                                     __nv_bfloat16* h_next, __nv_bfloat16* x_norm,
+                                     float* ffn_pre, float* ffn_post, float* ffn_comb);
+    void run_moe_mhc_post_transition(int layer_id, int seqlen, int strip_rows,
+                                     const std::vector<Communicator::AsyncCommHandle>& ar_handles,
+                                     const __nv_bfloat16* sub_out, const __nv_bfloat16* h_next,
+                                     const float* ffn_pre, const float* ffn_post, const float* ffn_comb,
+                                     __nv_bfloat16* h_stream, float* pre_mix,
+                                     __nv_bfloat16* shared_x_norm_buf, bool fuse_next_attn_norm);
+
+    void attn_project_wo(const std::string& pfx, const __nv_bfloat16* attn_o, __nv_bfloat16* attn_out,
+                         int seqlen, float* out_tp_partial_f32, __nv_bfloat16* out_tp_partial_bf16,
+                         __nv_bfloat16* overlap_wo_mid_out, std::chrono::steady_clock::time_point& tp);
 
     void attn_update_sliding_window(LayerKVCache& kc, const __nv_bfloat16* kv_norm, int seqlen, int start_pos,
                                     const __nv_bfloat16*& out_sw_kv, int& out_sw_len, int& out_sw_hist_len,
@@ -554,7 +573,10 @@ private:
     void moe_prepare_and_prelaunch_shared(const __nv_bfloat16* x_norm, __nv_bfloat16* moe_out, MoeDispatchCtx& ctx);
     void moe_run_fused_decode(const __nv_bfloat16* x_norm, __nv_bfloat16* moe_out, MoeDispatchCtx& ctx);
     void moe_run_bucketed_fallback(const __nv_bfloat16* x_norm, MoeDispatchCtx& ctx);
-    void moe_finish_shared_and_allreduce(const __nv_bfloat16* x_norm, __nv_bfloat16* moe_out, const MoeDispatchCtx& ctx);
+    void moe_finish_shared_and_allreduce(const __nv_bfloat16* x_norm, __nv_bfloat16* moe_out,
+                                         const MoeDispatchCtx& ctx,
+                                         std::vector<Communicator::AsyncCommHandle>* out_async_ar = nullptr,
+                                         int async_strip_rows = 0);
 
     std::shared_ptr<WeightStore> weights_;
     std::shared_ptr<Communicator> comm_;
@@ -682,6 +704,8 @@ private:
     uint64_t argmax_doorbell_seq_ = 0;
 
     int active_kv_source_layer_ = -1;
+    const uint8_t* active_qr_fp8_ = nullptr;
+    const uint8_t* active_qr_sc_ = nullptr;
     GpuBuffer shared_topk_idxs_dev_;
     int shared_topk_seqlen_ = 0;
     int shared_topk_sw_k_ = 0;

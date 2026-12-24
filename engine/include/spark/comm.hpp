@@ -30,6 +30,24 @@ public:
     // In-place BF16 sum AllReduce (accumulated in FP32 to avoid precision loss).
     virtual void all_reduce_sum_bf16(uint16_t* buf, size_t count, cudaStream_t stream) = 0;
 
+    using AsyncCommHandle = uint64_t;
+
+    // Enqueue asynchronous in-place BF16 sum AllReduce ordered after prior work on `compute_stream`.
+    // Default implementation executes synchronously on `compute_stream` and returns 0.
+    virtual AsyncCommHandle all_reduce_sum_bf16_async(uint16_t* buf, size_t count, cudaStream_t compute_stream) {
+        all_reduce_sum_bf16(buf, count, compute_stream);
+        return 0;
+    }
+
+    // Order subsequent work on `compute_stream` after completion of `handle` (no-op when handle == 0).
+    virtual void wait_all_reduce_async(AsyncCommHandle handle, cudaStream_t compute_stream) {
+        (void)handle;
+        (void)compute_stream;
+    }
+
+    // True when AllReduce uses non-blocking NVLink-C2C GPU-doorbell ring pipelining directly on `stream`.
+    virtual bool has_c2c_pipelined_allreduce() const noexcept { return false; }
+
     // AllGather FP32 slices: sendbuf [local_count] -> recvbuf [world_size * local_count] (or variable counts).
     virtual void all_gather_f32(const float* sendbuf, float* recvbuf, size_t local_count, cudaStream_t stream) = 0;
 

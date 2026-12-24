@@ -23,6 +23,8 @@ namespace rdma_internal {
 
 struct AsyncC2cDesc {
     uint64_t seq = 0;
+    size_t tx_off = 0;
+    size_t rx_off = 0;
     size_t b0 = 0;
     size_t b1 = 0;
     bool dual_rail = false;
@@ -30,12 +32,15 @@ struct AsyncC2cDesc {
 };
 
 struct RdmaCommunicator::RdmaC2cProxyState {
-    static constexpr size_t kQueueCap = 32;  // Power of two (>= RDMA_ASYNC_RING_SLOTS)
+    static constexpr size_t kQueueCap = 4096;  // Power of two (supports full 40-layer prefill queued ahead)
 
     C2cRdmaMailbox* mbox_host = nullptr;
     C2cRdmaMailbox* mbox_dev = nullptr;
     AsyncC2cDesc ring[kQueueCap]{};
 
+    uint64_t next_submit_seq = 0;
+    uint64_t small_cursor = 0;
+    uint64_t large_cursor = 0;
     std::atomic<uint64_t> submitted_seq{0};
     std::atomic<uint64_t> completed_seq{0};
     std::atomic<bool> sleeping{false};
@@ -155,7 +160,6 @@ void RdmaCommunicator::init_c2c_async_proxy() {
         }
     }
     if (world_size_ == 3) {
-        const int p_lo = (rank_ == 0) ? 1 : 0;
         const int p_hi = (rank_ == 2) ? 1 : 2;
         if (!peers_[p_hi].rails[0].shared_lo_send_mr) local_c2c = false;
         if (local_dual && !peers_[p_hi].rails[1].shared_lo_send_mr) local_dual = false;
@@ -229,12 +233,10 @@ void RdmaCommunicator::drain_async_c2c(bool sync_gpu_stream) {
     }
 }
 
-void RdmaCommunicator::c2c_proxy_exec_2node(uint64_t seq, size_t b0, size_t b1, bool dual_rail) {
+void RdmaCommunicator::c2c_proxy_exec_2node(
+    uint64_t seq, size_t tx_off, size_t rx_off, size_t b0, size_t b1, bool dual_rail) {
     const int peer = 1 - rank_;
     PeerConn& pc = peers_[peer];
-    const size_t slot = static_cast<size_t>(seq & (RDMA_ASYNC_RING_SLOTS - 1));
-    const size_t tx_off = RDMA_ASYNC_TX_BASE + slot * RDMA_C2C_DOORBELL_MAX_BYTES;
-    const size_t rx_off = RDMA_ASYNC_RX_BASE + slot * RDMA_C2C_DOORBELL_MAX_BYTES;
 
     uint32_t spins = 0;
     const auto tx_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
@@ -262,14 +264,12 @@ void RdmaCommunicator::c2c_proxy_exec_2node(uint64_t seq, size_t b0, size_t b1, 
     }
 }
 
-void RdmaCommunicator::c2c_proxy_exec_3node(uint64_t seq, size_t b0, size_t b1, bool dual_rail, bool share_lo) {
+void RdmaCommunicator::c2c_proxy_exec_3node(
+    uint64_t seq, size_t tx_off, size_t rx_off, size_t b0, size_t b1, bool dual_rail, bool share_lo) {
     const int p_lo = (rank_ == 0) ? 1 : 0;
     const int p_hi = (rank_ == 2) ? 1 : 2;
     PeerConn& pc_lo = peers_[p_lo];
     PeerConn& pc_hi = peers_[p_hi];
-    const size_t slot = static_cast<size_t>(seq & (RDMA_ASYNC_RING_SLOTS - 1));
-    const size_t tx_off = RDMA_ASYNC_TX_BASE + slot * RDMA_C2C_DOORBELL_MAX_BYTES;
-    const size_t rx_off = RDMA_ASYNC_RX_BASE + slot * RDMA_C2C_DOORBELL_MAX_BYTES;
 
     uint32_t spins = 0;
     const auto tx_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
@@ -316,9 +316,9 @@ void RdmaCommunicator::c2c_proxy_worker_loop() {
             const AsyncC2cDesc desc = c2c_proxy_->ring[next_seq & (RdmaC2cProxyState::kQueueCap - 1)];
             try {
                 if (world_size_ == 2) {
-                    c2c_proxy_exec_2node(next_seq, desc.b0, desc.b1, desc.dual_rail);
+                    c2c_proxy_exec_2node(next_seq, desc.tx_off, desc.rx_off, desc.b0, desc.b1, desc.dual_rail);
                 } else {
-                    c2c_proxy_exec_3node(next_seq, desc.b0, desc.b1, desc.dual_rail, desc.share_lo);
+                    c2c_proxy_exec_3node(next_seq, desc.tx_off, desc.rx_off, desc.b0, desc.b1, desc.dual_rail, desc.share_lo);
                 }
                 __atomic_store_n(&c2c_proxy_->mbox_host->async_rx_seq, next_seq, __ATOMIC_RELEASE);
                 c2c_proxy_->completed_seq.store(next_seq, std::memory_order_release);
@@ -354,74 +354,61 @@ void RdmaCommunicator::c2c_proxy_worker_loop() {
     }
 }
 
-void RdmaCommunicator::enqueue_c2c_async_2node(void* buf, uint64_t seq, size_t tx_off, size_t rx_off,
-                                               size_t b0, size_t b1, size_t c0, size_t c1,
-                                               bool use_dual, bool is_bf16, cudaStream_t stream) {
+void RdmaCommunicator::enqueue_c2c_stage(const void* buf, uint64_t seq, size_t tx_off, size_t rx_off,
+                                         size_t b0, size_t b1, bool use_dual, cudaStream_t stream) {
     const uint8_t* src_b = static_cast<const uint8_t*>(buf);
-    PeerConn& pc = peers_[1 - rank_];
-    PeerRailQp& q0 = pc.rails[0];
-    void* tx0 = static_cast<uint8_t*>(q0.send_dev) + tx_off;
-    void* tx1 = use_dual ? (static_cast<uint8_t*>(pc.rails[1].send_dev) + tx_off) : nullptr;
+    const int tx_peer = (world_size_ == 2) ? (1 - rank_) : ((rank_ == 0) ? 1 : 0);
+    PeerConn& pc_tx = peers_[tx_peer];
+    void* tx0 = static_cast<uint8_t*>(pc_tx.rails[0].send_dev) + tx_off;
+    void* tx1 = use_dual ? (static_cast<uint8_t*>(pc_tx.rails[1].send_dev) + tx_off) : nullptr;
+    uint32_t* blk_cnt_p = ((b0 + b1) > 65536u) ? &c2c_proxy_->mbox_dev->stage_blk_cnt[seq & 3u] : nullptr;
     kernels::launch_stage_and_signal_sys(
         src_b, tx0, b0, use_dual ? (src_b + b0) : nullptr, tx1, b1,
-        &c2c_proxy_->mbox_dev->async_tx_seq, seq, stream);
+        &c2c_proxy_->mbox_dev->async_tx_seq, seq, stream, blk_cnt_p);
 
-    c2c_proxy_->ring[seq & (RdmaC2cProxyState::kQueueCap - 1)] = AsyncC2cDesc{seq, b0, b1, use_dual, false};
+    const bool share_lo = (world_size_ == 3);
+    c2c_proxy_->ring[seq & (RdmaC2cProxyState::kQueueCap - 1)] =
+        AsyncC2cDesc{seq, tx_off, rx_off, b0, b1, use_dual, share_lo};
     c2c_proxy_->submitted_seq.store(seq, std::memory_order_release);
     if (c2c_proxy_->sleeping.load(std::memory_order_seq_cst)) {
         std::lock_guard<std::mutex> lk(c2c_proxy_->mu);
         c2c_proxy_->cv.notify_one();
     }
-
-    const void* rx0 = static_cast<const uint8_t*>(q0.recv_dev) + rx_off;
-    const auto* rx_seq_p = &c2c_proxy_->mbox_dev->async_rx_seq;
-    const auto* abort_p = &c2c_proxy_->mbox_dev->async_abort;
-    if (is_bf16) {
-        kernels::launch_c2c_wait_and_add_bf16_inplace(
-            static_cast<__nv_bfloat16*>(buf), static_cast<const __nv_bfloat16*>(rx0), c0, rx_seq_p, abort_p, seq, stream);
-        if (use_dual && c1 > 0) {
-            const void* rx1 = static_cast<const uint8_t*>(pc.rails[1].recv_dev) + rx_off;
-            kernels::launch_c2c_wait_and_add_bf16_inplace(
-                static_cast<__nv_bfloat16*>(buf) + c0, static_cast<const __nv_bfloat16*>(rx1), c1, rx_seq_p, abort_p, seq, stream);
-        }
-    } else {
-        kernels::launch_c2c_wait_and_add_f32_inplace(
-            static_cast<float*>(buf), static_cast<const float*>(rx0), c0, rx_seq_p, abort_p, seq, stream);
-        if (use_dual && c1 > 0) {
-            const void* rx1 = static_cast<const uint8_t*>(pc.rails[1].recv_dev) + rx_off;
-            kernels::launch_c2c_wait_and_add_f32_inplace(
-                static_cast<float*>(buf) + c0, static_cast<const float*>(rx1), c1, rx_seq_p, abort_p, seq, stream);
-        }
-    }
 }
 
-void RdmaCommunicator::enqueue_c2c_async_3node(void* buf, uint64_t seq, size_t tx_off, size_t rx_off,
-                                               size_t b0, size_t b1, size_t c0, size_t c1,
-                                               bool use_dual, bool is_bf16, cudaStream_t stream) {
-    const uint8_t* src_b = static_cast<const uint8_t*>(buf);
+void RdmaCommunicator::enqueue_c2c_wait_reduce(void* buf, uint64_t seq, size_t rx_off,
+                                               size_t c0, size_t c1, bool use_dual, bool is_bf16, cudaStream_t stream) {
+    const auto* rx_seq_p = &c2c_proxy_->mbox_dev->async_rx_seq;
+    const auto* abort_p = &c2c_proxy_->mbox_dev->async_abort;
+    if (world_size_ == 2) {
+        PeerConn& pc = peers_[1 - rank_];
+        const void* rx0 = static_cast<const uint8_t*>(pc.rails[0].recv_dev) + rx_off;
+        if (is_bf16) {
+            kernels::launch_c2c_wait_and_add_bf16_inplace(
+                static_cast<__nv_bfloat16*>(buf), static_cast<const __nv_bfloat16*>(rx0), c0, rx_seq_p, abort_p, seq, stream);
+            if (use_dual && c1 > 0) {
+                const void* rx1 = static_cast<const uint8_t*>(pc.rails[1].recv_dev) + rx_off;
+                kernels::launch_c2c_wait_and_add_bf16_inplace(
+                    static_cast<__nv_bfloat16*>(buf) + c0, static_cast<const __nv_bfloat16*>(rx1), c1, rx_seq_p, abort_p, seq, stream);
+            }
+        } else {
+            kernels::launch_c2c_wait_and_add_f32_inplace(
+                static_cast<float*>(buf), static_cast<const float*>(rx0), c0, rx_seq_p, abort_p, seq, stream);
+            if (use_dual && c1 > 0) {
+                const void* rx1 = static_cast<const uint8_t*>(pc.rails[1].recv_dev) + rx_off;
+                kernels::launch_c2c_wait_and_add_f32_inplace(
+                    static_cast<float*>(buf) + c0, static_cast<const float*>(rx1), c1, rx_seq_p, abort_p, seq, stream);
+            }
+        }
+        return;
+    }
+
     const int p_lo = (rank_ == 0) ? 1 : 0;
     const int p_hi = (rank_ == 2) ? 1 : 2;
     PeerConn& pc_lo = peers_[p_lo];
     PeerConn& pc_hi = peers_[p_hi];
-    PeerRailQp& lo0 = pc_lo.rails[0];
-    PeerRailQp& hi0 = pc_hi.rails[0];
-    void* tx0 = static_cast<uint8_t*>(lo0.send_dev) + tx_off;
-    void* tx1 = use_dual ? (static_cast<uint8_t*>(pc_lo.rails[1].send_dev) + tx_off) : nullptr;
-    kernels::launch_stage_and_signal_sys(
-        src_b, tx0, b0, use_dual ? (src_b + b0) : nullptr, tx1, b1,
-        &c2c_proxy_->mbox_dev->async_tx_seq, seq, stream);
-
-    c2c_proxy_->ring[seq & (RdmaC2cProxyState::kQueueCap - 1)] = AsyncC2cDesc{seq, b0, b1, use_dual, true};
-    c2c_proxy_->submitted_seq.store(seq, std::memory_order_release);
-    if (c2c_proxy_->sleeping.load(std::memory_order_seq_cst)) {
-        std::lock_guard<std::mutex> lk(c2c_proxy_->mu);
-        c2c_proxy_->cv.notify_one();
-    }
-
-    const void* rx_lo0 = static_cast<const uint8_t*>(lo0.recv_dev) + rx_off;
-    const void* rx_hi0 = static_cast<const uint8_t*>(hi0.recv_dev) + rx_off;
-    const auto* rx_seq_p = &c2c_proxy_->mbox_dev->async_rx_seq;
-    const auto* abort_p = &c2c_proxy_->mbox_dev->async_abort;
+    const void* rx_lo0 = static_cast<const uint8_t*>(pc_lo.rails[0].recv_dev) + rx_off;
+    const void* rx_hi0 = static_cast<const uint8_t*>(pc_hi.rails[0].recv_dev) + rx_off;
     if (is_bf16) {
         kernels::launch_c2c_wait_and_add3_bf16_inplace(
             static_cast<__nv_bfloat16*>(buf), static_cast<const __nv_bfloat16*>(rx_lo0),
@@ -452,8 +439,7 @@ bool RdmaCommunicator::try_all_reduce_c2c_async(void* buf,
                                                 size_t bytes,
                                                 bool is_bf16,
                                                 cudaStream_t stream) {
-    (void)count;
-    if (!cluster_c2c_async_ok_ || !c2c_proxy_ || bytes == 0 || bytes > RDMA_C2C_DOORBELL_MAX_BYTES) {
+    if (!cluster_c2c_async_ok_ || !c2c_proxy_ || count == 0 || bytes == 0) {
         return false;
     }
     cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
@@ -464,27 +450,66 @@ bool RdmaCommunicator::try_all_reduce_c2c_async(void* buf,
         drain_async_c2c(false);
     }
 
-    const bool use_dual = cluster_dual_rail_ok_ && (bytes >= dual_rail_threshold_bytes());
+    auto alloc_seq = [&]() -> uint64_t {
+        const uint64_t s = ++c2c_proxy_->next_submit_seq;
+        while (s - c2c_proxy_->completed_seq.load(std::memory_order_acquire) >= (RdmaC2cProxyState::kQueueCap - 1)) {
+            if (c2c_proxy_->has_error.load(std::memory_order_acquire)) drain_async_c2c(false);
+            cpu_relax_spin();
+        }
+        return s;
+    };
     const size_t elem_sz = is_bf16 ? sizeof(uint16_t) : sizeof(float);
-    const size_t b0 = use_dual ? ((bytes / 2) & ~static_cast<size_t>(63)) : bytes;
-    const size_t b1 = use_dual ? (bytes - b0) : 0;
-    const size_t c0 = b0 / elem_sz;
-    const size_t c1 = b1 / elem_sz;
 
-    const uint64_t seq = c2c_proxy_->submitted_seq.load(std::memory_order_relaxed) + 1;
-    while (seq - c2c_proxy_->completed_seq.load(std::memory_order_acquire) >= (RDMA_ASYNC_RING_SLOTS - 1)) {
-        if (c2c_proxy_->has_error.load(std::memory_order_acquire)) drain_async_c2c(false);
-        cpu_relax_spin();
+    if (bytes <= RDMA_C2C_DOORBELL_MAX_BYTES) {
+        const bool use_dual = cluster_dual_rail_ok_ && (bytes >= dual_rail_threshold_bytes());
+        const size_t b0 = use_dual ? ((bytes / 2) & ~static_cast<size_t>(63)) : bytes;
+        const size_t b1 = use_dual ? (bytes - b0) : 0;
+        const uint64_t seq = alloc_seq();
+        const size_t slot = static_cast<size_t>((c2c_proxy_->small_cursor++) & (RDMA_ASYNC_RING_SLOTS - 1));
+        const size_t tx_off = RDMA_ASYNC_TX_BASE + slot * RDMA_C2C_DOORBELL_MAX_BYTES;
+        const size_t rx_off = RDMA_ASYNC_RX_BASE + slot * RDMA_C2C_DOORBELL_MAX_BYTES;
+        enqueue_c2c_stage(buf, seq, tx_off, rx_off, b0, b1, use_dual, stream);
+        enqueue_c2c_wait_reduce(buf, seq, rx_off, b0 / elem_sz, b1 / elem_sz, use_dual, is_bf16, stream);
+        c2c_proxy_->last_gpu_stream = stream;
+        c2c_proxy_->gpu_inflight = true;
+        return true;
     }
 
-    const size_t slot = static_cast<size_t>(seq & (RDMA_ASYNC_RING_SLOTS - 1));
-    const size_t tx_off = RDMA_ASYNC_TX_BASE + slot * RDMA_C2C_DOORBELL_MAX_BYTES;
-    const size_t rx_off = RDMA_ASYNC_RX_BASE + slot * RDMA_C2C_DOORBELL_MAX_BYTES;
-    if (world_size_ == 2) {
-        enqueue_c2c_async_2node(buf, seq, tx_off, rx_off, b0, b1, c0, c1, use_dual, is_bf16, stream);
-    } else {
-        enqueue_c2c_async_3node(buf, seq, tx_off, rx_off, b0, b1, c0, c1, use_dual, is_bf16, stream);
+    // Large payload (> 256 KiB): 4-slot x 4 MiB dual-rail lookahead-1 software-pipelined ring in [8..16 / 16..24 MiB).
+    const size_t max_cb = cluster_dual_rail_ok_ ? (2 * RDMA_LARGE_C2C_SLOT_BYTES - 128) : RDMA_LARGE_C2C_SLOT_BYTES;
+    const size_t chunk_elems = max_cb / elem_sz;
+    const size_t n_chunks = (count + chunk_elems - 1) / chunk_elems;
+    struct ChunkInfo {
+        uint8_t* ptr = nullptr;
+        uint64_t seq = 0;
+        size_t rx_off = 0;
+        size_t c0 = 0;
+        size_t c1 = 0;
+        bool dual = false;
+    };
+    auto issue_large_stage = [&](size_t ci) -> ChunkInfo {
+        const size_t elem_off = ci * chunk_elems;
+        const size_t ce = std::min(chunk_elems, count - elem_off);
+        const size_t cb = ce * elem_sz;
+        const bool use_dual = cluster_dual_rail_ok_ && (cb >= dual_rail_threshold_bytes());
+        const size_t b0 = use_dual ? ((cb / 2) & ~static_cast<size_t>(63)) : cb;
+        const size_t b1 = use_dual ? (cb - b0) : 0;
+        const uint64_t seq = alloc_seq();
+        const size_t slot = static_cast<size_t>((c2c_proxy_->large_cursor++) & (RDMA_LARGE_C2C_SLOTS - 1));
+        const size_t tx_off = RDMA_LARGE_C2C_TX_BASE + slot * RDMA_LARGE_C2C_SLOT_BYTES;
+        const size_t rx_off = RDMA_LARGE_C2C_RX_BASE + slot * RDMA_LARGE_C2C_SLOT_BYTES;
+        uint8_t* cptr = static_cast<uint8_t*>(buf) + elem_off * elem_sz;
+        enqueue_c2c_stage(cptr, seq, tx_off, rx_off, b0, b1, use_dual, stream);
+        return ChunkInfo{cptr, seq, rx_off, b0 / elem_sz, b1 / elem_sz, use_dual};
+    };
+
+    ChunkInfo prev = issue_large_stage(0);
+    for (size_t ci = 1; ci < n_chunks; ++ci) {
+        ChunkInfo cur = issue_large_stage(ci);
+        enqueue_c2c_wait_reduce(prev.ptr, prev.seq, prev.rx_off, prev.c0, prev.c1, prev.dual, is_bf16, stream);
+        prev = cur;
     }
+    enqueue_c2c_wait_reduce(prev.ptr, prev.seq, prev.rx_off, prev.c0, prev.c1, prev.dual, is_bf16, stream);
 
     c2c_proxy_->last_gpu_stream = stream;
     c2c_proxy_->gpu_inflight = true;

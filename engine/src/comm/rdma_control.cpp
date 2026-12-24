@@ -475,10 +475,10 @@ void RdmaCommunicator::setup_peer_rails(int p) {
 
 void RdmaCommunicator::alloc_and_pin_rail_mrs(RdmaRail& rl, PeerRailQp& pq) {
     void *sb = nullptr, *rb = nullptr;
-    if (posix_memalign(&sb, 4096, RDMA_STAGE_BYTES) != 0) {
+    if (posix_memalign(&sb, 4096, RDMA_SEND_MR_BYTES) != 0) {
         throw std::runtime_error("posix_memalign failed for RDMA send stage buffer");
     }
-    if (posix_memalign(&rb, 4096, 2 * RDMA_STAGE_BYTES) != 0) {
+    if (posix_memalign(&rb, 4096, RDMA_RECV_MR_BYTES) != 0) {
         std::free(sb);
         throw std::runtime_error("posix_memalign failed for RDMA recv stage buffer");
     }
@@ -487,18 +487,18 @@ void RdmaCommunicator::alloc_and_pin_rail_mrs(RdmaRail& rl, PeerRailQp& pq) {
     pq.send_dev = nullptr;
     pq.recv_dev = nullptr;
     pq.recv_slot = 0;
-    std::memset(pq.send_buf, 0, RDMA_STAGE_BYTES);
-    std::memset(pq.recv_buf, 0, 2 * RDMA_STAGE_BYTES);
-    pq.send_mr = ibv_reg_mr(rl.pd, pq.send_buf, RDMA_STAGE_BYTES,
+    std::memset(pq.send_buf, 0, RDMA_SEND_MR_BYTES);
+    std::memset(pq.recv_buf, 0, RDMA_RECV_MR_BYTES);
+    pq.send_mr = ibv_reg_mr(rl.pd, pq.send_buf, RDMA_SEND_MR_BYTES,
                             IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE);
-    pq.recv_mr = ibv_reg_mr(rl.pd, pq.recv_buf, 2 * RDMA_STAGE_BYTES,
+    pq.recv_mr = ibv_reg_mr(rl.pd, pq.recv_buf, RDMA_RECV_MR_BYTES,
                             IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE);
     if (!pq.send_mr || !pq.recv_mr) throw std::runtime_error("ibv_reg_mr failed on rail " + rl.hca_name);
 
     // Pin RDMA MRs in CUDA so GPU <-> CX7 MR uses direct DMA with zero bounce copies!
     // Ignore gracefully when running host-only RDMA benchmarks without a CUDA context.
-    if (cudaHostRegister(pq.send_buf, RDMA_STAGE_BYTES, cudaHostRegisterMapped) == cudaSuccess) {
-        if (cudaHostRegister(pq.recv_buf, 2 * RDMA_STAGE_BYTES, cudaHostRegisterMapped) == cudaSuccess) {
+    if (cudaHostRegister(pq.send_buf, RDMA_SEND_MR_BYTES, cudaHostRegisterMapped) == cudaSuccess) {
+        if (cudaHostRegister(pq.recv_buf, RDMA_RECV_MR_BYTES, cudaHostRegisterMapped) == cudaSuccess) {
             pq.cuda_pinned = true;
             if (cudaHostGetDevicePointer(&pq.send_dev, pq.send_buf, 0) != cudaSuccess) {
                 pq.send_dev = nullptr;
@@ -622,6 +622,7 @@ void RdmaCommunicator::setup_one_rail_qp(int p, int qp_slot, int local_rail_idx)
 
 void RdmaCommunicator::broadcast_ctrl_bytes_host(void* buf, size_t bytes, int root) {
     if (bytes == 0) return;
+    drain_overlap_worker();
     if (root < 0 || root >= world_size_) {
         throw std::runtime_error("Invalid broadcast root rank");
     }

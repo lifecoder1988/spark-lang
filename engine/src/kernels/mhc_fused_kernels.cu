@@ -203,17 +203,36 @@ __global__ void hc_mixes_proj_tc_kernel(
 
         #pragma unroll
         for (int ki = 0; ki < 64; ki += 16) {
-            uint32_t a0 = *reinterpret_cast<const uint32_t*>(&s_x[r0][ki + t4 * 2]);
-            uint32_t a1 = *reinterpret_cast<const uint32_t*>(&s_x[r1][ki + t4 * 2]);
-            uint32_t a2 = *reinterpret_cast<const uint32_t*>(&s_x[r0][ki + t4 * 2 + 8]);
-            uint32_t a3 = *reinterpret_cast<const uint32_t*>(&s_x[r1][ki + t4 * 2 + 8]);
+            uint32_t a0, a1, a2, a3;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+            uint32_t addr_a = static_cast<uint32_t>(__cvta_generic_to_shared(&s_x[wid * 16 + (lane & 15)][ki + ((lane >> 4) * 8)]));
+            asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                         : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3) : "r"(addr_a));
+#else
+            a0 = *reinterpret_cast<const uint32_t*>(&s_x[r0][ki + t4 * 2]);
+            a1 = *reinterpret_cast<const uint32_t*>(&s_x[r1][ki + t4 * 2]);
+            a2 = *reinterpret_cast<const uint32_t*>(&s_x[r0][ki + t4 * 2 + 8]);
+            a3 = *reinterpret_cast<const uint32_t*>(&s_x[r1][ki + t4 * 2 + 8]);
+#endif
             #pragma unroll
             for (int ni = 0; ni < 3; ++ni) {
+                uint32_t bhi0, bhi1, blo0, blo1;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                const int w_ld_r = ni * 8 + (lane & 7);
+                const int w_ld_c = ki + (((lane >> 3) & 1) * 8);
+                uint32_t addr_hi = static_cast<uint32_t>(__cvta_generic_to_shared(&s_w_hi[w_ld_r][w_ld_c]));
+                uint32_t addr_lo = static_cast<uint32_t>(__cvta_generic_to_shared(&s_w_lo[w_ld_r][w_ld_c]));
+                asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n"
+                             : "=r"(bhi0), "=r"(bhi1) : "r"(addr_hi));
+                asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n"
+                             : "=r"(blo0), "=r"(blo1) : "r"(addr_lo));
+#else
                 const int wn = ni * 8 + grp;
-                uint32_t bhi0 = *reinterpret_cast<const uint32_t*>(&s_w_hi[wn][ki + t4 * 2]);
-                uint32_t bhi1 = *reinterpret_cast<const uint32_t*>(&s_w_hi[wn][ki + t4 * 2 + 8]);
-                uint32_t blo0 = *reinterpret_cast<const uint32_t*>(&s_w_lo[wn][ki + t4 * 2]);
-                uint32_t blo1 = *reinterpret_cast<const uint32_t*>(&s_w_lo[wn][ki + t4 * 2 + 8]);
+                bhi0 = *reinterpret_cast<const uint32_t*>(&s_w_hi[wn][ki + t4 * 2]);
+                bhi1 = *reinterpret_cast<const uint32_t*>(&s_w_hi[wn][ki + t4 * 2 + 8]);
+                blo0 = *reinterpret_cast<const uint32_t*>(&s_w_lo[wn][ki + t4 * 2]);
+                blo1 = *reinterpret_cast<const uint32_t*>(&s_w_lo[wn][ki + t4 * 2 + 8]);
+#endif
                 hc_mma_m16n8k16_bf16(acc_hi[ni][0], acc_hi[ni][1], acc_hi[ni][2], acc_hi[ni][3],
                                      a0, a1, a2, a3, bhi0, bhi1);
                 hc_mma_m16n8k16_bf16(acc_lo[ni][0], acc_lo[ni][1], acc_lo[ni][2], acc_lo[ni][3],

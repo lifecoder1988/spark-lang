@@ -73,6 +73,7 @@ void RdmaCommunicator::ensure_d2h_pipeline() {
 
 void RdmaCommunicator::all_reduce_sum_f32_host(float* buf, size_t count) {
     if (count == 0) return;
+    drain_overlap_worker();
     const size_t max_elems = RDMA_STAGE_BYTES / sizeof(float);
     if (count > max_elems) {
         for (size_t off = 0; off < count; off += max_elems) {
@@ -306,6 +307,10 @@ template <typename ElemT, typename LaunchAdd3Fn, typename TailFn>
 bool RdmaCommunicator::try_all_reduce_3node_pipelined(ElemT* buf, size_t count, cudaStream_t stream,
                                                       LaunchAdd3Fn&& launch_add3, TailFn&& run_tail) {
     if (world_size_ != 3) return false;
+    const size_t total_bytes = count * sizeof(ElemT);
+    if (total_bytes < (1024ULL * 1024ULL)) return false;
+    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess && cap_st != cudaStreamCaptureStatusNone) return false;
     const int p_lo = (rank_ == 0) ? 1 : 0;
     const int p_hi = (rank_ == 2) ? 1 : 2;
     PeerConn& pc_lo = peers_[p_lo], &pc_hi = peers_[p_hi];
@@ -315,8 +320,13 @@ bool RdmaCommunicator::try_all_reduce_3node_pipelined(ElemT* buf, size_t count, 
     if (!lo0.cuda_pinned || !lo1.cuda_pinned || !hi0.cuda_pinned || !hi1.cuda_pinned) return false;
     if (!lo0.recv_dev || !lo1.recv_dev || !hi0.recv_dev || !hi1.recv_dev) return false;
 
+    size_t pipe_chunk_bytes = RDMA_STAGE_BYTES - 128;
+    if (total_bytes <= (4ULL * 1024ULL * 1024ULL)) pipe_chunk_bytes = 512ULL * 1024ULL;
+    else if (total_bytes <= (16ULL * 1024ULL * 1024ULL)) pipe_chunk_bytes = 2ULL * 1024ULL * 1024ULL;
+    else if (total_bytes <= (64ULL * 1024ULL * 1024ULL)) pipe_chunk_bytes = 4ULL * 1024ULL * 1024ULL;
+
     const size_t half_stage = RDMA_STAGE_BYTES / 2;
-    const size_t chunk_elems = (RDMA_STAGE_BYTES - 128) / sizeof(ElemT);
+    const size_t chunk_elems = pipe_chunk_bytes / sizeof(ElemT);
     const size_t dual_min_elems = (dual_rail_threshold_bytes() + sizeof(ElemT) - 1) / sizeof(ElemT);
     const size_t n_pipe = count / chunk_elems;
     const size_t rem_elems = count - n_pipe * chunk_elems;
@@ -383,8 +393,11 @@ bool RdmaCommunicator::try_all_reduce_3node_pipelined(ElemT* buf, size_t count, 
 
 void RdmaCommunicator::all_reduce_sum_f32(float* buf, size_t count, cudaStream_t stream) {
     if (count == 0) return;
+    drain_overlap_worker();
+    const size_t bytes = count * sizeof(float);
+    if (try_all_reduce_c2c_async(buf, count, bytes, /*is_bf16=*/false, stream)) return;
     const size_t max_elems = RDMA_STAGE_BYTES / sizeof(float);
-    if (count > max_elems) {
+    if (world_size_ == 3 && bytes >= (1024ULL * 1024ULL)) {
         const bool ok = try_all_reduce_3node_pipelined(
             buf, count, stream,
             [&](float* dst, const uint8_t* p0, const uint8_t* p1, size_t n) {
@@ -393,13 +406,11 @@ void RdmaCommunicator::all_reduce_sum_f32(float* buf, size_t count, cudaStream_t
             },
             [&](float* dst, size_t n, size_t b) { all_reduce_f32_3node(dst, n, b, stream); });
         if (ok) return;
+    }
+    if (count > max_elems) {
         for (size_t off = 0; off < count; off += max_elems) {
             all_reduce_sum_f32(buf + off, std::min(max_elems, count - off), stream);
         }
-        return;
-    }
-    const size_t bytes = count * sizeof(float);
-    if (try_all_reduce_c2c_async(buf, count, bytes, /*is_bf16=*/false, stream)) {
         return;
     }
     if (world_size_ == 2 && bytes <= RDMA_STAGE_BYTES) {
@@ -586,8 +597,16 @@ void RdmaCommunicator::all_reduce_bf16_3node(uint16_t* buf, size_t count, size_t
 
 void RdmaCommunicator::all_reduce_sum_bf16(uint16_t* buf, size_t count, cudaStream_t stream) {
     if (count == 0) return;
+    drain_overlap_worker();
+    all_reduce_bf16_on_stream(buf, count, stream);
+}
+
+void RdmaCommunicator::all_reduce_bf16_on_stream(uint16_t* buf, size_t count, cudaStream_t stream) {
+    if (count == 0) return;
+    const size_t bytes = count * sizeof(uint16_t);
+    if (try_all_reduce_c2c_async(buf, count, bytes, /*is_bf16=*/true, stream)) return;
     const size_t max_elems = RDMA_STAGE_BYTES / sizeof(uint16_t);
-    if (count > max_elems) {
+    if (world_size_ == 3 && bytes >= (1024ULL * 1024ULL)) {
         const bool ok = try_all_reduce_3node_pipelined(
             buf, count, stream,
             [&](uint16_t* dst, const uint8_t* p0, const uint8_t* p1, size_t n) {
@@ -598,13 +617,11 @@ void RdmaCommunicator::all_reduce_sum_bf16(uint16_t* buf, size_t count, cudaStre
             },
             [&](uint16_t* dst, size_t n, size_t b) { all_reduce_bf16_3node(dst, n, b, stream); });
         if (ok) return;
-        for (size_t off = 0; off < count; off += max_elems) {
-            all_reduce_sum_bf16(buf + off, std::min(max_elems, count - off), stream);
-        }
-        return;
     }
-    const size_t bytes = count * sizeof(uint16_t);
-    if (try_all_reduce_c2c_async(buf, count, bytes, /*is_bf16=*/true, stream)) {
+    if (count > max_elems) {
+        for (size_t off = 0; off < count; off += max_elems) {
+            all_reduce_bf16_on_stream(buf + off, std::min(max_elems, count - off), stream);
+        }
         return;
     }
     if (world_size_ == 2 && bytes <= RDMA_STAGE_BYTES) {
@@ -638,6 +655,7 @@ void RdmaCommunicator::all_reduce_sum_bf16(uint16_t* buf, size_t count, cudaStre
 }
 
 void RdmaCommunicator::all_gather_f32(const float* sendbuf, float* recvbuf, size_t local_count, cudaStream_t stream) {
+    drain_overlap_worker();
     const uint64_t my_cnt = static_cast<uint64_t>(local_count);
     std::vector<uint64_t> counts(static_cast<size_t>(world_size_), 0);
     all_gather_bytes_host(&my_cnt, counts.data(), sizeof(uint64_t));
@@ -694,6 +712,7 @@ void RdmaCommunicator::all_gather_f32(const float* sendbuf, float* recvbuf, size
 
 void RdmaCommunicator::all_gather_bytes_host(const void* sendbuf, void* recvbuf, size_t local_bytes) {
     if (local_bytes == 0) return;
+    drain_overlap_worker();
     if (local_bytes > RDMA_ASYNC_TX_BASE) drain_async_c2c(true);
     const uint8_t* src = static_cast<const uint8_t*>(sendbuf);
     uint8_t* dst_base = static_cast<uint8_t*>(recvbuf);
@@ -726,6 +745,7 @@ void RdmaCommunicator::all_gather_bytes_host(const void* sendbuf, void* recvbuf,
 
 void RdmaCommunicator::broadcast_i32(int32_t* buf, size_t count, int root, cudaStream_t stream) {
     if (count == 0) return;
+    drain_overlap_worker();
     if (root < 0 || root >= world_size_) {
         throw std::runtime_error("Invalid RDMA broadcast_i32 root rank");
     }
@@ -754,6 +774,7 @@ void RdmaCommunicator::broadcast_i32(int32_t* buf, size_t count, int root, cudaS
 }
 
 void RdmaCommunicator::barrier() {
+    drain_overlap_worker();
     uint32_t tx = 0x5A5A5A5A, rx = 0;
     for (int p = 0; p < world_size_; ++p) {
         if (p == rank_) continue;

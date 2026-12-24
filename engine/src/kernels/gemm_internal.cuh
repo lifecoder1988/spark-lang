@@ -269,6 +269,12 @@ void launch_mxfp8_tc_gemm_f32(const __nv_bfloat16* x, const uint8_t* wd, const u
 void launch_mxfp8_grouped_wo_a_tc(const __nv_bfloat16* o, const uint8_t* wd, const uint8_t* ws,
                                   __nv_bfloat16* out, int M, int n_local_groups, int o_lora_rank, int group_in_dim,
                                   cudaStream_t stream);
+bool try_launch_mxfp8_128x128x64_ldm_bf16(const uint8_t* act_fp8, const uint8_t* act_sc, const uint8_t* wd,
+                                          const uint8_t* ws, __nv_bfloat16* y, int M, int N, int K,
+                                          int G, int R, bool grouped, bool accumulate, cudaStream_t stream);
+bool try_launch_mxfp8_128x128x64_ldm_f32(const uint8_t* act_fp8, const uint8_t* act_sc, const uint8_t* wd,
+                                         const uint8_t* ws, float* y, int M, int N, int K,
+                                         bool accumulate, cudaStream_t stream);
 
 }  // namespace detail
 }  // namespace kernels

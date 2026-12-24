@@ -817,7 +817,8 @@ void launch_moe_tc_bucket_and_scatter(
             sc.d_tc_tile_mc);
         SPARK_KERNEL_CHECK();
     };
-    if (bm == 96) run_count(std::integral_constant<int, 96>{});
+    if (bm == 128) run_count(std::integral_constant<int, 128>{});
+    else if (bm == 96) run_count(std::integral_constant<int, 96>{});
     else if (bm == 80) run_count(std::integral_constant<int, 80>{});
     else if (bm == 64) run_count(std::integral_constant<int, 64>{});
     else if (bm == 48) run_count(std::integral_constant<int, 48>{});
@@ -869,6 +870,12 @@ bool launch_moe_prefill_mxfp4_tc(
     const int64_t qblks64 = ((static_cast<int64_t>(M) * (hidden_size >> 5)) + 63) / 64;
     if (qblks64 > INT_MAX) return false;
     const int n_slots = static_cast<int>(n_slots64);
+    if (detail::try_launch_moe_large_m_mxfp4_tc(
+            x, local_experts, topk_indices, topk_weights, x2_fp8_buf, x2_sc_buf, y_acc_f32,
+            exp_start, n_local_experts, topk, hidden_size, inter_dim, swiglu_limit, M, n_slots,
+            stream, prequant_x_fp8, prequant_x_sc)) {
+        return true;
+    }
     const int avg_slots = (n_slots + n_local_experts - 1) / n_local_experts;
     const int bm_sel = (avg_slots > 48) ? 96 :
                        (avg_slots > 36) ? 64 :

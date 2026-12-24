@@ -135,6 +135,7 @@ add_library(spark_comm STATIC
     src/comm/rdma_control.cpp
     src/comm/rdma_collectives.cpp
     src/comm/rdma_c2c_proxy.cpp
+    src/comm/rdma_async_overlap.cpp
 )
 target_include_directories(spark_comm PUBLIC ${CUDAToolkit_INCLUDE_DIRS})
 target_link_libraries(spark_comm PUBLIC spark_base CUDA::cudart)
@@ -160,6 +161,7 @@ add_library(spark_kernels STATIC
     src/kernels/moe_decode_exl3.cu
     src/kernels/moe_decode_exl3_multi.cu
     src/kernels/moe_prefill_tc.cu
+    src/kernels/moe_prefill_large_m.cu
     src/kernels/moe_prefill_mxf4_tc.cu
     src/kernels/moe_prefill_exl3_tc.cu
     src/kernels/moe_mxfp4.cu

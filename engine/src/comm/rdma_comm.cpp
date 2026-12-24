@@ -123,11 +123,12 @@ RdmaCommunicator::RdmaCommunicator(const TopologyConfig& topo)
                 PeerRailQp& q_hi = peers_[p_hi].rails[r];
                 if (q_lo.send_buf && q_hi.qp && q_hi.qp->pd) {
                     q_hi.shared_lo_send_mr = ibv_reg_mr(
-                        q_hi.qp->pd, q_lo.send_buf, RDMA_STAGE_BYTES, IBV_ACCESS_LOCAL_WRITE);
+                        q_hi.qp->pd, q_lo.send_buf, RDMA_SEND_MR_BYTES, IBV_ACCESS_LOCAL_WRITE);
                 }
             }
         }
         init_c2c_async_proxy();
+        init_overlap_worker();
 
         std::string names;
         for (size_t i = 0; i < rails_.size(); ++i) {
@@ -148,6 +149,7 @@ RdmaCommunicator::~RdmaCommunicator() {
 }
 
 void RdmaCommunicator::cleanup() noexcept {
+    stop_overlap_worker();
     stop_c2c_async_proxy();
     // Pre-pass: destroy all QPs/CQs and deregister cross-PD shared_lo_send_mr BEFORE any peer frees send_buf.
     for (auto& pc : peers_) {

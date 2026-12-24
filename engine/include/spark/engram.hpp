@@ -43,8 +43,10 @@ private:
     bool pread_row_into(int64_t idx, uint8_t* dst, uint8_t* aligned_dbuf);
     void fetch_misses_parallel(const std::vector<int64_t>& miss_ids,
                                std::vector<uint8_t>& miss_raw,
-                               std::vector<uint8_t>& ok_mask);
+                               std::vector<uint8_t>& ok_mask,
+                               bool already_sorted = false);
     void lookup_raw_batch(const int64_t* indices, size_t n_rows, std::vector<uint8_t>& out_raw);
+    void dequant_raw_to_bf16_batch(const uint8_t* raw, size_t n_rows, uint16_t* out_bf16);
 
     int fd_ = -1;
     int tail_fd_ = -1;
@@ -88,6 +90,7 @@ private:
     const uint32_t* job_order_ = nullptr;
     uint8_t* job_raw_ = nullptr;
     uint8_t* job_ok_ = nullptr;
+    uint16_t* job_bf16_out_ = nullptr;
     size_t job_count_ = 0;
 };
 

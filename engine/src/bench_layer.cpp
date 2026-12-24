@@ -365,7 +365,8 @@ void init_tp3_cold_pools(Tp3ColdPools& p, int D, int hc, int I_local, int H_loca
 
 template <typename Fn>
 void time_tp3_cold(cudaStream_t stream, const char* tag, int M_tag, double bytes_mb, int reps, Fn&& fn) {
-    for (int w = 0; w < 4; ++w) fn(w);
+    const int warm = (bytes_mb < 10.0) ? 64 : 4;
+    for (int w = 0; w < warm; ++w) fn(w);
     SPARK_CUDA_CHECK(cudaStreamSynchronize(stream));
     auto t0 = std::chrono::steady_clock::now();
     for (int i = 0; i < reps; ++i) fn(i);

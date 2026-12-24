@@ -208,34 +208,37 @@ __global__ void bf16_tc_gemm_16x64x32_kernel(
     pdl_trigger_next();
 }
 
-// High-throughput double-buffered BF16 Tensor Core GEMM (BM=64, BN=128, BK=32, 256 threads = 8 warps).
-template <typename OutT>
-__global__ void bf16_tc_gemm_64x128x32_kernel(
+// High-throughput double-buffered BF16 Tensor Core GEMM (BM=64, BN in {32, 64, 128}, BK=32, 256 threads = 8 warps).
+template <typename OutT, int BN = 128>
+__global__ void bf16_tc_gemm_64xNx32_kernel(
     const __nv_bfloat16* __restrict__ x,
     const __nv_bfloat16* __restrict__ w,
     OutT* __restrict__ y,
     int M, int N, int K,
     bool accumulate) {
-    constexpr int BM = 64, BN = 128, BK = 32;
+    static_assert(BN == 32 || BN == 64 || BN == 128, "BN must be 32, 64, or 128");
+    constexpr int BM = 64, BK = 32;
     constexpr int STR = 40;
+    constexpr int RM = (BN == 128) ? 2 : 1;
+    constexpr int RN = (BN == 32) ? 2 : 4;
     const int tid = threadIdx.x;
     const int wid = tid >> 5;
     const int lane = tid & 31;
     const int grp = lane >> 2;
     const int t4 = lane & 3;
-    const int wm = (wid >> 2) * 32;
-    const int wn = (wid & 3) * 32;
+    const int wm = (BN == 128) ? ((wid >> 2) * 32) : ((wid >> 1) * 16);
+    const int wn = (BN == 128) ? ((wid & 3) * 32) : ((wid & 1) * (RN * 8));
     const int m0 = blockIdx.y * BM;
     const int n0 = blockIdx.x * BN;
 
     __shared__ __align__(16) __nv_bfloat16 s_a[2][BM * STR];
     __shared__ __align__(16) __nv_bfloat16 s_b[2][BN * STR];
 
-    float acc[2][4][4];
+    float acc[RM][RN][4];
     #pragma unroll
-    for (int mi = 0; mi < 2; ++mi)
+    for (int mi = 0; mi < RM; ++mi)
         #pragma unroll
-        for (int ni = 0; ni < 4; ++ni)
+        for (int ni = 0; ni < RN; ++ni)
             acc[mi][ni][0] = acc[mi][ni][1] = acc[mi][ni][2] = acc[mi][ni][3] = 0.0f;
 
     auto issue_stage = [&](int stage, int k_off) {
@@ -250,9 +253,7 @@ __global__ void bf16_tc_gemm_64x128x32_kernel(
                 *reinterpret_cast<uint4*>(dst) = make_uint4(0, 0, 0, 0);
             }
         }
-        #pragma unroll
-        for (int p = 0; p < 2; ++p) {
-            int idx = tid + p * 256;
+        for (int idx = tid; idx < BN * 4; idx += 256) {
             int lr = idx >> 2;
             int k8 = (idx & 3) * 8;
             int gn = n0 + lr;
@@ -284,9 +285,9 @@ __global__ void bf16_tc_gemm_64x128x32_kernel(
         #pragma unroll
         for (int kk = 0; kk < 2; ++kk) {
             const int k_sub = kk * 16;
-            uint32_t a_frag[2][4];
+            uint32_t a_frag[RM][4];
             #pragma unroll
-            for (int mi = 0; mi < 2; ++mi) {
+            for (int mi = 0; mi < RM; ++mi) {
                 const __nv_bfloat16* ap = &s_a[cur][(wm + mi * 16 + (lane & 15)) * STR + k_sub + ((lane >> 4) * 8)];
                 uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(ap));
                 asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
@@ -294,14 +295,14 @@ __global__ void bf16_tc_gemm_64x128x32_kernel(
                              : "r"(addr));
             }
             #pragma unroll
-            for (int ni = 0; ni < 4; ++ni) {
+            for (int ni = 0; ni < RN; ++ni) {
                 uint32_t b0, b1;
                 const __nv_bfloat16* bp = &s_b[cur][(wn + ni * 8 + (lane & 7)) * STR + k_sub + (((lane >> 3) & 1) * 8)];
                 uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(bp));
                 asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n"
                              : "=r"(b0), "=r"(b1) : "r"(addr));
                 #pragma unroll
-                for (int mi = 0; mi < 2; ++mi) {
+                for (int mi = 0; mi < RM; ++mi) {
                     mma_m16n8k16_bf16(acc[mi][ni][0], acc[mi][ni][1], acc[mi][ni][2], acc[mi][ni][3],
                                       a_frag[mi][0], a_frag[mi][1], a_frag[mi][2], a_frag[mi][3], b0, b1);
                 }
@@ -311,11 +312,11 @@ __global__ void bf16_tc_gemm_64x128x32_kernel(
     }
 
     #pragma unroll
-    for (int mi = 0; mi < 2; ++mi) {
+    for (int mi = 0; mi < RM; ++mi) {
         int r0 = m0 + wm + mi * 16 + grp;
         int r1 = r0 + 8;
         #pragma unroll
-        for (int ni = 0; ni < 4; ++ni) {
+        for (int ni = 0; ni < RN; ++ni) {
             int c0 = n0 + wn + ni * 8 + t4 * 2;
             tc_store_out_elem(y, r0, c0,     M, N, acc[mi][ni][0], accumulate);
             tc_store_out_elem(y, r0, c0 + 1, M, N, acc[mi][ni][1], accumulate);
@@ -434,10 +435,19 @@ void launch_tc_batched_gemm_impl(const __nv_bfloat16* x, const void* w, const ui
             constexpr int kMaxChunkM = 65535 * 64;
             for (int m0 = 0; m0 < M; m0 += kMaxChunkM) {
                 int cm = std::min(M - m0, kMaxChunkM);
-                dim3 grid((N + 127) / 128, (cm + 63) / 64);
-                launch_pdl(bf16_tc_gemm_64x128x32_kernel<OutT>, grid, dim3(256), 0, stream,
-                           x + static_cast<size_t>(m0) * K, static_cast<const __nv_bfloat16*>(w),
-                           y + static_cast<size_t>(m0) * N, cm, N, K, accumulate);
+                const auto* xc = x + static_cast<size_t>(m0) * K;
+                const auto* wc = static_cast<const __nv_bfloat16*>(w);
+                auto* yc = y + static_cast<size_t>(m0) * N;
+                if (N <= 32) {
+                    launch_pdl(bf16_tc_gemm_64xNx32_kernel<OutT, 32>, dim3((N + 31) / 32, (cm + 63) / 64),
+                               dim3(256), 0, stream, xc, wc, yc, cm, N, K, accumulate);
+                } else if (N <= 64) {
+                    launch_pdl(bf16_tc_gemm_64xNx32_kernel<OutT, 64>, dim3((N + 63) / 64, (cm + 63) / 64),
+                               dim3(256), 0, stream, xc, wc, yc, cm, N, K, accumulate);
+                } else {
+                    launch_pdl(bf16_tc_gemm_64xNx32_kernel<OutT, 128>, dim3((N + 127) / 128, (cm + 63) / 64),
+                               dim3(256), 0, stream, xc, wc, yc, cm, N, K, accumulate);
+                }
             }
             return;
         }

@@ -157,7 +157,7 @@ bool DeepSeekV41Model::generate_run_prefill(const std::vector<int32_t>& prompt_t
         if (seg_end <= prefill_pos) continue;
         while (prefill_pos < seg_end) {
             if (comm_->world_size() == 1 && should_stop && should_stop()) return false;
-            const int step_end = std::min(seg_end, prefill_pos + max_prefill_chunk);
+            const int step_end = detail::compute_prefill_step_end(prefill_pos, seg_end, max_prefill_chunk);
             std::vector<int32_t> chunk(prompt_tokens.begin() + prefill_pos, prompt_tokens.begin() + step_end);
             const int c_len = static_cast<int>(chunk.size());
             const bool is_last_chunk = (step_end == ctx.prompt_len);

@@ -208,6 +208,7 @@ void EngramTableNVMe::start_pool(size_t n_workers) {
         job_order_ = nullptr;
         job_raw_ = nullptr;
         job_ok_ = nullptr;
+        job_bf16_out_ = nullptr;
         job_count_ = 0;
     }
     workers_.reserve(n_workers);
@@ -223,6 +224,7 @@ void EngramTableNVMe::start_pool(size_t n_workers) {
                 const uint32_t* order = nullptr;
                 uint8_t* raw = nullptr;
                 uint8_t* ok_arr = nullptr;
+                uint16_t* bf16_out = nullptr;
                 size_t cnt = 0;
                 size_t active = 1;
                 {
@@ -234,13 +236,37 @@ void EngramTableNVMe::start_pool(size_t n_workers) {
                     order = job_order_;
                     raw = job_raw_;
                     ok_arr = job_ok_;
+                    bf16_out = job_bf16_out_;
                     cnt = job_count_;
                     active = pool_active_;
                 }
-                for (size_t i = wi; i < cnt; i += active) {
-                    const size_t pos = order ? static_cast<size_t>(order[i]) : i;
-                    bool row_ok = pread_row_into(ids[pos], raw + pos * row_stride_, dbuf);
-                    if (ok_arr) ok_arr[pos] = row_ok ? 1 : 0;
+                if (bf16_out != nullptr) {
+                    const float* lut = fp8_e4m3_lut();
+                    const uint32_t n_blocks = head_dim_ / block_size_;
+                    const size_t chunk = (cnt + active - 1) / active;
+                    const size_t r0 = std::min(cnt, wi * chunk);
+                    const size_t r1 = std::min(cnt, r0 + chunk);
+                    for (size_t r = r0; r < r1; ++r) {
+                        const uint8_t* w = raw + r * row_stride_;
+                        const uint8_t* s = w + head_dim_;
+                        uint16_t* dst = bf16_out + r * head_dim_;
+                        for (uint32_t b = 0; b < n_blocks; ++b) {
+                            const float sc = ue8m0_to_f32(s[b]);
+                            const uint32_t base = b * block_size_;
+                            for (uint32_t j = 0; j < block_size_; ++j) {
+                                const float v = lut[w[base + j]] * sc;
+                                uint32_t u;
+                                std::memcpy(&u, &v, 4);
+                                dst[base + j] = static_cast<uint16_t>((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+                            }
+                        }
+                    }
+                } else {
+                    for (size_t i = wi; i < cnt; i += active) {
+                        const size_t pos = order ? static_cast<size_t>(order[i]) : i;
+                        bool row_ok = pread_row_into(ids[pos], raw + pos * row_stride_, dbuf);
+                        if (ok_arr) ok_arr[pos] = row_ok ? 1 : 0;
+                    }
                 }
                 {
                     std::lock_guard<std::mutex> lk(pool_mu_);
@@ -261,6 +287,7 @@ void EngramTableNVMe::stop_pool() {
         job_order_ = nullptr;
         job_raw_ = nullptr;
         job_ok_ = nullptr;
+        job_bf16_out_ = nullptr;
         job_count_ = 0;
     }
     pool_cv_fast_.notify_all();
@@ -369,7 +396,8 @@ bool EngramTableNVMe::pread_row_into(int64_t idx, uint8_t* dst, uint8_t* aligned
 
 void EngramTableNVMe::fetch_misses_parallel(const std::vector<int64_t>& miss_ids,
                                             std::vector<uint8_t>& miss_raw,
-                                            std::vector<uint8_t>& ok_mask) {
+                                            std::vector<uint8_t>& ok_mask,
+                                            bool already_sorted) {
     size_t n = miss_ids.size();
     miss_raw.resize(n * row_stride_);
     ok_mask.assign(n, 0);
@@ -381,7 +409,7 @@ void EngramTableNVMe::fetch_misses_parallel(const std::vector<int64_t>& miss_ids
             use_serial = true;
         } else {
             std::vector<uint32_t> order;
-            if (n > 256) {
+            if (n > 256 && !already_sorted) {
                 order.resize(n);
                 for (size_t i = 0; i < n; ++i) order[i] = static_cast<uint32_t>(i);
                 std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return miss_ids[a] < miss_ids[b]; });
@@ -395,6 +423,7 @@ void EngramTableNVMe::fetch_misses_parallel(const std::vector<int64_t>& miss_ids
                 job_order_ = order.empty() ? nullptr : order.data();
                 job_raw_ = miss_raw.data();
                 job_ok_ = ok_mask.data();
+                job_bf16_out_ = nullptr;
                 job_count_ = n;
                 pool_active_ = use_big ? workers_.size() : std::min(kFastPoolWorkers, workers_.size());
                 pool_pending_ = pool_active_;
@@ -425,10 +454,43 @@ void EngramTableNVMe::lookup_raw_batch(const int64_t* indices, size_t n_rows, st
     std::vector<int64_t> uniq_miss_ids;
     std::vector<size_t> miss_pos;
     std::vector<uint32_t> miss_uniq_idx;
-    uniq_miss_ids.reserve(n_rows);
-    miss_pos.reserve(n_rows);
-    miss_uniq_idx.reserve(n_rows);
-    {
+    bool sorted_misses = false;
+    if (n_rows >= 512) {
+        std::vector<std::pair<int64_t, uint32_t>> raw_misses;
+        raw_misses.reserve(n_rows);
+        {
+            std::lock_guard<std::mutex> lk(cache_mu_);
+            for (size_t r = 0; r < n_rows; ++r) {
+                const int64_t key = indices[r];
+                auto it = cache_index_.find(key);
+                if (it != cache_index_.end()) {
+                    const uint32_t slot = it->second;
+                    if (slot < cache_ref_.size()) cache_ref_[slot] = 1;
+                    std::memcpy(out_raw.data() + r * row_stride_,
+                                cache_slab_.data() + static_cast<size_t>(slot) * row_stride_, row_stride_);
+                } else {
+                    raw_misses.emplace_back(key, static_cast<uint32_t>(r));
+                }
+            }
+        }
+        if (raw_misses.empty()) return;
+        std::sort(raw_misses.begin(), raw_misses.end(),
+                  [](const auto& a, const auto& b) { return a.first < b.first; });
+        uniq_miss_ids.reserve(raw_misses.size());
+        miss_pos.resize(raw_misses.size());
+        miss_uniq_idx.resize(raw_misses.size());
+        for (size_t i = 0; i < raw_misses.size(); ++i) {
+            if (i == 0 || raw_misses[i].first != raw_misses[i - 1].first) {
+                uniq_miss_ids.push_back(raw_misses[i].first);
+            }
+            miss_pos[i] = raw_misses[i].second;
+            miss_uniq_idx[i] = static_cast<uint32_t>(uniq_miss_ids.size() - 1);
+        }
+        sorted_misses = true;
+    } else {
+        uniq_miss_ids.reserve(n_rows);
+        miss_pos.reserve(n_rows);
+        miss_uniq_idx.reserve(n_rows);
         std::unordered_map<int64_t, uint32_t> seen_miss;
         seen_miss.reserve(n_rows);
         std::lock_guard<std::mutex> lk(cache_mu_);
@@ -439,8 +501,7 @@ void EngramTableNVMe::lookup_raw_batch(const int64_t* indices, size_t n_rows, st
                 uint32_t slot = it->second;
                 if (slot < cache_ref_.size()) cache_ref_[slot] = 1;
                 std::memcpy(out_raw.data() + r * row_stride_,
-                            cache_slab_.data() + static_cast<size_t>(slot) * row_stride_,
-                            row_stride_);
+                            cache_slab_.data() + static_cast<size_t>(slot) * row_stride_, row_stride_);
             } else {
                 auto [sit, inserted] = seen_miss.emplace(key, static_cast<uint32_t>(uniq_miss_ids.size()));
                 if (inserted) uniq_miss_ids.push_back(key);
@@ -452,7 +513,7 @@ void EngramTableNVMe::lookup_raw_batch(const int64_t* indices, size_t n_rows, st
     if (uniq_miss_ids.empty()) return;
     std::vector<uint8_t> miss_raw;
     std::vector<uint8_t> ok_mask;
-    fetch_misses_parallel(uniq_miss_ids, miss_raw, ok_mask);
+    fetch_misses_parallel(uniq_miss_ids, miss_raw, ok_mask, sorted_misses);
     for (size_t i = 0; i < miss_pos.size(); ++i) {
         std::memcpy(out_raw.data() + miss_pos[i] * row_stride_,
                     miss_raw.data() + static_cast<size_t>(miss_uniq_idx[i]) * row_stride_,
@@ -503,13 +564,33 @@ void EngramTableNVMe::lookup_f32(const int64_t* indices, size_t n_rows, float* o
     }
 }
 
-void EngramTableNVMe::lookup_bf16(const int64_t* indices, size_t n_rows, uint16_t* out_bf16) {
+void EngramTableNVMe::dequant_raw_to_bf16_batch(const uint8_t* raw, size_t n_rows, uint16_t* out_bf16) {
+    if (n_rows == 0) return;
     const float* lut = fp8_e4m3_lut();
+    if (n_rows >= 2048) {
+        std::lock_guard<std::mutex> dlk(dispatch_mu_);
+        std::unique_lock<std::mutex> lk(pool_mu_);
+        if (!pool_stop_ && !workers_.empty()) {
+            job_ids_ = nullptr;
+            job_order_ = nullptr;
+            job_raw_ = const_cast<uint8_t*>(raw);
+            job_ok_ = nullptr;
+            job_bf16_out_ = out_bf16;
+            job_count_ = n_rows;
+            pool_active_ = std::min(kFastPoolWorkers, workers_.size());
+            pool_pending_ = pool_active_;
+            ++pool_gen_fast_;
+            pool_cv_fast_.notify_all();
+            pool_done_cv_.wait(lk, [&]() { return pool_pending_ == 0 || pool_stop_; });
+            job_raw_ = nullptr;
+            job_bf16_out_ = nullptr;
+            job_count_ = 0;
+            return;
+        }
+    }
     const uint32_t n_blocks = head_dim_ / block_size_;
-    std::vector<uint8_t> raw;
-    lookup_raw_batch(indices, n_rows, raw);
     for (size_t r = 0; r < n_rows; ++r) {
-        const uint8_t* w = raw.data() + r * row_stride_;
+        const uint8_t* w = raw + r * row_stride_;
         const uint8_t* s = w + head_dim_;
         uint16_t* dst = out_bf16 + r * head_dim_;
         for (uint32_t b = 0; b < n_blocks; ++b) {
@@ -519,11 +600,16 @@ void EngramTableNVMe::lookup_bf16(const int64_t* indices, size_t n_rows, uint16_
                 float v = lut[w[base + j]] * sc;
                 uint32_t u;
                 std::memcpy(&u, &v, 4);
-                uint32_t lsb = (u >> 16) & 1u;
-                dst[base + j] = static_cast<uint16_t>((u + 0x7fffu + lsb) >> 16);
+                dst[base + j] = static_cast<uint16_t>((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
             }
         }
     }
+}
+
+void EngramTableNVMe::lookup_bf16(const int64_t* indices, size_t n_rows, uint16_t* out_bf16) {
+    std::vector<uint8_t> raw;
+    lookup_raw_batch(indices, n_rows, raw);
+    dequant_raw_to_bf16_batch(raw.data(), n_rows, out_bf16);
 }
 
 bool EngramHasher::is_prime(int64_t n) {

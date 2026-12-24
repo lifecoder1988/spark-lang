@@ -2,7 +2,7 @@
 title: 系统总体架构
 status: active
 owner: spark-lang
-last_reviewed: 2026-12-23
+last_reviewed: 2026-12-24
 source_of_truth: true
 applies_to:
   - engine/**
@@ -19,7 +19,7 @@ applies_to:
    - `tools/common/`：共享 `.spkw`/`.spko`/`.spke` 二进制容器读写（与 `engine/include/spark/spkw_abi.hpp` 严格字节级对齐），彻底解耦 `quantizer` 与 `abliterate`。
    - `tools/quantizer/`：流式读取 48 个官方 HF safetensors（每分片读完主动 `POSIX_FADV_DONTNEED` 驱逐页缓存），支持两条打包路径：
      - **2× Spark 模式（EXL3/QTIP EAQ）**：逐层解包 MXFP4 → 收集多域校准集二阶 Hessian → EAQ 位宽分配（均值 ~2.85 bpw）→ EXL3/QTIP 8-state Trellis + RHT 量化 → 输出 `rank{0,1}.spkw`（每份 ~98–101 GiB，支持 TP=2 / EP=2）+ NVMe Engram 分片 `engram_L{1,14}.spke`。
-     - **3× Spark 模式（Native 无损 MXFP4 TP=3 / EP=3）**：零二次量化重排官方 MXFP4 + MXFP8 权重 → 按 `native-3x-tp3`（MoE `w1/w3` 行切、`w2` 32-aligned 列切）或 `EP=3` 输出 `rank{0,1,2}.spkw`（每份 `~96.8 GiB` 常驻）+ Engram。真机 3× Spark TP=3 实测纯 Decode 吞吐 **`81.57 – 98.58 tok/s`**，长上下文冷启动 Prefill 达 **`3,261 – 3,303 tok/s`**（开启 `SPARK_FP4_TC_PREFILL=1` 达 **`3,444 – 3,491 tok/s`**，Radix 热缓存 **`39,505 tok/s`**），三机可用内存余量保持 **`12.1 – 14.2 GiB`**。
+     - **3× Spark 模式（Native 无损 MXFP4 TP=3 / EP=3）**：零二次量化重排官方 MXFP4 + MXFP8 权重 → 按 `native-3x-tp3`（MoE `w1/w3` 行切、`w2` 32-aligned 列切）或 `EP=3` 输出 `rank{0,1,2}.spkw`（每份 `~96.8 GiB` 常驻）+ Engram。真机 3× Spark TP=3 实测纯 Decode 吞吐 **`86.91 – 98.58 tok/s`**，长上下文冷启动 Prefill 达 **`3,501 – 3,681 tok/s`**（开启 `SPARK_FP4_TC_PREFILL=1` 达 **`3,673 – 3,911 tok/s`**，Radix 热缓存 **`98,338 tok/s`**），三机可用内存余量保持 **`12.1 – 14.2 GiB`**。
    - `tools/abliterate/`：流式逐层 Concept-Cone 对照激活提取 → Norm-Preserving `wo_b` 正交投影 + KL 散度门控（`KL <= 0.02`）→ 输出可插拔侧挂文件 `ablit_1214.spko`（2 机/3 机通用）。
 2. **分布式推理引擎层（`engine/`）**：
    - 统一内存零拷贝加载 `.spkw` + 启动期融合 `.spko` 到 `wo_b`（零推理开销，融合后释放 mmap）。

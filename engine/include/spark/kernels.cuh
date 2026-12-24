@@ -55,9 +55,7 @@ void launch_apply_rope_tail(
     cudaStream_t stream,
     int max_rope_pos = INT32_MAX);
 
-// Single-Pass Mega-mHC: computes mixes = (flatten(x) / rms(flatten(x))) @ hc_fn^T,
-// then runs exact 20-iteration Sinkhorn-Knopp doubly stochastic projection -> pre, post, comb.
-// x: [n_tokens, hc_mult, dim], hc_fn: [(2+hc)*hc, hc*dim] fp32, hc_scale: [3] fp32, hc_base: [(2+hc)*hc] fp32.
+// Single-Pass Mega-mHC: mixes = (flatten(x)/rms(flatten(x))) @ hc_fn^T + 20-iter Sinkhorn -> pre, post, comb.
 void launch_hc_mixes_sinkhorn(
     const __nv_bfloat16* x,
     const float* hc_fn,
@@ -135,9 +133,7 @@ void launch_hc_post_f32_update(
     int hc_mult,
     cudaStream_t stream);
 
-// Fused BF16 sublayer hc_post + optional pre_mix copy + register-direct hc_pre + RMSNorm:
-// Writes updated residual stream `out` [n_tokens, hc_mult, dim] AND normalized input `x_norm_out` [n_tokens, dim]
-// in a single pass with zero DRAM re-read of `out` or `x_col` (100% bit-exact with hc_post + hc_pre_rmsnorm!).
+// Fused BF16 sublayer hc_post + optional pre_mix copy + register-direct hc_pre + RMSNorm (single pass).
 void launch_hc_post_bf16_pre_rmsnorm(
     const __nv_bfloat16* sub_bf16,
     const __nv_bfloat16* res,
@@ -213,11 +209,7 @@ void launch_hc_post(
     cudaStream_t stream);
 
 // ============================================================================
-// 2. Quantized Linear / GEMV / GEMM Kernels (GB10 sm_121a)
-//    - BF16 / FP32 dense linear
-//    - MXFP8 (E4M3FN + UE8M0 32x32 block scales)
-//    - MXFP4 (E2M1 packed + UE8M0 1x32 scales)  [3x Spark Native + MTP]
-//    - EXL3 / QTIP 8-state Trellis + RHT 16x16 tiles (2.0..4.0 bpw) [2x Spark]
+// 2. Quantized Linear / GEMV / GEMM Kernels (BF16, FP32, MXFP8, MXFP4, EXL3)
 // ============================================================================
 
 // Unified dispatch: y[M, N] = x[M, K] @ W[N, K]^T (accumulates into y if accumulate=true).
@@ -243,9 +235,6 @@ void launch_linear_f32_out(
     cudaStream_t stream);
 
 // Direct EXL3/QTIP 8-state Trellis + RHT 16x16 tile GEMV/GEMM kernel.
-// tiles_packed: [n_tiles_n * n_tiles_k * tile_bytes] bitstream
-// tile_scales:  [n_tiles_n * n_tiles_k] fp16 per-tile scale
-// su_signs:     [N] int8 (+1/-1) or nullptr; sv_signs: [K] int8 (+1/-1) or nullptr
 void launch_exl3_trellis_gemm(
     const __nv_bfloat16* x,
     const uint8_t* tiles_packed,
@@ -339,6 +328,27 @@ void launch_quant_bf16_to_mxfp8_row32(
     int K,
     cudaStream_t stream);
 
+// Dense GEMM-exact BF16 -> MXFP8 (E4M3 + per-32 UE8M0, amax floor 1e-4) pre-quantizer & pre-quantized MXFP8 GEMM
+// eliminating duplicate x_norm (wq_a + wkv) and qr_norm (wq_b + indexer.wq_b) quantizations with 0 ULP diff.
+void launch_quant_bf16_to_mxfp8_gemm_act(
+    const __nv_bfloat16* x,
+    uint8_t* out_fp8,
+    uint8_t* out_sc,
+    int M,
+    int K,
+    cudaStream_t stream);
+
+bool launch_linear_mxfp8_prequant(
+    const uint8_t* x_fp8,
+    const uint8_t* x_sc,
+    const MappedTensor& weight,
+    __nv_bfloat16* y,
+    int M,
+    int N,
+    int K,
+    bool accumulate,
+    cudaStream_t stream);
+
 // Fused Blackwell sm_121a 3-stage cp.async Tensor Core Shared-Expert (w1 + w3 + ClampedSwiGLU) on pre-quantized X.
 bool launch_shared_w13_swiglu_mxfp8_prequant_tc(
     const uint8_t* x_fp8,
@@ -369,13 +379,7 @@ struct ExpertWeightDesc {
     const void* w2_aux;
 };
 
-// Zero-host-sync GPU-driven Decode (M=1) MoE Stage 1:
-// Runs ALL active local routed experts (out of topk) in parallel across SMs:
-// For each slot k in [0..topk-1]: if topk_indices[k] is owned by this rank, computes
-//   inter_act[k, i] = (silu(clamp(w1(x)[i], max=limit)) * clamp(w3(x)[i], -limit, limit)) * topk_weights[k]
-// ZERO cudaStreamSynchronize, ZERO CPU loop, 100% CUDA Graph capturable!
-// Fast L2-hot dequantization of an EXL3/QTIP Trellis+RHT matrix [N, K] into MXFP8 (E4M3 + 32x32 UE8M0)
-// for high-throughput Prefill (reads each expert weight ONCE from DRAM into 24 MiB GB10 L2 cache!).
+// Fast L2-hot dequantization of EXL3/QTIP Trellis+RHT [N, K] into MXFP8 (E4M3 + 32x32 UE8M0).
 void launch_exl3_dequant_to_mxfp8(
     const void* tiles_packed,
     const void* tile_scales,
@@ -388,10 +392,7 @@ void launch_exl3_dequant_to_mxfp8(
     int K,
     cudaStream_t stream);
 
-// Zero-host-sync fused on-chip EXL3/QTIP -> FP8 E4M3 -> Blackwell sm_121a m16n8k32 Tensor Core
-// grouped MoE prefill (w1, w3, clamped SwiGLU, w2 scatter-add). Reads each active expert weight
-// ONCE from DRAM (no global dequant buffer, no CPU expert loop, 8.5 KB SMEM/block).
-// Returns false if requirements are not met (caller falls back to g4/scalar path).
+// Zero-host-sync fused EXL3/QTIP -> FP8 -> sm_121a m16n8k32 Tensor Core grouped MoE prefill.
 bool launch_moe_prefill_exl3_fp8_tc(
     const __nv_bfloat16* x,               // [M, hidden_size]
     const ExpertWeightDesc* local_experts, // [n_local_experts]
@@ -411,9 +412,7 @@ bool launch_moe_prefill_exl3_fp8_tc(
     int uniform_bpw_x100,
     cudaStream_t stream);
 
-// Zero-host-sync Native MXFP4 (E2M1 -> exact E4M3 on-chip) Blackwell sm_121a m16n8k32 Tensor Core
-// grouped MoE prefill (fused w1+w3+SwiGLU+MXFP8-quant + w2 coalesced scatter-add).
-// Reads each active expert weight ONCE from DRAM (15x-25x faster than scalar MXFP4 prefill!).
+// Zero-host-sync Native MXFP4 Blackwell sm_121a m16n8k32 Tensor Core grouped MoE prefill.
 bool launch_moe_prefill_mxfp4_tc(
     const __nv_bfloat16* x,               // [M, hidden_size] (optional if prequant_x_fp8/sc provided)
     const ExpertWeightDesc* local_experts, // [n_local_experts]
@@ -676,7 +675,9 @@ void launch_csa2_indexer_scores(
     int n_local_heads,
     int index_head_dim,
     float head_weight_scale,          // index_head_dim^-0.5 * total_index_heads^-0.5
-    cudaStream_t stream);
+    cudaStream_t stream,
+    int start_pos = -1,
+    int ratio = 0);
 
 // 100% GPU Level-1 Candidate Block Selection (zero host sync!)
 void launch_csa2_gpu_cand_blocks(
@@ -690,10 +691,7 @@ void launch_csa2_gpu_cand_blocks(
     int topk_blocks,
     cudaStream_t stream);
 
-// 100% GPU Sliding-Window + Level-2 Sparse Top-K Merge (ascending position order, zero host sync!)
-// When sw_hist_len >= 0, sw_kv is a contiguous linear buffer [hist (sw_hist_len) | cur (seqlen)]
-// so multi-token suffix prefill / DSpark verify has zero causal ring-buffer leak!
-// When sw_hist_len < 0, sw_kv is the single-token Decode ring buffer of size `win`.
+// 100% GPU Sliding-Window + Level-2 Sparse Top-K Merge (linear [hist|cur] when sw_hist_len >= 0).
 void launch_csa2_gpu_topk_merge(
     const float* scores,
     const uint8_t* cand_mask,
@@ -733,8 +731,6 @@ void launch_csa2_tree_2branch_topk_merge(
 
 // ============================================================================
 // 4b. Multi-Slot Batched CSA2 KV Update, Compressor, Top-K Merge & Sparse Attn
-//     Eliminates O(C * 40) serial per-slot kernel launches & duplicate compressor
-//     weight reads in generate_batch (C=2..16 plain & DSpark verify).
 // ============================================================================
 
 struct alignas(16) BatchSwSliceDesc {

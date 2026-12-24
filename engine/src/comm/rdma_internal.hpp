@@ -20,11 +20,17 @@
 namespace spark {
 namespace rdma_internal {
 
-constexpr size_t RDMA_STAGE_BYTES = 8 * 1024 * 1024;  // 8 MiB persistent MR per peer per rail
-constexpr size_t RDMA_C2C_DOORBELL_MAX_BYTES = 256 * 1024;  // <= 256 KiB uses NVLink-C2C mapped kernel doorbell
-constexpr size_t RDMA_ASYNC_RING_SLOTS = 16;          // 16 x 256 KiB = 4 MiB lock-free C2C ring
-constexpr size_t RDMA_ASYNC_TX_BASE = 4 * 1024 * 1024;   // [4..8 MiB) in send_buf (disjoint from [0..4 MiB) sync)
-constexpr size_t RDMA_ASYNC_RX_BASE = 12 * 1024 * 1024;  // [12..16 MiB) in recv_buf (disjoint from [0..4/8..12 MiB) sync)
+constexpr size_t RDMA_STAGE_BYTES = 8 * 1024 * 1024;          // 8 MiB sync stage region per peer per rail
+constexpr size_t RDMA_C2C_DOORBELL_MAX_BYTES = 256 * 1024;    // <= 256 KiB small NVLink-C2C ring slot
+constexpr size_t RDMA_ASYNC_RING_SLOTS = 16;                  // 16 x 256 KiB = 4 MiB lock-free small C2C ring
+constexpr size_t RDMA_ASYNC_TX_BASE = 4 * 1024 * 1024;        // [4..8 MiB) in send_buf (small C2C ring)
+constexpr size_t RDMA_ASYNC_RX_BASE = 12 * 1024 * 1024;       // [12..16 MiB) in recv_buf (small C2C ring)
+constexpr size_t RDMA_LARGE_C2C_SLOTS = 4;                    // 4-slot software-pipelined large C2C ring
+constexpr size_t RDMA_LARGE_C2C_SLOT_BYTES = 2 * 1024 * 1024; // 2 MiB/rail (= 4 MiB dual-rail/chunk)
+constexpr size_t RDMA_LARGE_C2C_TX_BASE = 8 * 1024 * 1024;    // [8..16 MiB) in send_buf (disjoint from [0..8 MiB))
+constexpr size_t RDMA_LARGE_C2C_RX_BASE = 16 * 1024 * 1024;   // [16..24 MiB) in recv_buf (disjoint from [0..16 MiB))
+constexpr size_t RDMA_SEND_MR_BYTES = 16 * 1024 * 1024;       // 16 MiB persistent send MR per peer per rail
+constexpr size_t RDMA_RECV_MR_BYTES = 24 * 1024 * 1024;       // 24 MiB persistent recv MR per peer per rail
 
 struct alignas(64) C2cRdmaMailbox {
     uint64_t sync_tx_seq;
@@ -35,8 +41,10 @@ struct alignas(64) C2cRdmaMailbox {
     uint8_t  pad2[56];
     uint32_t async_abort;
     uint8_t  pad3[60];
+    uint32_t stage_blk_cnt[4];
+    uint8_t  pad4[48];
 };
-static_assert(sizeof(C2cRdmaMailbox) == 256, "C2cRdmaMailbox must occupy 4 x 64B cachelines");
+static_assert(sizeof(C2cRdmaMailbox) == 320, "C2cRdmaMailbox must occupy 5 x 64B cachelines");
 constexpr int MAX_RDMA_RAILS = 4;                     // Up to 4 ConnectX-7 HCAs per DGX Spark (2x dual-rail per edge in 3-node mesh)
 constexpr int MAX_PEER_RAILS = 2;                     // Up to 2 parallel rails per peer edge (400GbE)
 
@@ -183,6 +191,9 @@ public:
     void all_reduce_sum_f32_host(float* buf, size_t count) override;
     void all_reduce_sum_f32(float* buf, size_t count, cudaStream_t stream) override;
     void all_reduce_sum_bf16(uint16_t* buf, size_t count, cudaStream_t stream) override;
+    AsyncCommHandle all_reduce_sum_bf16_async(uint16_t* buf, size_t count, cudaStream_t compute_stream) override;
+    void wait_all_reduce_async(AsyncCommHandle handle, cudaStream_t compute_stream) override;
+    bool has_c2c_pipelined_allreduce() const noexcept override { return cluster_c2c_async_ok_; }
     void all_gather_f32(const float* sendbuf, float* recvbuf, size_t local_count, cudaStream_t stream) override;
     void all_gather_bytes_host(const void* sendbuf, void* recvbuf, size_t local_bytes) override;
     void broadcast_i32(int32_t* buf, size_t count, int root, cudaStream_t stream) override;
@@ -238,19 +249,27 @@ private:
     struct RdmaC2cProxyDeleter {
         void operator()(RdmaC2cProxyState* p) const noexcept;
     };
+    struct RdmaOverlapState;
+    struct RdmaOverlapDeleter {
+        void operator()(RdmaOverlapState* p) const noexcept;
+    };
+
+    void init_overlap_worker();
+    void stop_overlap_worker() noexcept;
+    void drain_overlap_worker();
+    void overlap_worker_loop();
+    void all_reduce_bf16_on_stream(uint16_t* buf, size_t count, cudaStream_t stream);
 
     void init_c2c_async_proxy();
     void stop_c2c_async_proxy() noexcept;
     void drain_async_c2c(bool sync_gpu_stream = false);
     void c2c_proxy_worker_loop();
-    void c2c_proxy_exec_2node(uint64_t seq, size_t b0, size_t b1, bool dual_rail);
-    void c2c_proxy_exec_3node(uint64_t seq, size_t b0, size_t b1, bool dual_rail, bool share_lo);
-    void enqueue_c2c_async_2node(void* buf, uint64_t seq, size_t tx_off, size_t rx_off,
-                                 size_t b0, size_t b1, size_t c0, size_t c1,
-                                 bool use_dual, bool is_bf16, cudaStream_t stream);
-    void enqueue_c2c_async_3node(void* buf, uint64_t seq, size_t tx_off, size_t rx_off,
-                                 size_t b0, size_t b1, size_t c0, size_t c1,
-                                 bool use_dual, bool is_bf16, cudaStream_t stream);
+    void c2c_proxy_exec_2node(uint64_t seq, size_t tx_off, size_t rx_off, size_t b0, size_t b1, bool dual_rail);
+    void c2c_proxy_exec_3node(uint64_t seq, size_t tx_off, size_t rx_off, size_t b0, size_t b1, bool dual_rail, bool share_lo);
+    void enqueue_c2c_stage(const void* buf, uint64_t seq, size_t tx_off, size_t rx_off,
+                           size_t b0, size_t b1, bool use_dual, cudaStream_t stream);
+    void enqueue_c2c_wait_reduce(void* buf, uint64_t seq, size_t rx_off,
+                                 size_t c0, size_t c1, bool use_dual, bool is_bf16, cudaStream_t stream);
     bool try_all_reduce_c2c_async(void* buf, size_t count, size_t bytes, bool is_bf16, cudaStream_t stream);
 
     void retire_slots_for_stream(cudaStream_t stream) noexcept;
@@ -280,6 +299,7 @@ private:
 
     int rank_ = 0;
     int world_size_ = 1;
+    int cuda_device_ = 0;
     std::string backend_label_;
     std::vector<RdmaRail> rails_;
     std::vector<PeerConn> peers_;
@@ -292,6 +312,7 @@ private:
     bool cluster_c2c_async_ok_ = false;
     bool cluster_dual_rail_ok_ = false;
     std::unique_ptr<RdmaC2cProxyState, RdmaC2cProxyDeleter> c2c_proxy_;
+    std::unique_ptr<RdmaOverlapState, RdmaOverlapDeleter> overlap_;
     cudaStream_t d2h_stream_ = nullptr;
     cudaEvent_t pipe_ready_ev_ = nullptr;
     cudaEvent_t d2h_done_ev_[2] = {nullptr, nullptr};

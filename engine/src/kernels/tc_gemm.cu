@@ -711,9 +711,17 @@ void launch_mxfp8_tc_impl(const __nv_bfloat16* x, const uint8_t* wd, const uint8
         int qblks = static_cast<int>(((static_cast<int64_t>(M) * (K >> 5)) + 63) / 64);
         quant_bf16_to_mxfp8_row32_kernel<<<qblks, 256, 0, stream>>>(x, act_fp8, act_sc, M, K);
         SPARK_KERNEL_CHECK();
-        dim3 grid((N + 127) / 128, (M + 63) / 64);
-        launch_pdl(mxfp8_hw_tc_gemm_64x128x64_kernel<OutT, false>, grid, dim3(256), 0, stream,
-            act_fp8, act_sc, wd, ws, y, M, N, K, 1, N, accumulate);
+        bool done128 = false;
+        if constexpr (std::is_same_v<OutT, float>) {
+            done128 = try_launch_mxfp8_128x128x64_ldm_f32(act_fp8, act_sc, wd, ws, y, M, N, K, accumulate, stream);
+        } else {
+            done128 = try_launch_mxfp8_128x128x64_ldm_bf16(act_fp8, act_sc, wd, ws, y, M, N, K, 1, N, false, accumulate, stream);
+        }
+        if (!done128) {
+            dim3 grid((N + 127) / 128, (M + 63) / 64);
+            launch_pdl(mxfp8_hw_tc_gemm_64x128x64_kernel<OutT, false>, grid, dim3(256), 0, stream,
+                act_fp8, act_sc, wd, ws, y, M, N, K, 1, N, accumulate);
+        }
     } else if (M <= 16) {
         dim3 grid((N + 63) / 64, (M + 15) / 16);
         launch_pdl(mxfp8_hw_tc_gemm_16x64x64_kernel<OutT, false>, grid, dim3(256), 0, stream,
@@ -785,9 +793,12 @@ void launch_mxfp8_grouped_wo_a_tc(const __nv_bfloat16* o, const uint8_t* wd, con
             int qblks = static_cast<int>(((static_cast<int64_t>(mg) * (group_in_dim >> 5)) + 63) / 64);
             quant_bf16_to_mxfp8_row32_kernel<<<qblks, 256, 0, stream>>>(o, act_fp8, act_sc, mg, group_in_dim);
             SPARK_KERNEL_CHECK();
-            dim3 grid((total + 127) / 128, (M + 63) / 64);
-            launch_pdl(mxfp8_hw_tc_gemm_64x128x64_kernel<__nv_bfloat16, true>, grid, dim3(256), 0, stream,
-                act_fp8, act_sc, wd, ws, out, M, total, group_in_dim, n_local_groups, o_lora_rank, false);
+            if (!try_launch_mxfp8_128x128x64_ldm_bf16(
+                    act_fp8, act_sc, wd, ws, out, M, total, group_in_dim, n_local_groups, o_lora_rank, true, false, stream)) {
+                dim3 grid((total + 127) / 128, (M + 63) / 64);
+                launch_pdl(mxfp8_hw_tc_gemm_64x128x64_kernel<__nv_bfloat16, true>, grid, dim3(256), 0, stream,
+                    act_fp8, act_sc, wd, ws, out, M, total, group_in_dim, n_local_groups, o_lora_rank, false);
+            }
         } else {
             dim3 grid((total + 63) / 64, (M + 127) / 128);
             launch_pdl(mxfp8_fp8_tc_gemm_kernel<__nv_bfloat16, 128, 64, 4, 2, true>, grid, dim3(256), 0, stream,
@@ -847,6 +858,43 @@ void launch_shared_w13_swiglu(
     launch_linear(x, w1, tmp_g, M, inter_dim, hidden_size, false, stream);
     launch_linear(x, w3, tmp_u, M, inter_dim, hidden_size, false, stream);
     launch_swiglu_clamped(tmp_g, tmp_u, nullptr, out_act, M, inter_dim, swiglu_limit, stream);
+}
+
+void launch_quant_bf16_to_mxfp8_gemm_act(
+    const __nv_bfloat16* x,
+    uint8_t* out_fp8,
+    uint8_t* out_sc,
+    int M,
+    int K,
+    cudaStream_t stream) {
+    if (M <= 0 || K <= 0 || (K % 32) != 0) return;
+    const int qblks = static_cast<int>(((static_cast<int64_t>(M) * (K >> 5)) + 63) / 64);
+    detail::quant_bf16_to_mxfp8_row32_kernel<<<qblks, 256, 0, stream>>>(x, out_fp8, out_sc, M, K);
+    SPARK_KERNEL_CHECK();
+}
+
+bool launch_linear_mxfp8_prequant(
+    const uint8_t* x_fp8,
+    const uint8_t* x_sc,
+    const MappedTensor& weight,
+    __nv_bfloat16* y,
+    int M,
+    int N,
+    int K,
+    bool accumulate,
+    cudaStream_t stream) {
+    if (!x_fp8 || !x_sc || weight.dtype != TensorDType::MXFP8_UE8M0) return false;
+    if (M <= 64 || (K % 64) != 0 || N < 128 || ((M + 63) / 64 > 65535)) return false;
+    if (((reinterpret_cast<uintptr_t>(x_fp8) | reinterpret_cast<uintptr_t>(weight.data)) & 15u) != 0u) return false;
+    const auto* wd = static_cast<const uint8_t*>(weight.data);
+    const auto* ws = static_cast<const uint8_t*>(weight.scale);
+    if (!detail::try_launch_mxfp8_128x128x64_ldm_bf16(
+            x_fp8, x_sc, wd, ws, y, M, N, K, 1, N, false, accumulate, stream)) {
+        dim3 grid((N + 127) / 128, (M + 63) / 64);
+        launch_pdl(detail::mxfp8_hw_tc_gemm_64x128x64_kernel<__nv_bfloat16, false>, grid, dim3(256), 0, stream,
+                   x_fp8, x_sc, wd, ws, y, M, N, K, 1, N, accumulate);
+    }
+    return true;
 }
 
 }  // namespace kernels

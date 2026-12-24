@@ -92,6 +92,15 @@ inline void launch_hc_pre_rmsnorm_tensor(const __nv_bfloat16* h_stream,
         h_stream, pre_mix, as_bf16_weight(nw), as_f32_weight(nw), out, rows, dim, hc, eps, stream);
 }
 
+inline int compute_prefill_step_end(int ppos, int seg_end, int max_prefill_chunk) {
+    const int rem_seg = seg_end - ppos;
+    const int n_rem = (rem_seg + max_prefill_chunk - 1) / max_prefill_chunk;
+    const bool balance = (n_rem > 1 && max_prefill_chunk >= 8192 && !RuntimeConfig::global().prefill_chunk_explicit);
+    const int target = balance ? std::min(max_prefill_chunk, (((rem_seg + n_rem - 1) / n_rem) + 127) & ~127)
+                               : max_prefill_chunk;
+    return std::min(seg_end, ppos + std::max(1, target));
+}
+
 inline void record_profile_span(bool enabled,
                                 cudaStream_t stream,
                                 double& acc,
@@ -185,8 +194,12 @@ inline void project_indexer_qw(const ModelConfig& cfg, const MappedTensor& idx_w
                                const __nv_bfloat16* x_norm, const __nv_bfloat16* qr_norm,
                                const float* cos_tbl, const float* sin_tbl, const int32_t* pos_dev,
                                __nv_bfloat16* idx_q, __nv_bfloat16* idx_w, int rows, int n_idx_local_h,
-                               int rope_len, cudaStream_t stream) {
-    kernels::launch_linear(qr_norm, idx_wqb, idx_q, rows, n_idx_local_h * cfg.index_head_dim, cfg.q_lora_rank, false, stream);
+                               int rope_len, cudaStream_t stream,
+                               const uint8_t* qr_fp8 = nullptr, const uint8_t* qr_sc = nullptr) {
+    if (!kernels::launch_linear_mxfp8_prequant(qr_fp8, qr_sc, idx_wqb, idx_q, rows,
+                                               n_idx_local_h * cfg.index_head_dim, cfg.q_lora_rank, false, stream)) {
+        kernels::launch_linear(qr_norm, idx_wqb, idx_q, rows, n_idx_local_h * cfg.index_head_dim, cfg.q_lora_rank, false, stream);
+    }
     kernels::launch_apply_rope_tail(idx_q, cos_tbl, sin_tbl, pos_dev, rows, n_idx_local_h,
                                     cfg.index_head_dim, cfg.qk_rope_head_dim, false, stream, rope_len);
     kernels::launch_act_quant_fp4_inplace(idx_q, rows * n_idx_local_h, cfg.index_head_dim, 32, false, stream);

@@ -672,6 +672,11 @@ bool launch_moe_prefill_mxf4_tc(
     const int64_t qblks64 = ((static_cast<int64_t>(M) * (hidden_size >> 5)) + 63) / 64;
     if (qblks64 > INT_MAX) return false;
     const int n_slots = static_cast<int>(n_slots64);
+    if (detail::try_launch_moe_large_m_mxf4_tc(
+            x, local_experts, topk_indices, topk_weights, x2_fp4_buf, x2_sc_buf, y_acc_f32,
+            exp_start, n_local_experts, topk, hidden_size, inter_dim, swiglu_limit, M, n_slots, stream)) {
+        return true;
+    }
     const int avg_slots = (n_slots + n_local_experts - 1) / n_local_experts;
     const int bm_sel = (avg_slots > 48) ? 96 :
                        (avg_slots > 36) ? 64 :

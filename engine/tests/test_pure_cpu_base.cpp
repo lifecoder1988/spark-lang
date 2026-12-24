@@ -371,6 +371,16 @@ void test_engram_hasher_and_spke_nvme() {
         tbl.lookup_f32(ids, 3, out_f32.data());
         CHECK_TRUE(std::fabs(out_f32[0] - 1.0f) < 1e-5f && std::fabs(out_f32[512] - 1.0f) < 1e-5f,
                    "Engram NVMe FP8xUE8M0 dequant == 1.0");
+
+        // Exercise n_rows >= 2048 flat-sort miss dedup + persistent worker-pool parallel BF16 dequantization.
+        const size_t big_n = 2600;
+        std::vector<int64_t> big_ids(big_n);
+        for (size_t i = 0; i < big_n; ++i) big_ids[i] = static_cast<int64_t>((i * 5 + 3) % 8);
+        std::vector<uint16_t> big_bf16(big_n * 256, 0);
+        tbl.lookup_bf16(big_ids.data(), big_n, big_bf16.data());
+        for (size_t i = 0; i < big_bf16.size(); ++i) {
+            CHECK_TRUE(big_bf16[i] == 0x3f80u, "Engram parallel BF16 dequant == 1.0 (0x3f80)");
+        }
         tbl.close();
     }
     std::remove(spke_path.c_str());

@@ -42,7 +42,8 @@ void launch_add3_f32_inplace(
     int dst_rank_pos,
     cudaStream_t stream);
 
-// Single-CTA NVLink-C2C GPU -> mapped-pinned RDMA staging copy + system-scope release doorbell.
+// NVLink-C2C GPU -> mapped-pinned RDMA staging copy + system-scope release doorbell.
+// Uses multi-CTA staging (`<= 32` CTAs + `blk_cnt_dev` system-scope barrier) when `(b0 + b1) > 64 KiB`.
 void launch_stage_and_signal_sys(
     const void* src0,
     void* dst0,
@@ -52,7 +53,8 @@ void launch_stage_and_signal_sys(
     size_t b1,
     uint64_t* doorbell_dev,
     uint64_t seq,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    uint32_t* blk_cnt_dev = nullptr);
 
 // Asynchronous NVLink-C2C GPU-side system-scope acquire wait (`ld.acquire.sys.global.u64`) + deterministic
 // 2-node / 3-node reduction. Exits cleanly without hanging if `rx_seq_dev` reaches `UINT64_MAX` or `*abort_dev != 0`.

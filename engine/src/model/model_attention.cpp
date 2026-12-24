@@ -277,7 +277,8 @@ bool DeepSeekV41Model::attn_select_sparse_candidates(
         auto* idx_q = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(seqlen) * n_idx_local_h * cfg_.index_head_dim);
         auto* idx_w = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(seqlen) * n_idx_local_h);
         detail::project_indexer_qw(cfg_, *idx_wqb, *idx_wp, x_norm, qr_norm, cos_tbl, sin_tbl, pos_dev,
-                                   idx_q, idx_w, seqlen, n_idx_local_h, rope_len_, stream_);
+                                   idx_q, idx_w, seqlen, n_idx_local_h, rope_len_, stream_,
+                                   active_qr_fp8_, active_qr_sc_);
 
         int eff_idx_h = n_idx_local_h;
         bool need_sc_ar = (tp_attn_ && n_idx_local_h < cfg_.index_n_heads);
@@ -314,7 +315,8 @@ bool DeepSeekV41Model::attn_select_sparse_candidates(
             kernels::launch_csa2_indexer_scores(
                 idx_q + static_cast<size_t>(s0) * eff_idx_h * cfg_.index_head_dim,
                 src_kc.index_k.as<__nv_bfloat16>(), idx_w + static_cast<size_t>(s0) * eff_idx_h,
-                idx_sc, cs, comp_len, eff_idx_h, cfg_.index_head_dim, hw_scale, stream_);
+                idx_sc, cs, comp_len, eff_idx_h, cfg_.index_head_dim, hw_scale, stream_,
+                need_sc_ar ? -1 : (start_pos + s0), ratio);
             if (need_sc_ar) {
                 comm_->all_reduce_sum_f32(idx_sc, static_cast<size_t>(cs) * comp_len, stream_);
             }
@@ -440,10 +442,46 @@ void DeepSeekV41Model::run_seg_attn_post_and_allreduce(
     }
 }
 
+void DeepSeekV41Model::attn_project_wo(
+    const std::string& pfx, const __nv_bfloat16* attn_o, __nv_bfloat16* attn_out, int seqlen,
+    float* out_tp_partial_f32, __nv_bfloat16* out_tp_partial_bf16, __nv_bfloat16* overlap_wo_mid_out,
+    std::chrono::steady_clock::time_point& tp) {
+    const int group_in_dim = (n_local_heads_ * cfg_.head_dim) / n_local_groups_;
+    const int wo_k = n_local_groups_ * cfg_.o_lora_rank;
+    if (overlap_wo_mid_out != nullptr) {
+        kernels::launch_grouped_wo_a_tensor(attn_o, weights_->get(pfx + "wo_a.weight"),
+                                            overlap_wo_mid_out, seqlen, n_local_groups_, cfg_.o_lora_rank, group_in_dim, stream_);
+        return;
+    }
+    auto* wo_mid = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(seqlen) * wo_k);
+    kernels::launch_grouped_wo_a_tensor(attn_o, weights_->get(pfx + "wo_a.weight"),
+                                        wo_mid, seqlen, n_local_groups_, cfg_.o_lora_rank, group_in_dim, stream_);
+    const auto& wo_b = weights_->get(pfx + "wo_b.weight");
+    if (tp_attn_) {
+        if (use_bf16_rdma_) {
+            auto* partial_bf16 = out_tp_partial_bf16 ? out_tp_partial_bf16 : attn_out;
+            kernels::launch_linear(wo_mid, wo_b, partial_bf16, seqlen, cfg_.hidden_size, wo_k, false, stream_);
+            detail::record_profile_span(profile_enabled_, stream_, prof_.attn_wo_ms, tp);
+            comm_->all_reduce_sum_bf16(reinterpret_cast<uint16_t*>(partial_bf16), static_cast<size_t>(seqlen) * cfg_.hidden_size, stream_);
+        } else {
+            auto* partial_f32 = out_tp_partial_f32 ? out_tp_partial_f32 : scratch_.alloc<float>(static_cast<size_t>(seqlen) * cfg_.hidden_size);
+            kernels::launch_linear_f32_out(wo_mid, wo_b, partial_f32, seqlen, cfg_.hidden_size, wo_k, false, stream_);
+            detail::record_profile_span(profile_enabled_, stream_, prof_.attn_wo_ms, tp);
+            comm_->all_reduce_sum_f32(partial_f32, static_cast<size_t>(seqlen) * cfg_.hidden_size, stream_);
+            if (!out_tp_partial_f32) kernels::launch_copy_f32_to_bf16(attn_out, partial_f32, static_cast<size_t>(seqlen) * cfg_.hidden_size, stream_);
+        }
+        detail::record_profile_span(profile_enabled_, stream_, prof_.attn_rdma_ms, tp);
+    } else {
+        kernels::launch_linear(wo_mid, wo_b, attn_out, seqlen, cfg_.hidden_size, wo_k, false, stream_);
+        detail::record_profile_span(profile_enabled_, stream_, prof_.attn_wo_ms, tp);
+    }
+}
+
 void DeepSeekV41Model::run_attention(int layer_id, const __nv_bfloat16* x_norm, __nv_bfloat16* attn_out,
                                      int seqlen, int start_pos, bool precomputed_qkv,
                                      float* out_tp_partial_f32, bool use_seg_post_graph,
-                                     __nv_bfloat16* out_tp_partial_bf16, int row_off) {
+                                     __nv_bfloat16* out_tp_partial_bf16, int row_off,
+                                     __nv_bfloat16* overlap_wo_mid_out) {
     const std::string pfx = "layers." + std::to_string(layer_id) + ".attn.";
     const int ratio = cfg_.compress_ratio(layer_id);
     const float* cos_tbl = (ratio > 0) ? rope_cos_comp_.as<float>() : rope_cos_sw_.as<float>();
@@ -458,15 +496,55 @@ void DeepSeekV41Model::run_attention(int layer_id, const __nv_bfloat16* x_norm, 
     auto* q = precomputed_qkv ? seg_q_.as<__nv_bfloat16>() : scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(seqlen) * n_local_heads_ * cfg_.head_dim);
     auto* kv = precomputed_qkv ? seg_kv_.as<__nv_bfloat16>() : scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(seqlen) * cfg_.head_dim);
     auto* kv_norm = precomputed_qkv ? seg_kv_norm_.as<__nv_bfloat16>() : scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(seqlen) * cfg_.head_dim);
+    active_qr_fp8_ = nullptr;
+    active_qr_sc_ = nullptr;
     auto tp = profile_enabled_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
     if (!precomputed_qkv) {
-        kernels::launch_linear(x_norm, weights_->get(pfx + "wq_a.weight"), qr, seqlen, cfg_.q_lora_rank, cfg_.hidden_size, false, stream_);
+        const auto& wqa_t = weights_->get(pfx + "wq_a.weight");
+        const auto& wkv_t = weights_->get(pfx + "wkv.weight");
+        const auto& wqb_t = weights_->get(pfx + "wq_b.weight");
+        const bool reuse_x_fp8 = (seqlen > 64 && (cfg_.hidden_size % 64 == 0) &&
+                                  ((reinterpret_cast<uintptr_t>(x_norm) & 15u) == 0u) &&
+                                  wqa_t.dtype == TensorDType::MXFP8_UE8M0 &&
+                                  wkv_t.dtype == TensorDType::MXFP8_UE8M0);
+        if (reuse_x_fp8) {
+            const size_t xfp8_mark = scratch_.mark();
+            const size_t x_elems = static_cast<size_t>(seqlen) * cfg_.hidden_size;
+            auto* x_fp8 = scratch_.alloc<uint8_t>(x_elems);
+            auto* x_sc  = scratch_.alloc<uint8_t>((x_elems + 31) / 32);
+            kernels::launch_quant_bf16_to_mxfp8_gemm_act(x_norm, x_fp8, x_sc, seqlen, cfg_.hidden_size, stream_);
+            if (!kernels::launch_linear_mxfp8_prequant(x_fp8, x_sc, wqa_t, qr, seqlen, cfg_.q_lora_rank, cfg_.hidden_size, false, stream_)) {
+                kernels::launch_linear(x_norm, wqa_t, qr, seqlen, cfg_.q_lora_rank, cfg_.hidden_size, false, stream_);
+            }
+            if (!kernels::launch_linear_mxfp8_prequant(x_fp8, x_sc, wkv_t, kv, seqlen, cfg_.head_dim, cfg_.hidden_size, false, stream_)) {
+                kernels::launch_linear(x_norm, wkv_t, kv, seqlen, cfg_.head_dim, cfg_.hidden_size, false, stream_);
+            }
+            scratch_.restore(xfp8_mark);
+        } else {
+            kernels::launch_linear(x_norm, wqa_t, qr, seqlen, cfg_.q_lora_rank, cfg_.hidden_size, false, stream_);
+            kernels::launch_linear(x_norm, wkv_t, kv, seqlen, cfg_.head_dim, cfg_.hidden_size, false, stream_);
+        }
         detail::launch_rmsnorm_tensor(qr, weights_->get(pfx + "q_norm.weight"), qr_norm, seqlen, cfg_.q_lora_rank, cfg_.rms_norm_eps, stream_);
-        kernels::launch_linear(qr_norm, weights_->get(pfx + "wq_b.weight"), q, seqlen, n_local_heads_ * cfg_.head_dim, cfg_.q_lora_rank, false, stream_);
+        const auto* idx_wqb_chk = cfg_.is_index_source(layer_id) ? weights_->find(pfx + "indexer.wq_b.weight") : nullptr;
+        const bool reuse_qr_fp8 = (seqlen > 64 && (cfg_.q_lora_rank % 64 == 0) && idx_wqb_chk != nullptr &&
+                                   wqb_t.dtype == TensorDType::MXFP8_UE8M0 &&
+                                   idx_wqb_chk->dtype == TensorDType::MXFP8_UE8M0);
+        if (reuse_qr_fp8) {
+            const size_t qr_elems = static_cast<size_t>(seqlen) * cfg_.q_lora_rank;
+            auto* qr_fp8 = scratch_.alloc<uint8_t>(qr_elems);
+            auto* qr_sc  = scratch_.alloc<uint8_t>((qr_elems + 31) / 32);
+            kernels::launch_quant_bf16_to_mxfp8_gemm_act(qr_norm, qr_fp8, qr_sc, seqlen, cfg_.q_lora_rank, stream_);
+            active_qr_fp8_ = qr_fp8;
+            active_qr_sc_  = qr_sc;
+            if (!kernels::launch_linear_mxfp8_prequant(qr_fp8, qr_sc, wqb_t, q, seqlen, n_local_heads_ * cfg_.head_dim, cfg_.q_lora_rank, false, stream_)) {
+                kernels::launch_linear(qr_norm, wqb_t, q, seqlen, n_local_heads_ * cfg_.head_dim, cfg_.q_lora_rank, false, stream_);
+            }
+        } else {
+            kernels::launch_linear(qr_norm, wqb_t, q, seqlen, n_local_heads_ * cfg_.head_dim, cfg_.q_lora_rank, false, stream_);
+        }
         kernels::launch_apply_rope_tail(q, cos_tbl, sin_tbl, pos_dev, seqlen, n_local_heads_, cfg_.head_dim, cfg_.qk_rope_head_dim, false, stream_, rope_len_);
 
-        kernels::launch_linear(x_norm, weights_->get(pfx + "wkv.weight"), kv, seqlen, cfg_.head_dim, cfg_.hidden_size, false, stream_);
         detail::launch_rmsnorm_tensor(kv, weights_->get(pfx + "kv_norm.weight"), kv_norm, seqlen, cfg_.head_dim, cfg_.rms_norm_eps, stream_);
         kernels::launch_apply_rope_tail(kv_norm, cos_tbl, sin_tbl, pos_dev, seqlen, 1, cfg_.head_dim, cfg_.qk_rope_head_dim, false, stream_, rope_len_);
         kernels::launch_act_quant_fp8_inplace(kv_norm, seqlen, cfg_.head_dim, stream_);
@@ -474,6 +552,8 @@ void DeepSeekV41Model::run_attention(int layer_id, const __nv_bfloat16* x_norm, 
     detail::record_profile_span(profile_enabled_, stream_, prof_.attn_qkv_ms, tp);
 
     run_attention_kv_slice(layer_id, x_norm, qr_norm, q, kv_norm, pos_dev, attn_o, seqlen, start_pos, n_local_heads_, row_off);
+    active_qr_fp8_ = nullptr;
+    active_qr_sc_ = nullptr;
     scratch_.restore(qkv_tmp_mark);
     if (profile_enabled_) tp = std::chrono::steady_clock::now();
 
@@ -486,30 +566,7 @@ void DeepSeekV41Model::run_attention(int layer_id, const __nv_bfloat16* x_norm, 
                                     cfg_.head_dim, cfg_.qk_rope_head_dim, true, stream_, rope_len_);
     kernels::launch_act_quant_fp8_inplace(attn_o, seqlen * n_local_heads_, cfg_.head_dim, stream_);
     detail::record_profile_span(profile_enabled_, stream_, prof_.attn_csa2_ms, tp);
-
-    const int group_in_dim = (n_local_heads_ * cfg_.head_dim) / n_local_groups_;
-    auto* wo_mid = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(seqlen) * n_local_groups_ * cfg_.o_lora_rank);
-    kernels::launch_grouped_wo_a_tensor(attn_o, weights_->get(pfx + "wo_a.weight"),
-                                        wo_mid, seqlen, n_local_groups_, cfg_.o_lora_rank, group_in_dim, stream_);
-    const auto& wo_b = weights_->get(pfx + "wo_b.weight");
-    if (tp_attn_) {
-        if (use_bf16_rdma_) {
-            auto* partial_bf16 = out_tp_partial_bf16 ? out_tp_partial_bf16 : attn_out;
-            kernels::launch_linear(wo_mid, wo_b, partial_bf16, seqlen, cfg_.hidden_size, n_local_groups_ * cfg_.o_lora_rank, false, stream_);
-            detail::record_profile_span(profile_enabled_, stream_, prof_.attn_wo_ms, tp);
-            comm_->all_reduce_sum_bf16(reinterpret_cast<uint16_t*>(partial_bf16), static_cast<size_t>(seqlen) * cfg_.hidden_size, stream_);
-        } else {
-            auto* partial_f32 = out_tp_partial_f32 ? out_tp_partial_f32 : scratch_.alloc<float>(static_cast<size_t>(seqlen) * cfg_.hidden_size);
-            kernels::launch_linear_f32_out(wo_mid, wo_b, partial_f32, seqlen, cfg_.hidden_size, n_local_groups_ * cfg_.o_lora_rank, false, stream_);
-            detail::record_profile_span(profile_enabled_, stream_, prof_.attn_wo_ms, tp);
-            comm_->all_reduce_sum_f32(partial_f32, static_cast<size_t>(seqlen) * cfg_.hidden_size, stream_);
-            if (!out_tp_partial_f32) kernels::launch_copy_f32_to_bf16(attn_out, partial_f32, static_cast<size_t>(seqlen) * cfg_.hidden_size, stream_);
-        }
-        detail::record_profile_span(profile_enabled_, stream_, prof_.attn_rdma_ms, tp);
-    } else {
-        kernels::launch_linear(wo_mid, wo_b, attn_out, seqlen, cfg_.hidden_size, n_local_groups_ * cfg_.o_lora_rank, false, stream_);
-        detail::record_profile_span(profile_enabled_, stream_, prof_.attn_wo_ms, tp);
-    }
+    attn_project_wo(pfx, attn_o, attn_out, seqlen, out_tp_partial_f32, out_tp_partial_bf16, overlap_wo_mid_out, tp);
 }
 
 }  // namespace spark

@@ -9,7 +9,8 @@ namespace {
 template <int BH>
 constexpr size_t csa2_prefill_dyn_smem_bytes() {
     // Q is preloaded into registers via s_kv before the KV loop: zero persistent s_q in SMEM!
-    return (32 * 520 * 2) + (4 * BH * 32 * 4) + (BH * 32 * 2);
+    constexpr int BH_PAD = (BH == 24) ? 32 : BH;
+    return (32 * 520 * 2) + (4 * BH_PAD * 32 * 4) + (BH_PAD * 32 * 2);
 }
 
 template <int N_WARPS>
@@ -60,7 +61,7 @@ static __device__ __forceinline__ void csa2_prefill_load_kv_tile(
     }
 }
 
-template <int BH, int HEADS_PER_WARP>
+template <int BH, int BH_PAD>
 static __device__ __forceinline__ void csa2_prefill_online_softmax_tile(
     const float* __restrict__ s_s,
     uint32_t valid_mask,
@@ -72,13 +73,15 @@ static __device__ __forceinline__ void csa2_prefill_online_softmax_tile(
     int wid,
     int lane) {
     constexpr int BKV = 32;
+    constexpr int ACTIVE_WARPS = BH / 2;
+    if (wid >= ACTIVE_WARPS) return;
     const bool r_valid = ((valid_mask >> lane) & 1u) != 0u;
     #pragma unroll
-    for (int p = 0; p < HEADS_PER_WARP; ++p) {
-        const int lh = wid * HEADS_PER_WARP + p;
+    for (int p = 0; p < 2; ++p) {
+        const int lh = wid * 2 + p;
         const int r = lane;
-        const float dot = (s_s[lh * BKV + r] + s_s[(BH + lh) * BKV + r]) +
-                          (s_s[(2 * BH + lh) * BKV + r] + s_s[(3 * BH + lh) * BKV + r]);
+        const float dot = (s_s[lh * BKV + r] + s_s[(BH_PAD + lh) * BKV + r]) +
+                          (s_s[(2 * BH_PAD + lh) * BKV + r] + s_s[(3 * BH_PAD + lh) * BKV + r]);
         const float val = r_valid ? (dot * softmax_scale) : -INFINITY;
         float rmax = val;
         #pragma unroll
@@ -127,25 +130,9 @@ static __device__ __forceinline__ void csa2_prefill_store_head_row(
     }
 }
 
-static __device__ __forceinline__ void csa2_prefill_store_head_row_half(
-    __nv_bfloat16* __restrict__ out, const float* __restrict__ attn_sink,
-    const float o_acc1[8][2], int s, int gh, int n_heads,
-    int d_base, int t4, float m_val, float l_raw) {
-    constexpr int D = 512;
-    if (gh >= n_heads) return;
-    const float sc = csa2_prefill_head_out_scale(attn_sink, gh, m_val, l_raw);
-    __nv_bfloat16* op = out + (static_cast<size_t>(s) * n_heads + gh) * D;
-    #pragma unroll
-    for (int ni = 0; ni < 8; ++ni) {
-        const int d0 = d_base + ni * 8 + t4 * 2;
-        *reinterpret_cast<__nv_bfloat162*>(op + d0) =
-            __float22bfloat162_rn(make_float2(o_acc1[ni][0] * sc, o_acc1[ni][1] * sc));
-    }
-}
-
 // High-occupancy Q-in-register BF16 Tensor Core MQA CSA2 sparse prefill attention
-// (HEAD_DIM=512, BH in {16, 24, 32}, BKV=32; 0-byte PTX spill across all specializations on GB10 sm_121a).
-template <int BH, int THREADS = ((BH == 32) ? 512 : 256), int MIN_BLOCKS = ((BH == 16) ? 2 : 1)>
+// (HEAD_DIM=512, BH in {16, 24, 32}, BKV=32; 512 threads / 16 warps for BH=24 & 32 -> <= 126 regs, 0-byte PTX spill).
+template <int BH, int THREADS = ((BH >= 24) ? 512 : 256), int MIN_BLOCKS = ((BH == 16) ? 2 : 1)>
 __global__ void __launch_bounds__(THREADS, MIN_BLOCKS) csa2_sparse_attn_prefill_tc_kernel(
     const __nv_bfloat16* __restrict__ q,
     const __nv_bfloat16* __restrict__ sw_kv,
@@ -161,11 +148,11 @@ __global__ void __launch_bounds__(THREADS, MIN_BLOCKS) csa2_sparse_attn_prefill_
     int total_topk,
     float softmax_scale) {
     static_assert(BH == 16 || BH == 24 || BH == 32, "BH must be 16, 24, or 32");
+    constexpr int BH_PAD = (BH == 24) ? 32 : BH;
     constexpr int D = 512;
     constexpr int D_STR = 520;
     constexpr int BKV = 32;
     constexpr int N_WARPS = THREADS / 32;
-    constexpr int HEADS_PER_WARP = BH / N_WARPS;
     const int tid = threadIdx.x;
     const int wid = tid >> 5;
     const int lane = tid & 31;
@@ -178,58 +165,56 @@ __global__ void __launch_bounds__(THREADS, MIN_BLOCKS) csa2_sparse_attn_prefill_
     extern __shared__ __align__(16) uint8_t dyn_smem[];
     __nv_bfloat16* s_kv = reinterpret_cast<__nv_bfloat16*>(dyn_smem);
     float* s_s = reinterpret_cast<float*>(s_kv + BKV * D_STR);
-    __nv_bfloat16* s_p = reinterpret_cast<__nv_bfloat16*>(s_s + 4 * BH * BKV);
+    __nv_bfloat16* s_p = reinterpret_cast<__nv_bfloat16*>(s_s + 4 * BH_PAD * BKV);
 
-    __shared__ float s_m[BH];
-    __shared__ float s_l[BH];
-    __shared__ float s_alpha[BH];
+    __shared__ float s_m[BH_PAD];
+    __shared__ float s_l[BH_PAD];
+    __shared__ float s_alpha[BH_PAD];
 
-    // Stage Q[0..BH-1, 0..511] through s_kv once and preload 128-dim warp slice into registers!
-    for (int i = tid; i < BH * 64; i += THREADS) {
+    // Stage Q[0..BH_PAD-1, 0..511] through s_kv once and preload 128-dim warp slice into registers!
+    for (int i = tid; i < BH_PAD * 64; i += THREADS) {
         const int lh = i >> 6;
         const int d8 = (i & 63) * 8;
         const int gh = h_base + lh;
-        const uint4 v = (gh < n_heads)
+        const uint4 v = (lh < BH && gh < n_heads)
             ? __ldg(reinterpret_cast<const uint4*>(q + (static_cast<size_t>(s) * n_heads + gh) * D + d8))
             : make_uint4(0, 0, 0, 0);
         *reinterpret_cast<uint4*>(s_kv + lh * D_STR + d8) = v;
     }
-    if (tid < BH) {
+    if constexpr (BH_PAD > BH) {
+        for (int i = BH * BKV + tid; i < BH_PAD * BKV; i += THREADS) {
+            s_p[i] = __float2bfloat16(0.0f);
+        }
+    }
+    if (tid < BH_PAD) {
         s_m[tid] = -INFINITY;
         s_l[tid] = 0.0f;
-        s_alpha[tid] = 1.0f;
+        s_alpha[tid] = (tid < BH) ? 1.0f : 0.0f;
     }
     __syncthreads();
 
-    const int wm_q = (BH == 32) ? ((wid >> 3) & 1) : 0;
+    const int wm_q = (BH >= 24) ? ((wid >> 3) & 1) : 0;
     const int wk_q = (wid >> 1) & 3;
     const int wn_half = wid & 1;
     const int m_off_q = wm_q * 16;
     const int k_beg_q = wk_q * 128;
 
     uint32_t q0_reg[8][4];
-    uint32_t q1_reg[(BH == 24) ? 8 : 1][2];
     const __nv_bfloat16* q0_ld = s_kv + (m_off_q + (lane & 15)) * D_STR + ((lane >> 4) * 8) + k_beg_q;
     #pragma unroll
     for (int ks = 0; ks < 8; ++ks) {
         csa2_ldmatrix_x4(q0_reg[ks][0], q0_reg[ks][1], q0_reg[ks][2], q0_reg[ks][3], q0_ld + ks * 16);
-        if constexpr (BH == 24) {
-            const __nv_bfloat16* q1_ld = s_kv + (16 + (lane & 7)) * D_STR + (((lane >> 3) & 1) * 8) + k_beg_q;
-            csa2_ldmatrix_x2(q1_reg[ks][0], q1_reg[ks][1], q1_ld + ks * 16);
-        }
     }
     __syncthreads();
 
     float o_acc[8][4];
-    float o_acc1[(BH == 24) ? 8 : 1][2];
     #pragma unroll
     for (int ni = 0; ni < 8; ++ni) {
         o_acc[ni][0] = o_acc[ni][1] = o_acc[ni][2] = o_acc[ni][3] = 0.0f;
-        if constexpr (BH == 24) o_acc1[ni][0] = o_acc1[ni][1] = 0.0f;
     }
 
     const int32_t* idxs = topk_idxs + static_cast<size_t>(s) * total_topk;
-    const int m_off_o = (BH == 32) ? ((wid >> 3) * 16) : 0;
+    const int m_off_o = (BH >= 24) ? ((wid >> 3) * 16) : 0;
     const int d_base = (wid & 7) * 64;
     const bool has_comp = (comp_kv_fp4 != nullptr && comp_kv_scale != nullptr && comp_len > 0);
 
@@ -249,7 +234,6 @@ __global__ void __launch_bounds__(THREADS, MIN_BLOCKS) csa2_sparse_attn_prefill_
         for (int nq = 0; nq < 2; ++nq) {
             const int n_off = wn_half * 16 + nq * 8;
             float sd0_0 = 0.0f, sd0_1 = 0.0f, sd0_2 = 0.0f, sd0_3 = 0.0f;
-            float sd1_0 = 0.0f, sd1_1 = 0.0f;
             #pragma unroll
             for (int ks = 0; ks < 8; ++ks) {
                 const int k0 = k_beg_q + ks * 16;
@@ -257,47 +241,31 @@ __global__ void __launch_bounds__(THREADS, MIN_BLOCKS) csa2_sparse_attn_prefill_
                 csa2_ldmatrix_x2(b0, b1, s_kv + (n_off + (lane & 7)) * D_STR + (((lane >> 3) & 1) * 8) + k0);
                 csa2_mma_m16n8k16_bf16(sd0_0, sd0_1, sd0_2, sd0_3,
                                        q0_reg[ks][0], q0_reg[ks][1], q0_reg[ks][2], q0_reg[ks][3], b0, b1);
-                if constexpr (BH == 24) {
-                    float d2 = 0.0f, d3 = 0.0f;
-                    csa2_mma_m16n8k16_bf16(sd1_0, sd1_1, d2, d3,
-                                           q1_reg[ks][0], 0u, q1_reg[ks][1], 0u, b0, b1);
-                }
             }
             const int col0 = n_off + t4 * 2;
-            float* ss0 = s_s + (wk_q * BH + m_off_q) * BKV + col0;
+            float* ss0 = s_s + (wk_q * BH_PAD + m_off_q) * BKV + col0;
             ss0[grp * BKV]           = sd0_0;
             ss0[grp * BKV + 1]       = sd0_1;
             ss0[(grp + 8) * BKV]     = sd0_2;
             ss0[(grp + 8) * BKV + 1] = sd0_3;
-            if constexpr (BH == 24) {
-                ss0[(16 + grp) * BKV]     = sd1_0;
-                ss0[(16 + grp) * BKV + 1] = sd1_1;
-            }
         }
         __syncthreads();
 
-        csa2_prefill_online_softmax_tile<BH, HEADS_PER_WARP>(
+        csa2_prefill_online_softmax_tile<BH, BH_PAD>(
             s_s, valid_mask, s_p, s_m, s_l, s_alpha, softmax_scale, wid, lane);
         __syncthreads();
 
         const float al0 = s_alpha[m_off_o + grp];
         const float al1 = s_alpha[m_off_o + grp + 8];
-        const float al2 = (BH == 24) ? s_alpha[16 + grp] : 0.0f;
         #pragma unroll
         for (int ni = 0; ni < 8; ++ni) {
             o_acc[ni][0] *= al0; o_acc[ni][1] *= al0;
             o_acc[ni][2] *= al1; o_acc[ni][3] *= al1;
-            if constexpr (BH == 24) {
-                o_acc1[ni][0] *= al2; o_acc1[ni][1] *= al2;
-            }
         }
         #pragma unroll 1
         for (int kv_k = 0; kv_k < BKV; kv_k += 16) {
-            uint32_t pa0, pa1, pa2, pa3, pb0 = 0u, pb2 = 0u;
+            uint32_t pa0, pa1, pa2, pa3;
             csa2_ldmatrix_x4(pa0, pa1, pa2, pa3, s_p + (m_off_o + (lane & 15)) * BKV + kv_k + ((lane >> 4) * 8));
-            if constexpr (BH == 24) {
-                csa2_ldmatrix_x2(pb0, pb2, s_p + (16 + (lane & 7)) * BKV + kv_k + (((lane >> 3) & 1) * 8));
-            }
             const __nv_bfloat16* v_ld_base = s_kv + (kv_k + (lane & 15)) * D_STR + d_base;
             #pragma unroll
             for (int ni = 0; ni < 8; ++ni) {
@@ -305,20 +273,18 @@ __global__ void __launch_bounds__(THREADS, MIN_BLOCKS) csa2_sparse_attn_prefill_
                 csa2_ldmatrix_x2_trans(v0, v1, v_ld_base + ni * 8);
                 csa2_mma_m16n8k16_bf16(o_acc[ni][0], o_acc[ni][1], o_acc[ni][2], o_acc[ni][3],
                                        pa0, pa1, pa2, pa3, v0, v1);
-                if constexpr (BH == 24) {
-                    float d2 = 0.0f, d3 = 0.0f;
-                    csa2_mma_m16n8k16_bf16(o_acc1[ni][0], o_acc1[ni][1], d2, d3, pb0, 0u, pb2, 0u, v0, v1);
-                }
             }
         }
         __syncthreads();
     }
 
-    const int gh0 = h_base + m_off_o + grp;
-    csa2_prefill_store_head_row(out, attn_sink, o_acc, 0, s, gh0,     n_heads, d_base, t4, s_m[m_off_o + grp],     s_l[m_off_o + grp]);
-    csa2_prefill_store_head_row(out, attn_sink, o_acc, 2, s, gh0 + 8, n_heads, d_base, t4, s_m[m_off_o + grp + 8], s_l[m_off_o + grp + 8]);
-    if constexpr (BH == 24) {
-        csa2_prefill_store_head_row_half(out, attn_sink, o_acc1, s, h_base + 16 + grp, n_heads, d_base, t4, s_m[16 + grp], s_l[16 + grp]);
+    const int lh0 = m_off_o + grp;
+    const int lh1 = lh0 + 8;
+    if (lh0 < BH) {
+        csa2_prefill_store_head_row(out, attn_sink, o_acc, 0, s, h_base + lh0, n_heads, d_base, t4, s_m[lh0], s_l[lh0]);
+    }
+    if (lh1 < BH) {
+        csa2_prefill_store_head_row(out, attn_sink, o_acc, 2, s, h_base + lh1, n_heads, d_base, t4, s_m[lh1], s_l[lh1]);
     }
 }
 
@@ -330,7 +296,7 @@ bool launch_csa2_prefill_tc_specialized(
     int seqlen, int n_heads, int sw_len, int comp_len, int total_topk,
     float softmax_scale, cudaStream_t stream) {
     constexpr size_t kSmem = csa2_prefill_dyn_smem_bytes<BH>();
-    constexpr int kThreads = (BH == 32) ? 512 : 256;
+    constexpr int kThreads = (BH >= 24) ? 512 : 256;
     static bool smem_ok = []() {
         if constexpr (kSmem <= 49152) return true;
         cudaError_t err = cudaFuncSetAttribute(

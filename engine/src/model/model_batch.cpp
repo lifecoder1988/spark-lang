@@ -37,6 +37,10 @@ struct DeepSeekV41Model::BatchActiveSlot {
     std::vector<int32_t> drafts;
     std::vector<CompressorCheckpoint> comp_ckpts;
     int slice_off = 0;
+    int pending_radix_snap_len = 0;
+    int pending_seed_ppos = 0;
+    int pending_last_cap_rows = 0;
+    bool pending_slot_use_radix = false;
 };
 
 struct DeepSeekV41Model::BatchSchedulerCtx {
@@ -91,106 +95,132 @@ bool DeepSeekV41Model::batch_prefill_admitted_slot(const BatchRequest& req,
     std::shared_ptr<const RadixKVSnapshot> matched_snap;
     if (slot_use_radix && a.prompt_len > block_toks) {
         auto [mlen, snap] = radix_cache_->match_prefix(req.prompt_tokens, a.use_spec, cfg_.sliding_window);
-        if (snap != nullptr && mlen > 0) {
-            matched_len = mlen;
-            matched_snap = std::move(snap);
-        }
+        if (snap != nullptr && mlen > 0) { matched_len = mlen; matched_snap = std::move(snap); }
     }
     if (comm_->world_size() > 1 && slot_use_radix) {
         std::vector<int32_t> all_mlen(static_cast<size_t>(comm_->world_size()), 0);
         int32_t local_mlen = matched_len;
         comm_->all_gather_bytes_host(&local_mlen, all_mlen.data(), sizeof(int32_t));
         for (int r = 1; r < comm_->world_size(); ++r) {
-            if (all_mlen[static_cast<size_t>(r)] != all_mlen[0]) {
-                matched_len = 0;
-                matched_snap.reset();
-                break;
-            }
+            if (all_mlen[static_cast<size_t>(r)] != all_mlen[0]) { matched_len = 0; matched_snap.reset(); break; }
         }
     }
 
     const bool is_greedy = (a.params.temperature <= 0.0f);
     const int slot_gpu_topk = (!is_greedy && a.params.top_k >= 1 && a.params.top_k <= kMaxGpuSampleTopK)
-                                  ? std::min(cfg_.vocab_size, a.params.top_k)
-                                  : 0;
+                                  ? std::min(cfg_.vocab_size, a.params.top_k) : 0;
     bool aborted_1rank = false;
-    {
-        SlotSwapGuard swap_guard(this, batch_slots_[a.slot_idx]);
-        if (matched_len > 0 && matched_snap) {
-            restore_kv_snapshot(*matched_snap, req.prompt_tokens);
-            if (a.use_spec && !matched_snap->has_mtp_kv) {
-                for (auto& mkv : mtp_window_kv_) mkv.zero(stream_);
-            }
-            a.cached_prompt_tokens = matched_len;
-        } else {
-            matched_len = 0;
-            reset_kv_cache();
+    SlotSwapGuard swap_guard(this, batch_slots_[a.slot_idx]);
+    if (matched_len > 0 && matched_snap) {
+        restore_kv_snapshot(*matched_snap, req.prompt_tokens);
+        if (a.use_spec && !matched_snap->has_mtp_kv) {
+            for (auto& mkv : mtp_window_kv_) mkv.zero(stream_);
         }
+        a.cached_prompt_tokens = matched_len;
+    } else {
+        matched_len = 0;
+        reset_kv_cache();
+    }
 
-        std::vector<int> seg_ends;
-        if (slot_use_radix && a.params.prefix_hint_len >= block_toks) {
-            const int hint_end = (a.params.prefix_hint_len / block_toks) * block_toks;
-            if (hint_end > matched_len && hint_end < a.prompt_len) seg_ends.push_back(hint_end);
+    std::vector<int> seg_ends;
+    if (slot_use_radix && a.params.prefix_hint_len >= block_toks) {
+        const int hint_end = (a.params.prefix_hint_len / block_toks) * block_toks;
+        if (hint_end > matched_len && hint_end < a.prompt_len) seg_ends.push_back(hint_end);
+    }
+    seg_ends.push_back(a.prompt_len);
+    const int prompt_aligned = (a.prompt_len / block_toks) * block_toks;
+
+    int ppos = matched_len, last_cap_rows = 0;
+    for (int seg_end : seg_ends) {
+        if (seg_end <= ppos) continue;
+        while (ppos < seg_end) {
+            if (comm_->world_size() == 1 && should_stop_slot && should_stop_slot(a.req_idx)) {
+                aborted_1rank = true;
+                break;
+            }
+            const int step_end = detail::compute_prefill_step_end(ppos, seg_end, max_prefill_chunk);
+            std::vector<int32_t> chunk(req.prompt_tokens.begin() + ppos, req.prompt_tokens.begin() + step_end);
+            const int c_len = static_cast<int>(chunk.size());
+            const bool is_last = (step_end == a.prompt_len);
+            if (is_last && comm_->world_size() > 1 && comm_->rank() == 0 &&
+                should_stop_slot && should_stop_slot(a.req_idx)) {
+                prefill_cancelled = true;
+            }
+            {
+                detail::ArgmaxCancelGuard cancel_guard((is_greedy || slot_gpu_topk > 0) && is_last && prefill_cancelled);
+                logits = forward_internal(chunk, ppos, false, a.use_spec,
+                                          (is_greedy && is_last) ? &greedy_ids : nullptr, nullptr,
+                                          (slot_gpu_topk > 0 && is_last) ? slot_gpu_topk : 0,
+                                          (slot_gpu_topk > 0 && is_last) ? &topk_pairs : nullptr);
+            }
+            last_cap_rows = std::min(c_len, std::max(1, cfg_.sliding_window + block_toks));
+            if (!is_last && a.use_spec && mh_stride > 0) {
+                run_dspark_prefill_seed_dev(main_hidden_dev_.as<__nv_bfloat16>(),
+                                            ppos + (c_len - last_cap_rows), last_cap_rows);
+            } else if (is_last) {
+                a.pending_seed_ppos = ppos;
+                a.pending_last_cap_rows = last_cap_rows;
+                a.pending_slot_use_radix = slot_use_radix;
+                if (slot_use_radix && !prefill_cancelled && prompt_aligned > matched_len &&
+                    (prompt_aligned % block_toks == 0)) {
+                    a.pending_radix_snap_len = prompt_aligned;
+                }
+            }
+            ppos = step_end;
         }
-        seg_ends.push_back(a.prompt_len);
-        const int prompt_aligned = (a.prompt_len / block_toks) * block_toks;
-
-        int ppos = matched_len;
-        int last_cap_rows = 0;
-        for (int seg_end : seg_ends) {
-            if (seg_end <= ppos) continue;
-            while (ppos < seg_end) {
-                if (comm_->world_size() == 1 && should_stop_slot && should_stop_slot(a.req_idx)) {
-                    aborted_1rank = true;
-                    break;
-                }
-                const int step_end = std::min(seg_end, ppos + max_prefill_chunk);
-                std::vector<int32_t> chunk(req.prompt_tokens.begin() + ppos, req.prompt_tokens.begin() + step_end);
-                const int c_len = static_cast<int>(chunk.size());
-                const bool is_last = (step_end == a.prompt_len);
-                if (is_last && comm_->world_size() > 1 && comm_->rank() == 0 &&
-                    should_stop_slot && should_stop_slot(a.req_idx)) {
-                    prefill_cancelled = true;
-                }
-                {
-                    detail::ArgmaxCancelGuard cancel_guard((is_greedy || slot_gpu_topk > 0) && is_last && prefill_cancelled);
-                    logits = forward_internal(chunk, ppos, false, a.use_spec,
-                                              (is_greedy && is_last) ? &greedy_ids : nullptr, nullptr,
-                                              (slot_gpu_topk > 0 && is_last) ? slot_gpu_topk : 0,
-                                              (slot_gpu_topk > 0 && is_last) ? &topk_pairs : nullptr);
-                }
-                last_cap_rows = std::min(c_len, std::max(1, cfg_.sliding_window + block_toks));
-                if (a.use_spec && mh_stride > 0) {
-                    const int diff = (is_last && slot_use_radix && prompt_aligned > matched_len) ? (a.prompt_len - prompt_aligned) : 0;
-                    const int seed_n = (diff > 0 && diff < last_cap_rows) ? (last_cap_rows - diff) : last_cap_rows;
-                    run_dspark_prefill_seed_dev(main_hidden_dev_.as<__nv_bfloat16>(), ppos + (c_len - last_cap_rows), seed_n);
-                }
-                ppos = step_end;
+        if (aborted_1rank) break;
+        if (seg_end < a.prompt_len && slot_use_radix && !prefill_cancelled &&
+            ppos > matched_len && (ppos % block_toks == 0)) {
+            const bool has_mtp = (a.use_spec && mh_stride > 0 && last_cap_rows > 0);
+            std::vector<uint16_t> mh_snap(has_mtp ? mh_stride : 0u);
+            if (has_mtp) {
+                SPARK_CUDA_CHECK(cudaMemcpyAsync(
+                    mh_snap.data(),
+                    main_hidden_dev_.as<__nv_bfloat16>() + static_cast<size_t>(last_cap_rows - 1) * mh_stride,
+                    mh_stride * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream_));
             }
-            if (aborted_1rank) break;
-            const int snap_len = (seg_end == a.prompt_len) ? prompt_aligned : ppos;
-            const int diff = ppos - snap_len;
-            if (slot_use_radix && !prefill_cancelled && snap_len > matched_len && (snap_len % block_toks == 0)) {
-                const bool has_mtp = (a.use_spec && mh_stride > 0 && diff >= 0 && diff < last_cap_rows);
-                std::vector<uint16_t> mh_snap;
-                if (has_mtp) {
-                    mh_snap.resize(mh_stride);
-                    SPARK_CUDA_CHECK(cudaMemcpyAsync(
-                        mh_snap.data(),
-                        main_hidden_dev_.as<__nv_bfloat16>() + static_cast<size_t>(last_cap_rows - 1 - diff) * mh_stride,
-                        mh_stride * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream_));
-                }
-                radix_cache_->insert_prefix(req.prompt_tokens,
-                                            capture_kv_snapshot(snap_len, mh_snap.empty() ? nullptr : &mh_snap, has_mtp));
-            }
-            if (seg_end == a.prompt_len && a.use_spec && mh_stride > 0 && diff > 0 && diff < last_cap_rows) {
-                run_dspark_prefill_seed_dev(
-                    main_hidden_dev_.as<__nv_bfloat16>() + static_cast<size_t>(last_cap_rows - diff) * mh_stride,
-                    snap_len, diff);
-            }
+            radix_cache_->insert_prefix(req.prompt_tokens,
+                                        capture_kv_snapshot(ppos, mh_snap.empty() ? nullptr : &mh_snap, has_mtp));
+            matched_len = ppos;
         }
     }
     return !aborted_1rank;
+}
+
+void DeepSeekV41Model::batch_commit_prompt_radix(const BatchRequest& req, BatchActiveSlot& a) {
+    const size_t mh_stride = static_cast<size_t>(cfg_.dspark_target_layer_ids.size()) * cfg_.hidden_size;
+    const int last_cap_rows = a.pending_last_cap_rows;
+    const int snap_len = a.pending_radix_snap_len;
+    a.pending_radix_snap_len = 0;
+    a.pending_last_cap_rows = 0;
+    if (last_cap_rows <= 0 && snap_len <= 0) return;
+
+    SlotSwapGuard swap_guard(this, batch_slots_[a.slot_idx]);
+    const int c_len = a.prompt_len - a.pending_seed_ppos;
+    const int diff = (snap_len > 0) ? (a.prompt_len - snap_len) : 0;
+    if (a.use_spec && mh_stride > 0 && last_cap_rows > 0) {
+        const int seed_n = (diff > 0 && diff < last_cap_rows) ? (last_cap_rows - diff) : last_cap_rows;
+        run_dspark_prefill_seed_dev(
+            main_hidden_dev_.as<__nv_bfloat16>(), a.pending_seed_ppos + (c_len - last_cap_rows), seed_n);
+    }
+    if (snap_len > 0 && a.pending_slot_use_radix) {
+        const bool has_mtp = (a.use_spec && mh_stride > 0 && diff >= 0 && diff < last_cap_rows);
+        std::vector<uint16_t> mh_snap;
+        if (has_mtp) {
+            mh_snap.resize(mh_stride);
+            SPARK_CUDA_CHECK(cudaMemcpyAsync(
+                mh_snap.data(),
+                main_hidden_dev_.as<__nv_bfloat16>() + static_cast<size_t>(last_cap_rows - 1 - diff) * mh_stride,
+                mh_stride * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream_));
+        }
+        radix_cache_->insert_prefix(
+            req.prompt_tokens, capture_kv_snapshot(snap_len, mh_snap.empty() ? nullptr : &mh_snap, has_mtp));
+    }
+    if (snap_len > 0 && a.use_spec && mh_stride > 0 && diff > 0 && diff < last_cap_rows) {
+        run_dspark_prefill_seed_dev(
+            main_hidden_dev_.as<__nv_bfloat16>() + static_cast<size_t>(last_cap_rows - diff) * mh_stride,
+            snap_len, diff);
+    }
 }
 
 void DeepSeekV41Model::batch_admit_waiting_requests(const std::vector<BatchRequest>& requests,
@@ -277,6 +307,7 @@ void DeepSeekV41Model::batch_admit_waiting_requests(const std::vector<BatchReque
         }
         a.output.push_back(a.next_tok);
         if (on_slot_token) on_slot_token(a.req_idx, a.next_tok);
+        batch_commit_prompt_radix(req, a);
         if (static_cast<int>(a.output.size()) >= a.params.max_new_tokens ||
             a.cur_pos >= cfg_.runtime_max_seq_len ||
             a.next_tok == cfg_.eos_token_id ||

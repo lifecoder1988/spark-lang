@@ -192,6 +192,43 @@ __device__ __forceinline__ void copy_bytes_cta512(
     }
 }
 
+__device__ __forceinline__ void signal_doorbell_release_sys(uint64_t* __restrict__ doorbell_dev, uint64_t seq) {
+    if (doorbell_dev == nullptr) return;
+    __threadfence_system();
+    const unsigned long long seq_ull = static_cast<unsigned long long>(seq);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    asm volatile("st.release.sys.global.u64 [%0], %1;\n" :: "l"(doorbell_dev), "l"(seq_ull) : "memory");
+#else
+    atomicExch_system(reinterpret_cast<unsigned long long*>(doorbell_dev), seq_ull);
+#endif
+}
+
+__device__ __forceinline__ void copy_bytes_grid512(
+    const uint8_t* __restrict__ src,
+    uint8_t* __restrict__ dst,
+    size_t bytes) {
+    if (bytes == 0 || !src || !dst) return;
+    const size_t gid = static_cast<size_t>(blockIdx.x) * 512u + static_cast<size_t>(threadIdx.x);
+    const size_t stride = static_cast<size_t>(gridDim.x) * 512u;
+    const bool aligned16 = (((reinterpret_cast<uintptr_t>(src) | reinterpret_cast<uintptr_t>(dst)) & 15u) == 0u);
+    if (aligned16) {
+        const size_t n16 = bytes >> 4;
+        const uint4* s16 = reinterpret_cast<const uint4*>(src);
+        uint4* d16 = reinterpret_cast<uint4*>(dst);
+        for (size_t i = gid; i < n16; i += stride) {
+            d16[i] = s16[i];
+        }
+        const size_t rem_base = n16 << 4;
+        for (size_t k = rem_base + gid; k < bytes; k += stride) {
+            dst[k] = src[k];
+        }
+    } else {
+        for (size_t k = gid; k < bytes; k += stride) {
+            dst[k] = src[k];
+        }
+    }
+}
+
 __global__ void __launch_bounds__(512, 1) stage_and_signal_sys_kernel(
     const uint8_t* __restrict__ src0,
     uint8_t* __restrict__ dst0,
@@ -206,14 +243,33 @@ __global__ void __launch_bounds__(512, 1) stage_and_signal_sys_kernel(
         copy_bytes_cta512(src1, dst1, b1);
     }
     __syncthreads();
-    if (threadIdx.x == 0 && doorbell_dev != nullptr) {
+    if (threadIdx.x == 0) {
+        signal_doorbell_release_sys(doorbell_dev, seq);
+    }
+}
+
+__global__ void __launch_bounds__(512, 2) stage_and_signal_sys_multi_kernel(
+    const uint8_t* __restrict__ src0,
+    uint8_t* __restrict__ dst0,
+    size_t b0,
+    const uint8_t* __restrict__ src1,
+    uint8_t* __restrict__ dst1,
+    size_t b1,
+    uint32_t* __restrict__ blk_cnt_dev,
+    uint64_t* __restrict__ doorbell_dev,
+    uint64_t seq) {
+    copy_bytes_grid512(src0, dst0, b0);
+    if (b1 > 0) {
+        copy_bytes_grid512(src1, dst1, b1);
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
         __threadfence_system();
-        const unsigned long long seq_ull = static_cast<unsigned long long>(seq);
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-        asm volatile("st.release.sys.global.u64 [%0], %1;\n" :: "l"(doorbell_dev), "l"(seq_ull) : "memory");
-#else
-        atomicExch_system(reinterpret_cast<unsigned long long*>(doorbell_dev), seq_ull);
-#endif
+        const uint32_t prev = atomicAdd_system(blk_cnt_dev, 1u);
+        if (prev + 1u == gridDim.x) {
+            *blk_cnt_dev = 0u;
+            signal_doorbell_release_sys(doorbell_dev, seq);
+        }
     }
 }
 
@@ -279,12 +335,13 @@ __global__ void c2c_wait_add_bf16_kernel(
     bool vec8) {
     __shared__ uint32_t s_aborted;
     if (!cta_wait_c2c_rx_or_abort(rx_seq_dev, abort_dev, target_seq, s_aborted)) return;
-    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
     if (vec8) {
         const size_t n8 = n >> 3;
-        if (i < n8) {
-            uint4* d8 = reinterpret_cast<uint4*>(dst);
-            const uint4* s8 = reinterpret_cast<const uint4*>(src);
+        uint4* d8 = reinterpret_cast<uint4*>(dst);
+        const uint4* s8 = reinterpret_cast<const uint4*>(src);
+        for (size_t i = tid; i < n8; i += stride) {
             uint4 dv = d8[i];
             const uint4 sv = s8[i];
             __nv_bfloat162* d2 = reinterpret_cast<__nv_bfloat162*>(&dv);
@@ -296,13 +353,16 @@ __global__ void c2c_wait_add_bf16_kernel(
                 d2[j] = __float22bfloat162_rn(make_float2(df.x + sf.x, df.y + sf.y));
             }
             d8[i] = dv;
-        } else if (i == n8) {
+        }
+        if (tid == 0) {
             for (size_t k = n8 << 3; k < n; ++k) {
                 dst[k] = __float2bfloat16_rn(__bfloat162float(dst[k]) + __bfloat162float(src[k]));
             }
         }
-    } else if (i < n) {
-        dst[i] = __float2bfloat16_rn(__bfloat162float(dst[i]) + __bfloat162float(src[i]));
+    } else {
+        for (size_t i = tid; i < n; i += stride) {
+            dst[i] = __float2bfloat16_rn(__bfloat162float(dst[i]) + __bfloat162float(src[i]));
+        }
     }
 }
 
@@ -316,21 +376,25 @@ __global__ void c2c_wait_add_f32_kernel(
     bool vec4) {
     __shared__ uint32_t s_aborted;
     if (!cta_wait_c2c_rx_or_abort(rx_seq_dev, abort_dev, target_seq, s_aborted)) return;
-    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
     if (vec4) {
         const size_t n4 = n >> 2;
-        if (i < n4) {
-            float4* d4 = reinterpret_cast<float4*>(dst);
-            const float4* s4 = reinterpret_cast<const float4*>(src);
+        float4* d4 = reinterpret_cast<float4*>(dst);
+        const float4* s4 = reinterpret_cast<const float4*>(src);
+        for (size_t i = tid; i < n4; i += stride) {
             float4 dv = d4[i];
             const float4 sv = s4[i];
             dv.x += sv.x; dv.y += sv.y; dv.z += sv.z; dv.w += sv.w;
             d4[i] = dv;
-        } else if (i == n4) {
+        }
+        if (tid == 0) {
             for (size_t k = n4 << 2; k < n; ++k) dst[k] += src[k];
         }
-    } else if (i < n) {
-        dst[i] += src[i];
+    } else {
+        for (size_t i = tid; i < n; i += stride) {
+            dst[i] += src[i];
+        }
     }
 }
 
@@ -346,13 +410,14 @@ __global__ void c2c_wait_add3_bf16_kernel(
     bool vec8) {
     __shared__ uint32_t s_aborted;
     if (!cta_wait_c2c_rx_or_abort(rx_seq_dev, abort_dev, target_seq, s_aborted)) return;
-    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
     if (vec8) {
         const size_t n8 = n >> 3;
-        if (i < n8) {
-            uint4* d8 = reinterpret_cast<uint4*>(dst);
-            const uint4* a8 = reinterpret_cast<const uint4*>(p0);
-            const uint4* b8 = reinterpret_cast<const uint4*>(p1);
+        uint4* d8 = reinterpret_cast<uint4*>(dst);
+        const uint4* a8 = reinterpret_cast<const uint4*>(p0);
+        const uint4* b8 = reinterpret_cast<const uint4*>(p1);
+        for (size_t i = tid; i < n8; i += stride) {
             uint4 dv = d8[i];
             const uint4 av = a8[i];
             const uint4 bv = b8[i];
@@ -369,15 +434,18 @@ __global__ void c2c_wait_add3_bf16_kernel(
                     sum3_ordered(df.y, af.y, bf.y, dst_rank_pos)));
             }
             d8[i] = dv;
-        } else if (i == n8) {
+        }
+        if (tid == 0) {
             for (size_t k = n8 << 3; k < n; ++k) {
                 dst[k] = __float2bfloat16_rn(sum3_ordered(
                     __bfloat162float(dst[k]), __bfloat162float(p0[k]), __bfloat162float(p1[k]), dst_rank_pos));
             }
         }
-    } else if (i < n) {
-        dst[i] = __float2bfloat16_rn(sum3_ordered(
-            __bfloat162float(dst[i]), __bfloat162float(p0[i]), __bfloat162float(p1[i]), dst_rank_pos));
+    } else {
+        for (size_t i = tid; i < n; i += stride) {
+            dst[i] = __float2bfloat16_rn(sum3_ordered(
+                __bfloat162float(dst[i]), __bfloat162float(p0[i]), __bfloat162float(p1[i]), dst_rank_pos));
+        }
     }
 }
 
@@ -393,13 +461,14 @@ __global__ void c2c_wait_add3_f32_kernel(
     bool vec4) {
     __shared__ uint32_t s_aborted;
     if (!cta_wait_c2c_rx_or_abort(rx_seq_dev, abort_dev, target_seq, s_aborted)) return;
-    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
     if (vec4) {
         const size_t n4 = n >> 2;
-        if (i < n4) {
-            float4* d4 = reinterpret_cast<float4*>(dst);
-            const float4* a4 = reinterpret_cast<const float4*>(p0);
-            const float4* b4 = reinterpret_cast<const float4*>(p1);
+        float4* d4 = reinterpret_cast<float4*>(dst);
+        const float4* a4 = reinterpret_cast<const float4*>(p0);
+        const float4* b4 = reinterpret_cast<const float4*>(p1);
+        for (size_t i = tid; i < n4; i += stride) {
             float4 dv = d4[i];
             const float4 av = a4[i];
             const float4 bv = b4[i];
@@ -408,13 +477,16 @@ __global__ void c2c_wait_add3_f32_kernel(
             dv.z = sum3_ordered(dv.z, av.z, bv.z, dst_rank_pos);
             dv.w = sum3_ordered(dv.w, av.w, bv.w, dst_rank_pos);
             d4[i] = dv;
-        } else if (i == n4) {
+        }
+        if (tid == 0) {
             for (size_t k = n4 << 2; k < n; ++k) {
                 dst[k] = sum3_ordered(dst[k], p0[k], p1[k], dst_rank_pos);
             }
         }
-    } else if (i < n) {
-        dst[i] = sum3_ordered(dst[i], p0[i], p1[i], dst_rank_pos);
+    } else {
+        for (size_t i = tid; i < n; i += stride) {
+            dst[i] = sum3_ordered(dst[i], p0[i], p1[i], dst_rank_pos);
+        }
     }
 }
 
@@ -519,7 +591,25 @@ void launch_stage_and_signal_sys(
     size_t b1,
     uint64_t* doorbell_dev,
     uint64_t seq,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    uint32_t* blk_cnt_dev) {
+    const size_t total_b = b0 + b1;
+    if (blk_cnt_dev != nullptr && total_b > 65536u) {
+        const size_t want_blks = (total_b + 65535u) / 65536u;
+        const int n_blocks = static_cast<int>(want_blks > 32u ? 32u : (want_blks < 2u ? 2u : want_blks));
+        stage_and_signal_sys_multi_kernel<<<n_blocks, 512, 0, stream>>>(
+            static_cast<const uint8_t*>(src0),
+            static_cast<uint8_t*>(dst0),
+            b0,
+            static_cast<const uint8_t*>(src1),
+            static_cast<uint8_t*>(dst1),
+            b1,
+            blk_cnt_dev,
+            doorbell_dev,
+            seq);
+        SPARK_KERNEL_CHECK();
+        return;
+    }
     stage_and_signal_sys_kernel<<<1, 512, 0, stream>>>(
         static_cast<const uint8_t*>(src0),
         static_cast<uint8_t*>(dst0),
@@ -544,7 +634,8 @@ void launch_c2c_wait_and_add_bf16_inplace(
     constexpr int threads = 256;
     const bool vec8 = (((reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(src)) & 15u) == 0u);
     const size_t work = vec8 ? ((n >> 3) + ((n & 7u) ? 1u : 0u)) : n;
-    const int blocks = static_cast<int>((work + threads - 1) / threads);
+    const size_t raw_blocks = (work + threads - 1) / threads;
+    const int blocks = static_cast<int>(raw_blocks > 192u ? 192u : (raw_blocks < 1u ? 1u : raw_blocks));
     c2c_wait_add_bf16_kernel<<<blocks, threads, 0, stream>>>(
         dst, src, n, rx_seq_dev, abort_dev, target_seq, vec8);
     SPARK_KERNEL_CHECK();
@@ -562,7 +653,8 @@ void launch_c2c_wait_and_add_f32_inplace(
     constexpr int threads = 256;
     const bool vec4 = (((reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(src)) & 15u) == 0u);
     const size_t work = vec4 ? ((n >> 2) + ((n & 3u) ? 1u : 0u)) : n;
-    const int blocks = static_cast<int>((work + threads - 1) / threads);
+    const size_t raw_blocks = (work + threads - 1) / threads;
+    const int blocks = static_cast<int>(raw_blocks > 192u ? 192u : (raw_blocks < 1u ? 1u : raw_blocks));
     c2c_wait_add_f32_kernel<<<blocks, threads, 0, stream>>>(
         dst, src, n, rx_seq_dev, abort_dev, target_seq, vec4);
     SPARK_KERNEL_CHECK();
@@ -585,7 +677,8 @@ void launch_c2c_wait_and_add3_bf16_inplace(
                                reinterpret_cast<uintptr_t>(p1);
     const bool vec8 = ((align_or & 15u) == 0u);
     const size_t work = vec8 ? ((n >> 3) + ((n & 7u) ? 1u : 0u)) : n;
-    const int blocks = static_cast<int>((work + threads - 1) / threads);
+    const size_t raw_blocks = (work + threads - 1) / threads;
+    const int blocks = static_cast<int>(raw_blocks > 192u ? 192u : (raw_blocks < 1u ? 1u : raw_blocks));
     c2c_wait_add3_bf16_kernel<<<blocks, threads, 0, stream>>>(
         dst, p0, p1, n, dst_rank_pos, rx_seq_dev, abort_dev, target_seq, vec8);
     SPARK_KERNEL_CHECK();
@@ -608,7 +701,8 @@ void launch_c2c_wait_and_add3_f32_inplace(
                                reinterpret_cast<uintptr_t>(p1);
     const bool vec4 = ((align_or & 15u) == 0u);
     const size_t work = vec4 ? ((n >> 2) + ((n & 3u) ? 1u : 0u)) : n;
-    const int blocks = static_cast<int>((work + threads - 1) / threads);
+    const size_t raw_blocks = (work + threads - 1) / threads;
+    const int blocks = static_cast<int>(raw_blocks > 192u ? 192u : (raw_blocks < 1u ? 1u : raw_blocks));
     c2c_wait_add3_f32_kernel<<<blocks, threads, 0, stream>>>(
         dst, p0, p1, n, dst_rank_pos, rx_seq_dev, abort_dev, target_seq, vec4);
     SPARK_KERNEL_CHECK();

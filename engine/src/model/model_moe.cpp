@@ -255,13 +255,16 @@ void DeepSeekV41Model::moe_run_bucketed_fallback(const __nv_bfloat16* x_norm, Mo
 
 void DeepSeekV41Model::moe_finish_shared_and_allreduce(const __nv_bfloat16* x_norm,
                                                        __nv_bfloat16* moe_out,
-                                                       const MoeDispatchCtx& ctx) {
+                                                       const MoeDispatchCtx& ctx,
+                                                       std::vector<Communicator::AsyncCommHandle>* out_async_ar,
+                                                       int async_strip_rows) {
     const auto& sh_w1 = weights_->get(ctx.pfx + "shared_experts.w1.weight");
     const auto& sh_w3 = weights_->get(ctx.pfx + "shared_experts.w3.weight");
     const auto& sh_w2 = weights_->get(ctx.pfx + "shared_experts.w2.weight");
     const size_t total_elems = static_cast<size_t>(ctx.seqlen) * cfg_.hidden_size;
 
     if (ctx.sh_inter < cfg_.moe_intermediate_size && comm_->world_size() > 1) {
+        const bool use_strip_async = (use_bf16_rdma_ && out_async_ar != nullptr && async_strip_rows > 0);
         if (!ctx.eager_fused_shared_done) {
             if (ctx.eager_overlap_sh) SPARK_CUDA_CHECK(cudaStreamWaitEvent(stream_, ev_shared_done_, 0));
             if (!ctx.tc_shared_pre_done) {
@@ -273,9 +276,26 @@ void DeepSeekV41Model::moe_finish_shared_and_allreduce(const __nv_bfloat16* x_no
                 kernels::launch_swiglu_clamped(g_buf, u_buf, nullptr, act_buf, ctx.seqlen, ctx.sh_inter, cfg_.swiglu_limit, stream_);
                 kernels::launch_linear_f32_out(act_buf, sh_w2, ctx.y_acc_f32, ctx.seqlen, cfg_.hidden_size, ctx.sh_inter, true, stream_);
             }
-            if (use_bf16_rdma_) kernels::launch_copy_f32_to_bf16(moe_out, ctx.y_acc_f32, total_elems, stream_);
+            if (use_bf16_rdma_ && !use_strip_async) {
+                kernels::launch_copy_f32_to_bf16(moe_out, ctx.y_acc_f32, total_elems, stream_);
+            }
         }
         if (use_bf16_rdma_) {
+            if (use_strip_async) {
+                const int D = cfg_.hidden_size;
+                out_async_ar->clear();
+                for (int s0 = 0; s0 < ctx.seqlen; s0 += async_strip_rows) {
+                    const int cs = std::min(async_strip_rows, ctx.seqlen - s0);
+                    const size_t off = static_cast<size_t>(s0) * D;
+                    const size_t cnt = static_cast<size_t>(cs) * D;
+                    if (!ctx.eager_fused_shared_done) {
+                        kernels::launch_copy_f32_to_bf16(moe_out + off, ctx.y_acc_f32 + off, cnt, stream_);
+                    }
+                    out_async_ar->push_back(comm_->all_reduce_sum_bf16_async(
+                        reinterpret_cast<uint16_t*>(moe_out + off), cnt, stream_));
+                }
+                return;
+            }
             comm_->all_reduce_sum_bf16(reinterpret_cast<uint16_t*>(moe_out), total_elems, stream_);
         } else {
             comm_->all_reduce_sum_f32(ctx.y_acc_f32, total_elems, stream_);
@@ -316,7 +336,8 @@ void DeepSeekV41Model::moe_finish_shared_and_allreduce(const __nv_bfloat16* x_no
 }
 
 void DeepSeekV41Model::run_moe(int layer_id, const __nv_bfloat16* x_norm, __nv_bfloat16* moe_out,
-                               int seqlen, bool is_mtp, int mtp_stage, const uint8_t* image_mask_dev) {
+                               int seqlen, bool is_mtp, int mtp_stage, const uint8_t* image_mask_dev,
+                               std::vector<Communicator::AsyncCommHandle>* out_async_ar, int async_strip_rows) {
     MoeDispatchCtx ctx;
     ctx.layer_id = layer_id;
     ctx.seqlen = seqlen;
@@ -397,7 +418,7 @@ void DeepSeekV41Model::run_moe(int layer_id, const __nv_bfloat16* x_norm, __nv_b
     }
 
     detail::record_profile_span(ctx.prof_active, stream_, prof_.moe_routed_ms, ctx.tpm);
-    moe_finish_shared_and_allreduce(x_norm, moe_out, ctx);
+    moe_finish_shared_and_allreduce(x_norm, moe_out, ctx, out_async_ar, async_strip_rows);
     detail::record_profile_span(ctx.prof_active, stream_, prof_.moe_shared_rdma_ms, ctx.tpm);
 }
 

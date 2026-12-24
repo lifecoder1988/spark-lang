@@ -31,7 +31,12 @@
       "moe_u4_w2_exl3",
       "hc_post_fused_pre_rmsnorm_vec4_kernel",
       "hc_mixes_proj_warp_kernel",
-      "hc_sinkhorn_finalize_kernel"
+      "hc_sinkhorn_finalize_kernel",
+      "mxfp8_hw_tc_gemm_128x128x64_ldm_kernel",
+      "mxfp4_lm_w13_128x128_512t_kernel",
+      "mxfp4_lm_w2_128x128_512t_strip_kernel",
+      "csa2_indexer_scores_tc_kernel",
+      "stage_and_signal_sys_multi_kernel"
     ]
   },
   "tp3_cold_dram_roofline": {
@@ -70,32 +75,32 @@
         "min_gbps": 74.0
       },
       "M=2048::prefill_moe384": {
-        "baseline_us_per_layer": 13697.0,
-        "min_gbps": 165.0
+        "baseline_us_per_layer": 13100.0,
+        "min_gbps": 175.0
       },
       "M=2048::prefill_mxf4": {
-        "baseline_us_per_layer": 13050.0,
-        "min_gbps": 175.0
+        "baseline_us_per_layer": 12900.0,
+        "min_gbps": 180.0
       },
       "M=4096::prefill_mhc_2x": {
         "baseline_us_per_layer": 5547.0,
         "min_gbps": 170.0
       },
       "M=4096::prefill_moe96": {
-        "baseline_us_per_layer": 15402.0,
-        "min_gbps": 36.0
+        "baseline_us_per_layer": 12200.0,
+        "min_gbps": 46.0
       },
       "M=4096::prefill_moe384": {
-        "baseline_us_per_layer": 18733.0,
-        "min_gbps": 120.0
+        "baseline_us_per_layer": 17500.0,
+        "min_gbps": 130.0
       },
       "M=4096::prefill_mxf4": {
-        "baseline_us_per_layer": 14900.0,
-        "min_gbps": 152.0
+        "baseline_us_per_layer": 14800.0,
+        "min_gbps": 155.0
       },
       "M=8192::prefill_moe384": {
-        "baseline_us_per_layer": 32857.0,
-        "min_gbps": 68.0
+        "baseline_us_per_layer": 32100.0,
+        "min_gbps": 70.0
       },
       "M=8192::prefill_mxf4": {
         "baseline_us_per_layer": 22700.0,

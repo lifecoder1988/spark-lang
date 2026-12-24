@@ -486,32 +486,160 @@ void DeepSeekV41Model::run_layer_engram(int layer_id,
     }
 
     const auto& wkv_t = weights_->get(lp + "engram.wkv.weight");
+    const auto* q_w = static_cast<const __nv_bfloat16*>(weights_->get(lp + "engram.q_weight").data);
+    const auto* k_w = static_cast<const __nv_bfloat16*>(weights_->get(lp + "engram.k_weight").data);
     const int out_dim = (hc + 1) * D;
     const int in_dim = local_cols * cfg_.engram_head_dim;
     auto* eng_in = scratch_.alloc<__nv_bfloat16>(rows_bf16.size());
     auto* eng_kv = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(seqlen) * out_dim);
-    SPARK_CUDA_CHECK(cudaMemcpyAsync(eng_in, rows_bf16.data(), rows_bf16.size() * sizeof(uint16_t), cudaMemcpyHostToDevice, stream_));
-    if (wkv_sharded && comm_->world_size() > 1) {
-        if (use_bf16_rdma_) {
-            kernels::launch_linear(eng_in, wkv_t, eng_kv, seqlen, out_dim, in_dim, false, stream_);
-            comm_->all_reduce_sum_bf16(reinterpret_cast<uint16_t*>(eng_kv), static_cast<size_t>(seqlen) * out_dim, stream_);
-        } else {
-            auto* eng_kv_f32 = scratch_.alloc<float>(static_cast<size_t>(seqlen) * out_dim);
-            kernels::launch_linear_f32_out(eng_in, wkv_t, eng_kv_f32, seqlen, out_dim, in_dim, false, stream_);
-            comm_->all_reduce_sum_f32(eng_kv_f32, static_cast<size_t>(seqlen) * out_dim, stream_);
-            kernels::launch_copy_f32_to_bf16(eng_kv, eng_kv_f32, static_cast<size_t>(seqlen) * out_dim, stream_);
+    if (wkv_sharded && comm_->world_size() > 1 && use_bf16_rdma_ &&
+        !comm_->has_c2c_pipelined_allreduce() && seqlen >= 1024 && !profile_enabled_) {
+        const int strip_rows = std::max(128, (((seqlen + 3) / 4) + 127) & ~127);
+        std::vector<Communicator::AsyncCommHandle> handles;
+        handles.reserve(4);
+        for (int s0 = 0; s0 < seqlen; s0 += strip_rows) {
+            const int cs = std::min(strip_rows, seqlen - s0);
+            const size_t in_off = static_cast<size_t>(s0) * in_dim;
+            const size_t kv_off = static_cast<size_t>(s0) * out_dim;
+            SPARK_CUDA_CHECK(cudaMemcpyAsync(eng_in + in_off, rows_bf16.data() + in_off,
+                                             static_cast<size_t>(cs) * in_dim * sizeof(uint16_t),
+                                             cudaMemcpyHostToDevice, stream_));
+            kernels::launch_linear(eng_in + in_off, wkv_t, eng_kv + kv_off, cs, out_dim, in_dim, false, stream_);
+            handles.push_back(comm_->all_reduce_sum_bf16_async(
+                reinterpret_cast<uint16_t*>(eng_kv + kv_off), static_cast<size_t>(cs) * out_dim, stream_));
+        }
+        size_t h_idx = 0;
+        for (int s0 = 0; s0 < seqlen; s0 += strip_rows, ++h_idx) {
+            const int cs = std::min(strip_rows, seqlen - s0);
+            comm_->wait_all_reduce_async(handles[h_idx], stream_);
+            kernels::launch_engram_gate_inject(
+                h_stream + static_cast<size_t>(s0) * hc * D, eng_kv + static_cast<size_t>(s0) * out_dim,
+                q_w, k_w, cs, hc, D, cfg_.rms_norm_eps, stream_,
+                image_mask_dev ? (image_mask_dev + s0) : nullptr);
         }
     } else {
-        kernels::launch_linear(eng_in, wkv_t, eng_kv, seqlen, out_dim, in_dim, false, stream_);
+        SPARK_CUDA_CHECK(cudaMemcpyAsync(eng_in, rows_bf16.data(), rows_bf16.size() * sizeof(uint16_t), cudaMemcpyHostToDevice, stream_));
+        if (wkv_sharded && comm_->world_size() > 1) {
+            if (use_bf16_rdma_) {
+                kernels::launch_linear(eng_in, wkv_t, eng_kv, seqlen, out_dim, in_dim, false, stream_);
+                comm_->all_reduce_sum_bf16(reinterpret_cast<uint16_t*>(eng_kv), static_cast<size_t>(seqlen) * out_dim, stream_);
+            } else {
+                auto* eng_kv_f32 = scratch_.alloc<float>(static_cast<size_t>(seqlen) * out_dim);
+                kernels::launch_linear_f32_out(eng_in, wkv_t, eng_kv_f32, seqlen, out_dim, in_dim, false, stream_);
+                comm_->all_reduce_sum_f32(eng_kv_f32, static_cast<size_t>(seqlen) * out_dim, stream_);
+                kernels::launch_copy_f32_to_bf16(eng_kv, eng_kv_f32, static_cast<size_t>(seqlen) * out_dim, stream_);
+            }
+        } else {
+            kernels::launch_linear(eng_in, wkv_t, eng_kv, seqlen, out_dim, in_dim, false, stream_);
+        }
+        kernels::launch_engram_gate_inject(h_stream, eng_kv, q_w, k_w, seqlen, hc, D, cfg_.rms_norm_eps, stream_, image_mask_dev);
     }
-    kernels::launch_engram_gate_inject(
-        h_stream, eng_kv,
-        static_cast<const __nv_bfloat16*>(weights_->get(lp + "engram.q_weight").data),
-        static_cast<const __nv_bfloat16*>(weights_->get(lp + "engram.k_weight").data),
-        seqlen, hc, D, cfg_.rms_norm_eps, stream_, image_mask_dev);
     if (restore_to_mark) scratch_.restore(scratch_base_mark);
     else scratch_.reset();
     detail::record_profile_span(profile_enabled_, stream_, prof_.engram_ms, tpl);
+}
+
+void DeepSeekV41Model::run_attn_mhc_ffn_transition(
+    int layer_id, int seqlen, const __nv_bfloat16* overlap_wo_mid, __nv_bfloat16* sub_out,
+    const __nv_bfloat16* h_stream, const float* attn_pre, const float* attn_post, const float* attn_comb,
+    __nv_bfloat16* h_next, __nv_bfloat16* x_norm, float* ffn_pre, float* ffn_post, float* ffn_comb) {
+    const std::string lp = "layers." + std::to_string(layer_id) + ".";
+    const int hc = cfg_.hc_mult;
+    const int D = cfg_.hidden_size;
+    const auto& fnw = weights_->get(lp + "ffn_norm.weight");
+    const auto* fnw_bf16 = detail::as_bf16_weight(fnw);
+    const auto* fnw_f32 = detail::as_f32_weight(fnw);
+    const auto* hc_fn = static_cast<const float*>(weights_->get(lp + "hc_ffn_fn").data);
+    const auto* hc_sc = static_cast<const float*>(weights_->get(lp + "hc_ffn_scale").data);
+    const auto* hc_bs = static_cast<const float*>(weights_->get(lp + "hc_ffn_base").data);
+
+    if (overlap_wo_mid != nullptr) {
+        const int strip_rows = std::max(128, (((seqlen + 3) / 4) + 127) & ~127);
+        const int wo_k = n_local_groups_ * cfg_.o_lora_rank;
+        const auto& wo_b = weights_->get(lp + "attn.wo_b.weight");
+        std::vector<Communicator::AsyncCommHandle> handles;
+        handles.reserve(4);
+        for (int s0 = 0; s0 < seqlen; s0 += strip_rows) {
+            const int cs = std::min(strip_rows, seqlen - s0);
+            kernels::launch_linear(overlap_wo_mid + static_cast<size_t>(s0) * wo_k, wo_b,
+                                   sub_out + static_cast<size_t>(s0) * D, cs, D, wo_k, false, stream_);
+            handles.push_back(comm_->all_reduce_sum_bf16_async(
+                reinterpret_cast<uint16_t*>(sub_out + static_cast<size_t>(s0) * D),
+                static_cast<size_t>(cs) * D, stream_));
+        }
+        size_t h_idx = 0;
+        for (int s0 = 0; s0 < seqlen; s0 += strip_rows, ++h_idx) {
+            const int cs = std::min(strip_rows, seqlen - s0);
+            comm_->wait_all_reduce_async(handles[h_idx], stream_);
+            kernels::launch_hc_post_bf16_pre_rmsnorm(
+                sub_out + static_cast<size_t>(s0) * D, h_stream + static_cast<size_t>(s0) * hc * D,
+                attn_post + static_cast<size_t>(s0) * hc, attn_comb + static_cast<size_t>(s0) * hc * hc,
+                h_next + static_cast<size_t>(s0) * hc * D, nullptr, nullptr, attn_pre + static_cast<size_t>(s0) * hc,
+                fnw_bf16, fnw_f32, x_norm + static_cast<size_t>(s0) * D, cs, D, hc, cfg_.rms_norm_eps, stream_);
+            kernels::launch_hc_mixes_sinkhorn(
+                h_next + static_cast<size_t>(s0) * hc * D, hc_fn, hc_sc, hc_bs,
+                ffn_pre + static_cast<size_t>(s0) * hc, ffn_post + static_cast<size_t>(s0) * hc,
+                ffn_comb + static_cast<size_t>(s0) * hc * hc, cs, D, hc,
+                cfg_.hc_sinkhorn_iters, cfg_.rms_norm_eps, cfg_.hc_eps, stream_);
+        }
+        return;
+    }
+
+    kernels::launch_hc_post_bf16_pre_rmsnorm(
+        sub_out, h_stream, attn_post, attn_comb, h_next, nullptr, nullptr, attn_pre,
+        fnw_bf16, fnw_f32, x_norm, seqlen, D, hc, cfg_.rms_norm_eps, stream_);
+    kernels::launch_hc_mixes_sinkhorn(
+        h_next, hc_fn, hc_sc, hc_bs, ffn_pre, ffn_post, ffn_comb, seqlen, D, hc,
+        cfg_.hc_sinkhorn_iters, cfg_.rms_norm_eps, cfg_.hc_eps, stream_);
+}
+
+void DeepSeekV41Model::run_moe_mhc_post_transition(
+    int layer_id, int seqlen, int strip_rows, const std::vector<Communicator::AsyncCommHandle>& ar_handles,
+    const __nv_bfloat16* sub_out, const __nv_bfloat16* h_next,
+    const float* ffn_pre, const float* ffn_post, const float* ffn_comb,
+    __nv_bfloat16* h_stream, float* pre_mix, __nv_bfloat16* shared_x_norm_buf, bool fuse_next_attn_norm) {
+    const int hc = cfg_.hc_mult;
+    const int D = cfg_.hidden_size;
+    const __nv_bfloat16* next_anw_bf16 = nullptr;
+    const float* next_anw_f32 = nullptr;
+    if (fuse_next_attn_norm) {
+        const auto& next_anw = weights_->get("layers." + std::to_string(layer_id + 1) + ".attn_norm.weight");
+        next_anw_bf16 = detail::as_bf16_weight(next_anw);
+        next_anw_f32 = detail::as_f32_weight(next_anw);
+    }
+
+    if (!ar_handles.empty() && strip_rows > 0) {
+        size_t h_idx = 0;
+        for (int s0 = 0; s0 < seqlen; s0 += strip_rows, ++h_idx) {
+            const int cs = std::min(strip_rows, seqlen - s0);
+            comm_->wait_all_reduce_async(ar_handles[h_idx], stream_);
+            if (fuse_next_attn_norm) {
+                kernels::launch_hc_post_bf16_pre_rmsnorm(
+                    sub_out + static_cast<size_t>(s0) * D, h_next + static_cast<size_t>(s0) * hc * D,
+                    ffn_post + static_cast<size_t>(s0) * hc, ffn_comb + static_cast<size_t>(s0) * hc * hc,
+                    h_stream + static_cast<size_t>(s0) * hc * D, pre_mix + static_cast<size_t>(s0) * hc,
+                    ffn_pre + static_cast<size_t>(s0) * hc, ffn_pre + static_cast<size_t>(s0) * hc,
+                    next_anw_bf16, next_anw_f32, shared_x_norm_buf + static_cast<size_t>(s0) * D,
+                    cs, D, hc, cfg_.rms_norm_eps, stream_);
+            } else {
+                kernels::launch_hc_post_bf16_update(
+                    sub_out + static_cast<size_t>(s0) * D, h_next + static_cast<size_t>(s0) * hc * D,
+                    ffn_post + static_cast<size_t>(s0) * hc, ffn_comb + static_cast<size_t>(s0) * hc * hc,
+                    h_stream + static_cast<size_t>(s0) * hc * D, pre_mix + static_cast<size_t>(s0) * hc,
+                    ffn_pre + static_cast<size_t>(s0) * hc, cs, D, hc, stream_);
+            }
+        }
+        return;
+    }
+
+    if (fuse_next_attn_norm) {
+        kernels::launch_hc_post_bf16_pre_rmsnorm(
+            sub_out, h_next, ffn_post, ffn_comb, h_stream, pre_mix, ffn_pre, ffn_pre,
+            next_anw_bf16, next_anw_f32, shared_x_norm_buf, seqlen, D, hc, cfg_.rms_norm_eps, stream_);
+    } else {
+        kernels::launch_hc_post_bf16_update(
+            sub_out, h_next, ffn_post, ffn_comb, h_stream, pre_mix, ffn_pre, seqlen, D, hc, stream_);
+    }
 }
 
 void DeepSeekV41Model::run_layer(int layer_id,
@@ -568,34 +696,37 @@ void DeepSeekV41Model::run_layer(int layer_id,
                                              x_norm, seqlen, D, hc, cfg_.rms_norm_eps, stream_);
     }
     detail::record_profile_span(profile_enabled_, stream_, prof_.mhc_ms, tpl);
+    auto* ffn_pre = can_graph_ffn ? nullptr : scratch_.alloc<float>(static_cast<size_t>(seqlen) * hc);
+    auto* ffn_post = can_graph_ffn ? nullptr : scratch_.alloc<float>(static_cast<size_t>(seqlen) * hc);
+    auto* ffn_comb = can_graph_ffn ? nullptr : scratch_.alloc<float>(static_cast<size_t>(seqlen) * hc * hc);
+    const bool overlap_rdma = (seqlen >= 1024 && use_bf16_rdma_ && comm_->world_size() > 1 &&
+                               !comm_->has_c2c_pipelined_allreduce() && !profile_enabled_);
+    const int strip_rows = overlap_rdma ? std::max(128, (((seqlen + 3) / 4) + 127) & ~127) : 0;
+
     const size_t attn_mark = scratch_.mark();
-    run_attention(layer_id, x_norm, sub_out, seqlen, start_pos, false, nullptr, false, nullptr, row_off);
-    scratch_.restore(attn_mark);
+    __nv_bfloat16* overlap_wo_mid = (overlap_rdma && tp_attn_)
+        ? scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(seqlen) * n_local_groups_ * cfg_.o_lora_rank)
+        : nullptr;
+    run_attention(layer_id, x_norm, sub_out, seqlen, start_pos, false, nullptr, false, nullptr, row_off, overlap_wo_mid);
     if (profile_enabled_) tpl = std::chrono::steady_clock::now();
 
     if (can_graph_ffn) {
+        scratch_.restore(attn_mark);
         kernels::launch_hc_post(sub_out, h_stream, attn_post, attn_comb, h_next, seqlen, D, hc, stream_);
         detail::record_profile_span(profile_enabled_, stream_, prof_.mhc_ms, tpl);
         run_decode_ffn_block(layer_id, h_stream, pre_mix, h_next, attn_pre);
         return;
     }
 
-    auto* ffn_pre = scratch_.alloc<float>(static_cast<size_t>(seqlen) * hc);
-    auto* ffn_post = scratch_.alloc<float>(static_cast<size_t>(seqlen) * hc);
-    auto* ffn_comb = scratch_.alloc<float>(static_cast<size_t>(seqlen) * hc * hc);
-    const auto& fnw = weights_->get(lp + "ffn_norm.weight");
-    kernels::launch_hc_post_bf16_pre_rmsnorm(
-        sub_out, h_stream, attn_post, attn_comb, h_next, nullptr, nullptr, attn_pre,
-        detail::as_bf16_weight(fnw), detail::as_f32_weight(fnw), x_norm, seqlen, D, hc, cfg_.rms_norm_eps, stream_);
-    kernels::launch_hc_mixes_sinkhorn(
-        h_next,
-        static_cast<const float*>(weights_->get(lp + "hc_ffn_fn").data),
-        static_cast<const float*>(weights_->get(lp + "hc_ffn_scale").data),
-        static_cast<const float*>(weights_->get(lp + "hc_ffn_base").data),
-        ffn_pre, ffn_post, ffn_comb, seqlen, D, hc, cfg_.hc_sinkhorn_iters, cfg_.rms_norm_eps, cfg_.hc_eps, stream_);
+    run_attn_mhc_ffn_transition(layer_id, seqlen, overlap_wo_mid, sub_out, h_stream,
+                                attn_pre, attn_post, attn_comb, h_next, x_norm, ffn_pre, ffn_post, ffn_comb);
+    scratch_.restore(attn_mark);
     detail::record_profile_span(profile_enabled_, stream_, prof_.mhc_ms, tpl);
+
     const size_t ffn_mark = scratch_.mark();
-    run_moe(layer_id, x_norm, sub_out, seqlen, false, 0, image_mask_dev);
+    std::vector<Communicator::AsyncCommHandle> moe_ar_handles;
+    run_moe(layer_id, x_norm, sub_out, seqlen, false, 0, image_mask_dev,
+            overlap_rdma ? &moe_ar_handles : nullptr, strip_rows);
     scratch_.restore(ffn_mark);
     if (profile_enabled_) tpl = std::chrono::steady_clock::now();
 
@@ -603,17 +734,9 @@ void DeepSeekV41Model::run_layer(int layer_id,
         (shared_x_norm_buf != nullptr && inout_x_norm_ready != nullptr &&
          layer_id + 1 < cfg_.num_hidden_layers && cfg_.engram_index_for_layer(layer_id + 1) < 0 &&
          (seqlen > kMaxGraphM || !use_decode_graph_ || profile_enabled_ || image_mask_dev != nullptr));
-    if (fuse_next_attn_norm) {
-        const auto& next_anw = weights_->get("layers." + std::to_string(layer_id + 1) + ".attn_norm.weight");
-        kernels::launch_hc_post_bf16_pre_rmsnorm(
-            sub_out, h_next, ffn_post, ffn_comb, h_stream, pre_mix, ffn_pre, ffn_pre,
-            detail::as_bf16_weight(next_anw), detail::as_f32_weight(next_anw),
-            shared_x_norm_buf, seqlen, D, hc, cfg_.rms_norm_eps, stream_);
-        *inout_x_norm_ready = true;
-    } else {
-        kernels::launch_hc_post_bf16_update(
-            sub_out, h_next, ffn_post, ffn_comb, h_stream, pre_mix, ffn_pre, seqlen, D, hc, stream_);
-    }
+    run_moe_mhc_post_transition(layer_id, seqlen, strip_rows, moe_ar_handles, sub_out, h_next,
+                                ffn_pre, ffn_post, ffn_comb, h_stream, pre_mix, shared_x_norm_buf, fuse_next_attn_norm);
+    if (fuse_next_attn_norm) *inout_x_norm_ready = true;
     detail::record_profile_span(profile_enabled_, stream_, prof_.mhc_ms, tpl);
 }
 

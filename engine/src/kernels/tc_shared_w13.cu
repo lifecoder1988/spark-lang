@@ -285,5 +285,173 @@ bool launch_shared_w13_swiglu_mxfp8_prequant_tc(
     return true;
 }
 
+namespace {
+
+template <typename OutT, bool GROUPED = false>
+__global__ void __launch_bounds__(256, 1) mxfp8_hw_tc_gemm_128x128x64_ldm_kernel(
+    const uint8_t* __restrict__ x_fp8,
+    const uint8_t* __restrict__ x_sc,
+    const uint8_t* __restrict__ w,
+    const uint8_t* __restrict__ w_scale,
+    OutT* __restrict__ y,
+    int M, int N, int K,
+    int G, int R,
+    bool accumulate) {
+    constexpr int BM = 128, BN = 128, ST = 3, STR = 80;
+    const int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
+    const int grp = lane >> 2, t4 = lane & 3;
+    const int wm = (wid >> 1) * 32;  // 0, 32, 64, 96
+    const int wn = (wid & 1) * 64;   // 0, 64
+    constexpr int GROUP_M = 8;
+    const int num_pid_m = gridDim.y, num_pid_n = gridDim.x;
+    const int pid = blockIdx.y * num_pid_n + blockIdx.x;
+    const int num_pid_in_group = GROUP_M * num_pid_n;
+    const int group_id = pid / num_pid_in_group;
+    const int first_pid_m = group_id * GROUP_M;
+    const int group_size_m = min(num_pid_m - first_pid_m, GROUP_M);
+    const int pid_m = first_pid_m + (pid % group_size_m);
+    const int pid_n = (pid % num_pid_in_group) / group_size_m;
+    const int mb = pid_m * BM, nb = pid_n * BN;
+    const int g_idx = GROUPED ? (nb / R) : 0;
+    const int k_blocks = K >> 5, num_k = K >> 6;
+    const int sf_row_off = (t4 & 1) ? (grp + 8) : grp;
+    const size_t x_row_stride = GROUPED ? (static_cast<size_t>(G) * K) : static_cast<size_t>(K);
+    const size_t x_g_off = GROUPED ? (static_cast<size_t>(g_idx) * K) : 0u;
+    const size_t xsc_row_stride = GROUPED ? (static_cast<size_t>(G) * k_blocks) : static_cast<size_t>(k_blocks);
+    const size_t xsc_g_off = GROUPED ? (static_cast<size_t>(g_idx) * k_blocks) : 0u;
+
+    extern __shared__ __align__(16) uint8_t dyn_smem[];
+    auto sA = reinterpret_cast<uint8_t (*)[BM][STR]>(dyn_smem);
+    auto sB = reinterpret_cast<uint8_t (*)[BN][STR]>(dyn_smem + ST * BM * STR);
+    auto sSA = reinterpret_cast<uint8_t (*)[BM][2]>(dyn_smem + ST * (BM + BN) * STR);
+    auto sSB = reinterpret_cast<uint8_t (*)[4][2]>(dyn_smem + ST * (BM + BN) * STR + ST * BM * 2);
+
+    float acc[2][8][4] = {};
+    const int ar0 = tid >> 2, ac = (tid & 3) * 16;
+
+    auto load_stage = [&](int k_iter, int st) __attribute__((always_inline)) {
+        const int k0 = k_iter << 6, kb0 = k_iter << 1;
+        #pragma unroll
+        for (int p = 0; p < 2; ++p) {
+            const int r = p * 64 + ar0;
+            if (mb + r < M) qg_cp_async16(&sA[st][r][ac], x_fp8 + static_cast<size_t>(mb + r) * x_row_stride + x_g_off + k0 + ac);
+            else *reinterpret_cast<uint4*>(&sA[st][r][ac]) = make_uint4(0u, 0u, 0u, 0u);
+            if (nb + r < N) qg_cp_async16(&sB[st][r][ac], w + static_cast<size_t>(nb + r) * K + k0 + ac);
+            else *reinterpret_cast<uint4*>(&sB[st][r][ac]) = make_uint4(0u, 0u, 0u, 0u);
+        }
+        {
+            const int r = tid >> 1, ks = tid & 1;
+            sSA[st][r][ks] = (mb + r < M)
+                ? __ldg(x_sc + static_cast<size_t>(mb + r) * xsc_row_stride + xsc_g_off + kb0 + ks)
+                : 127u;
+        }
+        if (tid < 8) {
+            const int sb_r = (nb >> 5) + (tid >> 1), ks = tid & 1;
+            sSB[st][tid >> 1][ks] = (sb_r * 32 < N)
+                ? __ldg(w_scale + static_cast<size_t>(sb_r) * k_blocks + kb0 + ks)
+                : 255u;
+        }
+        qg_cp_async_commit();
+    };
+
+    pdl_wait_producer();
+    if (num_k > 0) load_stage(0, 0);
+    if (num_k > 1) load_stage(1, 1);
+
+    for (int ki = 0; ki < num_k; ++ki) {
+        const int cur = ki % ST;
+        if (ki + 2 < num_k) { load_stage(ki + 2, (ki + 2) % ST); qg_cp_async_wait<2>(); }
+        else if (ki + 1 < num_k) qg_cp_async_wait<1>();
+        else qg_cp_async_wait<0>();
+        __syncthreads();
+
+        #pragma unroll
+        for (int ks = 0; ks < 2; ++ks) {
+            const int ko = ks * 32;
+            uint32_t a_frag[2][4], sfa[2];
+            #pragma unroll
+            for (int mi = 0; mi < 2; ++mi) {
+                moe_ldmatrix_x4(a_frag[mi][0], a_frag[mi][1], a_frag[mi][2], a_frag[mi][3],
+                                &sA[cur][wm + mi * 16 + (lane & 15)][ko + (lane >> 4) * 16]);
+                sfa[mi] = sSA[cur][wm + mi * 16 + sf_row_off][ks];
+            }
+            #pragma unroll
+            for (int ni = 0; ni < 8; ++ni) {
+                const int n_tile = wn + ni * 8;
+                const uint32_t raw_sfb = sSB[cur][n_tile >> 5][ks];
+                const bool zero_b = (raw_sfb == 255u);
+                const uint32_t sfb = zero_b ? 127u : raw_sfb;
+                uint32_t b0 = 0u, b1 = 0u;
+                if (!zero_b) {
+                    moe_ldmatrix_x2(b0, b1, &sB[cur][n_tile + (lane & 7)][ko + ((lane >> 3) & 1) * 16]);
+                }
+                #pragma unroll
+                for (int mi = 0; mi < 2; ++mi) {
+                    mma_mxf8_m16n8k32(acc[mi][ni][0], acc[mi][ni][1], acc[mi][ni][2], acc[mi][ni][3],
+                                      a_frag[mi][0], a_frag[mi][1], a_frag[mi][2], a_frag[mi][3], b0, b1, sfa[mi], sfb);
+                }
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int mi = 0; mi < 2; ++mi) {
+        const int gm0 = mb + wm + mi * 16 + grp, gm1 = gm0 + 8;
+        #pragma unroll
+        for (int ni = 0; ni < 8; ++ni) {
+            const int gn0 = nb + wn + ni * 8 + t4 * 2;
+            tc_store_out_elem(y, gm0, gn0,     M, N, acc[mi][ni][0], accumulate);
+            tc_store_out_elem(y, gm0, gn0 + 1, M, N, acc[mi][ni][1], accumulate);
+            tc_store_out_elem(y, gm1, gn0,     M, N, acc[mi][ni][2], accumulate);
+            tc_store_out_elem(y, gm1, gn0 + 1, M, N, acc[mi][ni][3], accumulate);
+        }
+    }
+    pdl_trigger_next();
+}
+
+template <typename OutT, bool GROUPED>
+static bool try_launch_mxfp8_128x128x64_impl(
+    const uint8_t* act_fp8, const uint8_t* act_sc, const uint8_t* wd, const uint8_t* ws,
+    OutT* y, int M, int N, int K, int G, int R, bool accumulate, cudaStream_t stream) {
+    if (M < 256 || N < 256 || (K % 64) != 0 || ((M + 127) / 128 > 65535)) return false;
+    constexpr int kSmem128 = 3 * (128 + 128) * 80 + 3 * 128 * 2 + 3 * 4 * 2;
+    static bool smem_ok = []() {
+        cudaError_t err = cudaFuncSetAttribute(
+            mxfp8_hw_tc_gemm_128x128x64_ldm_kernel<OutT, GROUPED>,
+            cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem128);
+        if (err != cudaSuccess) { cudaGetLastError(); return false; }
+        return true;
+    }();
+    if (!smem_ok) return false;
+    dim3 grid((N + 127) / 128, (M + 127) / 128);
+    launch_pdl(mxfp8_hw_tc_gemm_128x128x64_ldm_kernel<OutT, GROUPED>, grid, dim3(256), kSmem128, stream,
+               act_fp8, act_sc, wd, ws, y, M, N, K, G, R, accumulate);
+    return true;
+}
+
+}  // namespace
+
+namespace detail {
+
+bool try_launch_mxfp8_128x128x64_ldm_bf16(
+    const uint8_t* act_fp8, const uint8_t* act_sc, const uint8_t* wd, const uint8_t* ws,
+    __nv_bfloat16* y, int M, int N, int K, int G, int R, bool grouped, bool accumulate, cudaStream_t stream) {
+    if (grouped) {
+        return try_launch_mxfp8_128x128x64_impl<__nv_bfloat16, true>(
+            act_fp8, act_sc, wd, ws, y, M, N, K, G, R, accumulate, stream);
+    }
+    return try_launch_mxfp8_128x128x64_impl<__nv_bfloat16, false>(
+        act_fp8, act_sc, wd, ws, y, M, N, K, G, R, accumulate, stream);
+}
+
+bool try_launch_mxfp8_128x128x64_ldm_f32(
+    const uint8_t* act_fp8, const uint8_t* act_sc, const uint8_t* wd, const uint8_t* ws,
+    float* y, int M, int N, int K, bool accumulate, cudaStream_t stream) {
+    return try_launch_mxfp8_128x128x64_impl<float, false>(
+        act_fp8, act_sc, wd, ws, y, M, N, K, 1, N, accumulate, stream);
+}
+
+}  // namespace detail
+
 }  // namespace kernels
 }  // namespace spark

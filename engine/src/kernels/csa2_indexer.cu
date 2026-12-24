@@ -227,8 +227,9 @@ __global__ void csa2_indexer_scores_decode_tc_kernel(
     }
 }
 
-// High-throughput BF16 Tensor Core CSA2 Indexer score kernel (BM=32, BN=64, index_head_dim=128).
-__global__ void csa2_indexer_scores_tc_kernel(
+// High-throughput 3-stage cp.async + ldmatrix BF16 Tensor Core CSA2 Indexer score kernel
+// (BM=64, BN=64, index_head_dim=128, exact causal upper-triangle block skip when start_pos >= 0 && ratio > 0).
+__global__ void __launch_bounds__(256, 1) csa2_indexer_scores_tc_kernel(
     const __nv_bfloat16* __restrict__ q_idx,
     const __nv_bfloat16* __restrict__ k_idx,
     const __nv_bfloat16* __restrict__ weights,
@@ -236,77 +237,109 @@ __global__ void csa2_indexer_scores_tc_kernel(
     int seqlen,
     int comp_len,
     int n_local_heads,
-    float head_weight_scale) {
-    constexpr int BM = 32, BN = 64, D = 128, D_STR = 136;
+    float head_weight_scale,
+    int start_pos,
+    int ratio) {
+    constexpr int BM = 64, BN = 64, D = 128, D_STR = 136, ST = 3;
+    const int tb = blockIdx.x * BN;
+    const int sb = blockIdx.y * BM;
+    if (sb >= seqlen || tb >= comp_len) return;
+    if (start_pos >= 0 && ratio > 0) {
+        const int max_s = min(seqlen - 1, sb + BM - 1);
+        const int max_reach = (start_pos + max_s + 1) / ratio;
+        if (tb >= max_reach) return;
+    }
+
     const int tid = threadIdx.x;
     const int wid = tid >> 5;
     const int lane = tid & 31;
     const int grp = lane >> 2;
     const int t4 = lane & 3;
-    const int wm = (wid >> 2) * 16;
-    const int wn = (wid & 3) * 16;
-    const int tb = blockIdx.x * BN;
-    const int sb = blockIdx.y * BM;
+    const int wm = (wid >> 1) * 16;  // 0, 16, 32, 48
+    const int wn = (wid & 1) * 32;   // 0, 32
 
-    __shared__ __align__(16) __nv_bfloat16 s_k[BN][D_STR];
-    __shared__ __align__(16) __nv_bfloat16 s_q[BM][D_STR];
+    extern __shared__ __align__(16) uint8_t dyn_smem[];
+    auto s_k = reinterpret_cast<__nv_bfloat16 (*)[D_STR]>(dyn_smem);
+    auto s_q = reinterpret_cast<__nv_bfloat16 (*)[BM][D_STR]>(dyn_smem + BN * D_STR * sizeof(__nv_bfloat16));
 
+    auto cp16 = [](void* dst, const void* src) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(dst));
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(addr), "l"(src));
+#else
+        *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(src);
+#endif
+    };
+
+    #pragma unroll
     for (int i = tid; i < 1024; i += 256) {
-        int lt = i >> 4;
-        int d8 = (i & 15) * 8;
-        int gt = tb + lt;
-        *reinterpret_cast<uint4*>(&s_k[lt][d8]) = (gt < comp_len)
-            ? __ldg(reinterpret_cast<const uint4*>(k_idx + static_cast<size_t>(gt) * D + d8))
-            : make_uint4(0, 0, 0, 0);
+        const int lt = i >> 4, d8 = (i & 15) * 8, gt = tb + lt;
+        if (gt < comp_len) cp16(&s_k[lt][d8], k_idx + static_cast<size_t>(gt) * D + d8);
+        else *reinterpret_cast<uint4*>(&s_k[lt][d8]) = make_uint4(0, 0, 0, 0);
     }
-    __syncthreads();
 
-    float tot[2][4] = {{0,0,0,0}, {0,0,0,0}};
+    auto load_q_head = [&](int h, int st) {
+        #pragma unroll
+        for (int i = tid; i < 1024; i += 256) {
+            const int ls = i >> 4, d8 = (i & 15) * 8, gs = sb + ls;
+            if (gs < seqlen) cp16(&s_q[st][ls][d8], q_idx + (static_cast<size_t>(gs) * n_local_heads + h) * D + d8);
+            else *reinterpret_cast<uint4*>(&s_q[st][ls][d8]) = make_uint4(0, 0, 0, 0);
+        }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        asm volatile("cp.async.commit_group;\n" ::: "memory");
+#endif
+    };
+
+    if (n_local_heads > 0) load_q_head(0, 0);
+    if (n_local_heads > 1) load_q_head(1, 1);
+
+    float tot[4][4] = {};
     const int gs0 = sb + wm + grp;
     const int gs1 = gs0 + 8;
 
     for (int h = 0; h < n_local_heads; ++h) {
-        for (int i = tid; i < 512; i += 256) {
-            int ls = i >> 4;
-            int d8 = (i & 15) * 8;
-            int gs = sb + ls;
-            *reinterpret_cast<uint4*>(&s_q[ls][d8]) = (gs < seqlen)
-                ? __ldg(reinterpret_cast<const uint4*>(q_idx + (static_cast<size_t>(gs) * n_local_heads + h) * D + d8))
-                : make_uint4(0, 0, 0, 0);
+        const int cur = h % ST;
+        if (h + 2 < n_local_heads) {
+            load_q_head(h + 2, (h + 2) % ST);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+            asm volatile("cp.async.wait_group 2;\n" ::: "memory");
+        } else if (h + 1 < n_local_heads) {
+            asm volatile("cp.async.wait_group 1;\n" ::: "memory");
+        } else {
+            asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+#endif
         }
         __syncthreads();
 
-        float dot[2][4] = {{0,0,0,0}, {0,0,0,0}};
+        float dot[4][4] = {};
         #pragma unroll
         for (int k0 = 0; k0 < D; k0 += 16) {
-            uint32_t a0 = *reinterpret_cast<const uint32_t*>(&s_q[wm + grp][k0 + t4 * 2]);
-            uint32_t a1 = *reinterpret_cast<const uint32_t*>(&s_q[wm + grp + 8][k0 + t4 * 2]);
-            uint32_t a2 = *reinterpret_cast<const uint32_t*>(&s_q[wm + grp][k0 + t4 * 2 + 8]);
-            uint32_t a3 = *reinterpret_cast<const uint32_t*>(&s_q[wm + grp + 8][k0 + t4 * 2 + 8]);
+            uint32_t a0, a1, a2, a3;
+            csa2_ldmatrix_x4(a0, a1, a2, a3, &s_q[cur][wm + (lane & 15)][k0 + ((lane >> 4) * 8)]);
             #pragma unroll
-            for (int ni = 0; ni < 2; ++ni) {
-                int nr = wn + ni * 8 + grp;
-                uint32_t b0 = *reinterpret_cast<const uint32_t*>(&s_k[nr][k0 + t4 * 2]);
-                uint32_t b1 = *reinterpret_cast<const uint32_t*>(&s_k[nr][k0 + t4 * 2 + 8]);
+            for (int ni = 0; ni < 4; ++ni) {
+                uint32_t b0, b1;
+                csa2_ldmatrix_x2(b0, b1, &s_k[wn + ni * 8 + (lane & 7)][k0 + (((lane >> 3) & 1) * 8)]);
                 csa2_mma_m16n8k16_bf16(dot[ni][0], dot[ni][1], dot[ni][2], dot[ni][3],
                                        a0, a1, a2, a3, b0, b1);
             }
         }
-        float w0 = (gs0 < seqlen) ? (__bfloat162float(__ldg(weights + static_cast<size_t>(gs0) * n_local_heads + h)) * head_weight_scale) : 0.0f;
-        float w1 = (gs1 < seqlen) ? (__bfloat162float(__ldg(weights + static_cast<size_t>(gs1) * n_local_heads + h)) * head_weight_scale) : 0.0f;
+        const float w0 = (gs0 < seqlen)
+            ? (__bfloat162float(__ldg(weights + static_cast<size_t>(gs0) * n_local_heads + h)) * head_weight_scale) : 0.0f;
+        const float w1 = (gs1 < seqlen)
+            ? (__bfloat162float(__ldg(weights + static_cast<size_t>(gs1) * n_local_heads + h)) * head_weight_scale) : 0.0f;
         #pragma unroll
-        for (int ni = 0; ni < 2; ++ni) {
+        for (int ni = 0; ni < 4; ++ni) {
             if (dot[ni][0] > 0.0f) tot[ni][0] = fmaf(dot[ni][0], w0, tot[ni][0]);
             if (dot[ni][1] > 0.0f) tot[ni][1] = fmaf(dot[ni][1], w0, tot[ni][1]);
             if (dot[ni][2] > 0.0f) tot[ni][2] = fmaf(dot[ni][2], w1, tot[ni][2]);
             if (dot[ni][3] > 0.0f) tot[ni][3] = fmaf(dot[ni][3], w1, tot[ni][3]);
         }
-        __syncthreads();
     }
 
     #pragma unroll
-    for (int ni = 0; ni < 2; ++ni) {
-        int gt0 = tb + wn + ni * 8 + t4 * 2;
+    for (int ni = 0; ni < 4; ++ni) {
+        const int gt0 = tb + wn + ni * 8 + t4 * 2;
         if (gs0 < seqlen) {
             if (gt0 < comp_len) scores_out[static_cast<size_t>(gs0) * comp_len + gt0] = tot[ni][0];
             if (gt0 + 1 < comp_len) scores_out[static_cast<size_t>(gs0) * comp_len + gt0 + 1] = tot[ni][1];
@@ -792,7 +825,9 @@ void launch_csa2_indexer_scores(
     int n_local_heads,
     int index_head_dim,
     float head_weight_scale,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    int start_pos,
+    int ratio) {
     if (seqlen <= 0 || comp_len <= 0) return;
     const bool aligned16 = ((reinterpret_cast<uintptr_t>(q_idx) & 15u) == 0u) &&
                            ((reinterpret_cast<uintptr_t>(k_idx) & 15u) == 0u);
@@ -805,19 +840,34 @@ void launch_csa2_indexer_scores(
             return;
         }
         if (comp_len >= 16) {
-            constexpr int kMaxChunkS = 65535 * 32;
-            for (int s0 = 0; s0 < seqlen; s0 += kMaxChunkS) {
-                int cs = std::min(seqlen - s0, kMaxChunkS);
-                dim3 grid((comp_len + 63) / 64, (cs + 31) / 32);
-                csa2_indexer_scores_tc_kernel<<<grid, 256, 0, stream>>>(
-                    q_idx + static_cast<size_t>(s0) * n_local_heads * 128,
-                    k_idx,
-                    weights + static_cast<size_t>(s0) * n_local_heads,
-                    scores_out + static_cast<size_t>(s0) * comp_len,
-                    cs, comp_len, n_local_heads, head_weight_scale);
-                SPARK_KERNEL_CHECK();
+            constexpr int kSmemIdx = (64 * 136 + 3 * 64 * 136) * sizeof(__nv_bfloat16);
+            static bool smem_ok = []() {
+                cudaError_t err = cudaFuncSetAttribute(
+                    csa2_indexer_scores_tc_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemIdx);
+                if (err != cudaSuccess) { cudaGetLastError(); return false; }
+                return true;
+            }();
+            if (smem_ok) {
+                constexpr int kMaxChunkS = 65535 * 64;
+                for (int s0 = 0; s0 < seqlen; s0 += kMaxChunkS) {
+                    const int cs = std::min(seqlen - s0, kMaxChunkS);
+                    const int sub_start = (start_pos >= 0) ? (start_pos + s0) : -1;
+                    int eff_comp = comp_len;
+                    if (sub_start >= 0 && ratio > 0) {
+                        eff_comp = std::min(comp_len, (sub_start + cs) / ratio);
+                        if (eff_comp <= 0) continue;
+                    }
+                    dim3 grid((eff_comp + 63) / 64, (cs + 63) / 64);
+                    csa2_indexer_scores_tc_kernel<<<grid, 256, kSmemIdx, stream>>>(
+                        q_idx + static_cast<size_t>(s0) * n_local_heads * 128,
+                        k_idx,
+                        weights + static_cast<size_t>(s0) * n_local_heads,
+                        scores_out + static_cast<size_t>(s0) * comp_len,
+                        cs, comp_len, n_local_heads, head_weight_scale, sub_start, ratio);
+                    SPARK_KERNEL_CHECK();
+                }
+                return;
             }
-            return;
         }
     }
     for (int s0 = 0; s0 < seqlen; s0 += 65535) {

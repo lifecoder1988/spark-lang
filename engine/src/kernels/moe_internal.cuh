@@ -191,6 +191,28 @@ static __device__ __forceinline__ void moe_cp_async16(void* smem_ptr, const void
 #endif
 }
 
+static __device__ __forceinline__ void moe_ldmatrix_x4(
+    uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, const void* smem_ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr));
+#else
+    (void)smem_ptr; r0 = r1 = r2 = r3 = 0u;
+#endif
+}
+
+static __device__ __forceinline__ void moe_ldmatrix_x2(
+    uint32_t& r0, uint32_t& r1, const void* smem_ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n"
+                 : "=r"(r0), "=r"(r1) : "r"(addr));
+#else
+    (void)smem_ptr; r0 = r1 = 0u;
+#endif
+}
+
 static __device__ __forceinline__ void moe_cp_async_commit() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("cp.async.commit_group;\n" ::: "memory");
@@ -675,7 +697,9 @@ struct MoeGroupScratch {
     int32_t* d_tc_tile_mc = nullptr;
     uint8_t* d_tc_x_fp8 = nullptr;
     uint8_t* d_tc_x_sc = nullptr;
+    float* d_tc_y_strip = nullptr;
     size_t tc_x_cap = 0;
+    size_t tc_y_strip_cap = 0;
     int tc_exp_cap = 0;
     int tc_slot_cap = 0;
     int tc_tile_cap = 0;
@@ -825,6 +849,22 @@ struct MoeGroupScratch {
             tc_x_cap = elems;
         }
     }
+    float* ensure_tc_y_strip(size_t need_floats, cudaStream_t stream) {
+        std::lock_guard<std::mutex> lk(mu);
+        if (need_floats > tc_y_strip_cap || !d_tc_y_strip) {
+            check_not_capturing(stream, "tc_y_strip");
+            if (d_tc_y_strip) {
+                SPARK_CUDA_CHECK(cudaStreamSynchronize(stream));
+                cudaFree(d_tc_y_strip);
+                d_tc_y_strip = nullptr;
+                tc_y_strip_cap = 0;
+            }
+            size_t alloc_f = std::max<size_t>(need_floats, 4ULL * 1024 * 1024);
+            SPARK_CUDA_CHECK(cudaMalloc(&d_tc_y_strip, alloc_f * sizeof(float)));
+            tc_y_strip_cap = alloc_f;
+        }
+        return d_tc_y_strip;
+    }
     void release_resources(cudaStream_t owner_stream) {
         std::lock_guard<std::mutex> lk(mu);
         (void)cudaStreamSynchronize(owner_stream);
@@ -837,44 +877,20 @@ struct MoeGroupScratch {
                 p = nullptr;
             }
         };
-        free_ptr(d_n_groups);
-        free_ptr(d_group_local_e);
-        free_ptr(d_group_cnt);
-        free_ptr(d_group_slots);
-        free_ptr(d_group_toks);
-        free_ptr(d_n_s1);
-        free_ptr(d_s1_local_e);
-        free_ptr(d_s1_slot);
-        free_ptr(d_s1_tok);
-        free_ptr(d_n_g2);
-        free_ptr(d_g2_local_e);
-        free_ptr(d_g2_slots);
-        free_ptr(d_g2_toks);
-        free_ptr(d_n_g4);
-        free_ptr(d_g4_local_e);
-        free_ptr(d_g4_cnt);
-        free_ptr(d_g4_slots);
-        free_ptr(d_g4_toks);
-        free_ptr(d_slot_y_base);
-        free_ptr(d_slot_y_large);
+        free_ptr(d_n_groups); free_ptr(d_group_local_e); free_ptr(d_group_cnt);
+        free_ptr(d_group_slots); free_ptr(d_group_toks);
+        free_ptr(d_n_s1); free_ptr(d_s1_local_e); free_ptr(d_s1_slot); free_ptr(d_s1_tok);
+        free_ptr(d_n_g2); free_ptr(d_g2_local_e); free_ptr(d_g2_slots); free_ptr(d_g2_toks);
+        free_ptr(d_n_g4); free_ptr(d_g4_local_e); free_ptr(d_g4_cnt);
+        free_ptr(d_g4_slots); free_ptr(d_g4_toks);
+        free_ptr(d_slot_y_base); free_ptr(d_slot_y_large);
         slot_y_large_cap = 0;
 
-        free_ptr(d_tc_counts);
-        free_ptr(d_tc_offsets);
-        free_ptr(d_tc_cursor);
-        free_ptr(d_tc_num_tiles);
-        free_ptr(d_tc_sorted_tok);
-        free_ptr(d_tc_sorted_e);
-        free_ptr(d_tc_sorted_w);
-        free_ptr(d_tc_tile_e);
-        free_ptr(d_tc_tile_m0);
-        free_ptr(d_tc_tile_mc);
-        free_ptr(d_tc_x_fp8);
-        free_ptr(d_tc_x_sc);
-        tc_x_cap = 0;
-        tc_exp_cap = 0;
-        tc_slot_cap = 0;
-        tc_tile_cap = 0;
+        free_ptr(d_tc_counts); free_ptr(d_tc_offsets); free_ptr(d_tc_cursor); free_ptr(d_tc_num_tiles);
+        free_ptr(d_tc_sorted_tok); free_ptr(d_tc_sorted_e); free_ptr(d_tc_sorted_w);
+        free_ptr(d_tc_tile_e); free_ptr(d_tc_tile_m0); free_ptr(d_tc_tile_mc);
+        free_ptr(d_tc_x_fp8); free_ptr(d_tc_x_sc); free_ptr(d_tc_y_strip);
+        tc_x_cap = 0; tc_y_strip_cap = 0; tc_exp_cap = 0; tc_slot_cap = 0; tc_tile_cap = 0;
 
         if (ev_split) { (void)cudaEventDestroy(ev_split); ev_split = nullptr; }
         if (ev_g2_done) { (void)cudaEventDestroy(ev_g2_done); ev_g2_done = nullptr; }
@@ -903,6 +919,52 @@ void launch_moe_tc_bucket_and_scatter(
     int topk,
     int n_slots,
     MoeGroupScratch& sc,
+    cudaStream_t stream);
+void launch_moe_flush_and_zero_y_strip(
+    float* y_acc_f32,
+    float* y_strip,
+    int M,
+    int N,
+    int col0,
+    int strip_cols,
+    bool zero_next,
+    cudaStream_t stream);
+void set_moe_persisting_l2_window(cudaStream_t stream, void* base_ptr, size_t num_bytes);
+bool try_launch_moe_large_m_mxfp4_tc(
+    const __nv_bfloat16* x,
+    const ExpertWeightDesc* local_experts,
+    const int32_t* topk_indices,
+    const float* topk_weights,
+    uint8_t* x2_fp8_buf,
+    uint8_t* x2_sc_buf,
+    float* y_acc_f32,
+    int exp_start,
+    int n_local_experts,
+    int topk,
+    int hidden_size,
+    int inter_dim,
+    float swiglu_limit,
+    int M,
+    int n_slots,
+    cudaStream_t stream,
+    const uint8_t* prequant_x_fp8,
+    const uint8_t* prequant_x_sc);
+bool try_launch_moe_large_m_mxf4_tc(
+    const __nv_bfloat16* x,
+    const ExpertWeightDesc* local_experts,
+    const int32_t* topk_indices,
+    const float* topk_weights,
+    uint8_t* x2_fp4_buf,
+    uint8_t* x2_sc_buf,
+    float* y_acc_f32,
+    int exp_start,
+    int n_local_experts,
+    int topk,
+    int hidden_size,
+    int inter_dim,
+    float swiglu_limit,
+    int M,
+    int n_slots,
     cudaStream_t stream);
 void release_moe_group_scratch(cudaStream_t stream);
 void release_hc_scratch(cudaStream_t stream);
