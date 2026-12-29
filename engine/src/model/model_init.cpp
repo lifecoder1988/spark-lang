@@ -82,9 +82,11 @@ void DeepSeekV41Model::invalidate_decode_graphs() {
     dspark_head_warmed_ = 0;
     dspark_captured_kv0_ptr_ = nullptr;
     dspark_idxs_valid_w_ = -1;
+    invalidate_super_graphs();
 }
 
 void DeepSeekV41Model::destroy_decode_graphs() {
+    destroy_super_graphs();
     release_graph_vec(decode_ffn_graphs_, true);
     release_graph_vec(seg_attn_pre_graphs_, true);
     release_graph_vec(seg_attn_post_graphs_, true);
@@ -191,7 +193,7 @@ void DeepSeekV41Model::init_rope_and_kv_caches() {
             const int comp_slots = detail::initial_comp_kv_slots(rope_len_, ratio, cfg_.dspark_block_size);
             kc.comp_kv_fp4.allocate(static_cast<size_t>(comp_slots) * (cfg_.head_dim / 2));
             kc.comp_kv_scale.allocate(static_cast<size_t>(comp_slots) * (cfg_.head_dim / 16));
-            kc.index_k.allocate(static_cast<size_t>(comp_slots) * cfg_.index_head_dim * sizeof(__nv_bfloat16));
+            kc.index_k.allocate(static_cast<size_t>(comp_slots) * detail::index_k_row_bytes(cfg_));
             if (ratio > 1) {
                 kc.comp_kv_state.assign(static_cast<size_t>(ratio) * cfg_.head_dim, 0.0f);
                 kc.comp_score_state.assign(static_cast<size_t>(ratio) * cfg_.head_dim, -1e30f);
@@ -208,9 +210,10 @@ void DeepSeekV41Model::init_rope_and_kv_caches() {
     has_dspark_ = (cfg_.num_nextn_predict_layers > 0 && cfg_.dspark_block_size > 0 &&
                    weights_->has("mtp.0.main_proj.weight"));
     if (has_dspark_) {
+        const size_t mtp_rows = static_cast<size_t>(cfg_.sliding_window) + static_cast<size_t>(std::max(1, cfg_.dspark_block_size));
         mtp_window_kv_.resize(cfg_.num_nextn_predict_layers);
         for (int m = 0; m < cfg_.num_nextn_predict_layers; ++m) {
-            mtp_window_kv_[m].allocate(static_cast<size_t>(cfg_.sliding_window) * cfg_.head_dim * sizeof(__nv_bfloat16));
+            mtp_window_kv_[m].allocate(mtp_rows * cfg_.head_dim * sizeof(__nv_bfloat16));
             mtp_window_kv_[m].zero(stream_);
         }
     }
@@ -344,7 +347,7 @@ void DeepSeekV41Model::init_activation_and_scratch_buffers() {
         max_chunk = std::min(16384, max_seq);
     }
     if (!tp_attn_ && cfg_.num_attention_heads >= 64) {
-        max_chunk = std::min(max_chunk, 2048);
+        max_chunk = std::min(max_chunk, 4096);
     }
     if (max_chunk > 4096 && cfg_.hidden_size > 1024) {
         const size_t avail_b = query_host_mem_available_bytes();
@@ -478,6 +481,7 @@ void DeepSeekV41Model::init_decode_graph_and_aux_buffers() {
     seg_attn_pre_warmed_.assign(static_cast<size_t>(cfg_.num_hidden_layers) * kMaxGraphM, 0);
     seg_attn_post_warmed_.assign(static_cast<size_t>(cfg_.num_hidden_layers) * kMaxGraphM, 0);
     seg_ffn_warmed_.assign(static_cast<size_t>(cfg_.num_hidden_layers) * kMaxGraphM, 0);
+    init_super_graphs_and_replicated_mk_emb();
 }
 
 void DeepSeekV41Model::init_radix_and_vision() {
@@ -631,166 +635,6 @@ void DeepSeekV41Model::print_profile(const char* label) const {
               << " ms  moe_shared_rdma=" << (prof_.moe_shared_rdma_ms / n) << " ms\n"
               << "  lm_head=" << (prof_.lm_head_ms / n) << " ms  dspark_draft=" << (prof_.dspark_draft_ms / n)
               << " ms\n" << std::flush;
-}
-
-RadixKVSnapshot DeepSeekV41Model::capture_kv_snapshot(int prefix_len,
-                                                      const std::vector<uint16_t>* last_main_hidden,
-                                                      bool capture_mtp_kv) {
-    RadixKVSnapshot snap;
-    snap.prefix_len = prefix_len;
-    snap.active_kv_source_layer = active_kv_source_layer_;
-    snap.has_mtp_kv = false;
-    snap.layers.resize(cfg_.num_hidden_layers);
-    const int win = cfg_.sliding_window;
-    const int win_cap = window_ring_cap();
-    const int win_rows = std::min(prefix_len, win);
-    const size_t row_bytes = static_cast<size_t>(cfg_.head_dim) * sizeof(__nv_bfloat16);
-
-    for (int l = 0; l < cfg_.num_hidden_layers; ++l) {
-        const auto& kc = kv_caches_[l];
-        auto& dst = snap.layers[l];
-        dst.window_rows = win_rows;
-        dst.window_kv_bytes.resize(static_cast<size_t>(win_rows) * row_bytes);
-        if (win_rows > 0) {
-            const int h_start = (prefix_len - win_rows) % win_cap;
-            const int first_chunk = std::min(win_rows, win_cap - h_start);
-            SPARK_CUDA_CHECK(cudaMemcpyAsync(
-                dst.window_kv_bytes.data(),
-                kc.window_kv.as<__nv_bfloat16>() + static_cast<size_t>(h_start) * cfg_.head_dim,
-                static_cast<size_t>(first_chunk) * row_bytes, cudaMemcpyDeviceToHost, stream_));
-            const int rem = win_rows - first_chunk;
-            if (rem > 0) {
-                SPARK_CUDA_CHECK(cudaMemcpyAsync(
-                    dst.window_kv_bytes.data() + static_cast<size_t>(first_chunk) * row_bytes,
-                    kc.window_kv.data(), static_cast<size_t>(rem) * row_bytes, cudaMemcpyDeviceToHost, stream_));
-            }
-        }
-        const int ratio = std::max(1, cfg_.compress_ratio(l));
-        const int snap_comp = std::min(kc.comp_len, prefix_len / ratio);
-        if (cfg_.is_kv_source(l) && snap_comp > 0) {
-            dst.comp_len = snap_comp;
-            dst.comp_kv_fp4.resize(static_cast<size_t>(snap_comp) * (cfg_.head_dim / 2));
-            dst.comp_kv_scale.resize(static_cast<size_t>(snap_comp) * (cfg_.head_dim / 16));
-            dst.index_k.resize(static_cast<size_t>(snap_comp) * cfg_.index_head_dim * sizeof(__nv_bfloat16));
-            SPARK_CUDA_CHECK(cudaMemcpyAsync(dst.comp_kv_fp4.data(), kc.comp_kv_fp4.data(),
-                                             dst.comp_kv_fp4.size(), cudaMemcpyDeviceToHost, stream_));
-            SPARK_CUDA_CHECK(cudaMemcpyAsync(dst.comp_kv_scale.data(), kc.comp_kv_scale.data(),
-                                             dst.comp_kv_scale.size(), cudaMemcpyDeviceToHost, stream_));
-            SPARK_CUDA_CHECK(cudaMemcpyAsync(dst.index_k.data(), kc.index_k.data(),
-                                             dst.index_k.size(), cudaMemcpyDeviceToHost, stream_));
-        }
-    }
-    if (capture_mtp_kv && has_dspark_ && !mtp_window_kv_.empty()) {
-        snap.has_mtp_kv = true;
-        snap.mtp_window_kv_bytes.resize(mtp_window_kv_.size());
-        for (size_t m = 0; m < mtp_window_kv_.size(); ++m) {
-            snap.mtp_window_kv_bytes[m].resize(static_cast<size_t>(win_rows) * row_bytes);
-            if (win_rows > 0) {
-                SPARK_CUDA_CHECK(cudaMemcpyAsync(snap.mtp_window_kv_bytes[m].data(), mtp_window_kv_[m].data(),
-                                                 snap.mtp_window_kv_bytes[m].size(), cudaMemcpyDeviceToHost, stream_));
-            }
-        }
-    }
-    SPARK_CUDA_CHECK(cudaStreamSynchronize(stream_));
-    if (last_main_hidden) snap.last_main_hidden_bf16 = *last_main_hidden;
-    return snap;
-}
-
-void DeepSeekV41Model::restore_kv_snapshot(const RadixKVSnapshot& snap,
-                                           const std::vector<int32_t>& prefix_tokens) {
-    token_history_.assign(prefix_tokens.begin(), prefix_tokens.begin() + snap.prefix_len);
-    image_mask_history_.clear();
-    active_kv_source_layer_ = snap.active_kv_source_layer;
-    shared_topk_seqlen_ = 0;
-    shared_topk_sw_k_ = 0;
-    shared_topk_comp_k_ = 0;
-    shared_topk_sw_len_ = 0;
-    shared_cand_seqlen_ = 0;
-    shared_candidates_width_ = 0;
-
-    const int win_cap = window_ring_cap();
-    const size_t row_bytes = static_cast<size_t>(cfg_.head_dim) * sizeof(__nv_bfloat16);
-    for (int l = 0; l < cfg_.num_hidden_layers; ++l) {
-        auto& kc = kv_caches_[l];
-        const auto& src = snap.layers[l];
-        if (!src.window_kv_bytes.empty() && src.window_rows > 0) {
-            const int win_rows = src.window_rows;
-            const int h_start = (snap.prefix_len - win_rows) % win_cap;
-            const int first_chunk = std::min(win_rows, win_cap - h_start);
-            SPARK_CUDA_CHECK(cudaMemcpyAsync(
-                kc.window_kv.as<__nv_bfloat16>() + static_cast<size_t>(h_start) * cfg_.head_dim,
-                src.window_kv_bytes.data(), static_cast<size_t>(first_chunk) * row_bytes,
-                cudaMemcpyHostToDevice, stream_));
-            const int rem = win_rows - first_chunk;
-            if (rem > 0) {
-                SPARK_CUDA_CHECK(cudaMemcpyAsync(
-                    kc.window_kv.data(), src.window_kv_bytes.data() + static_cast<size_t>(first_chunk) * row_bytes,
-                    static_cast<size_t>(rem) * row_bytes, cudaMemcpyHostToDevice, stream_));
-            }
-        }
-        kc.comp_len = src.comp_len;
-        std::fill(kc.comp_kv_state.begin(), kc.comp_kv_state.end(), 0.0f);
-        std::fill(kc.comp_score_state.begin(), kc.comp_score_state.end(), -1e30f);
-        if (kc.comp_kv_ring_dev.bytes() > 0) {
-            kc.comp_kv_ring_dev.zero(stream_);
-            kc.comp_score_ring_dev.zero(stream_);
-        }
-        if (cfg_.is_kv_source(l) && src.comp_len > 0) {
-            detail::ensure_comp_kv_capacity(kc, cfg_, cfg_.compress_ratio(l), rope_len_,
-                                            !src.index_k.empty(), 0, src.comp_len, stream_, "restore_kv_snapshot");
-            SPARK_CUDA_CHECK(cudaMemcpyAsync(kc.comp_kv_fp4.data(), src.comp_kv_fp4.data(),
-                                             src.comp_kv_fp4.size(), cudaMemcpyHostToDevice, stream_));
-            SPARK_CUDA_CHECK(cudaMemcpyAsync(kc.comp_kv_scale.data(), src.comp_kv_scale.data(),
-                                             src.comp_kv_scale.size(), cudaMemcpyHostToDevice, stream_));
-            SPARK_CUDA_CHECK(cudaMemcpyAsync(kc.index_k.data(), src.index_k.data(),
-                                             src.index_k.size(), cudaMemcpyHostToDevice, stream_));
-        }
-    }
-    if (has_dspark_ && snap.has_mtp_kv && snap.mtp_window_kv_bytes.size() == mtp_window_kv_.size()) {
-        for (size_t m = 0; m < mtp_window_kv_.size(); ++m) {
-            if (!snap.mtp_window_kv_bytes[m].empty()) {
-                SPARK_CUDA_CHECK(cudaMemcpyAsync(mtp_window_kv_[m].data(), snap.mtp_window_kv_bytes[m].data(),
-                                                 snap.mtp_window_kv_bytes[m].size(), cudaMemcpyHostToDevice, stream_));
-            }
-        }
-    } else if (has_dspark_) {
-        for (auto& mkv : mtp_window_kv_) mkv.zero(stream_);
-    }
-}
-
-std::vector<DeepSeekV41Model::CompressorCheckpoint> DeepSeekV41Model::save_compressor_checkpoints() const {
-    std::vector<CompressorCheckpoint> out(cfg_.num_hidden_layers);
-    for (int l = 0; l < cfg_.num_hidden_layers; ++l) {
-        out[l].comp_len = kv_caches_[l].comp_len;
-        if (!kv_caches_[l].comp_kv_state.empty()) {
-            out[l].comp_kv_state = kv_caches_[l].comp_kv_state;
-            out[l].comp_score_state = kv_caches_[l].comp_score_state;
-        }
-    }
-    return out;
-}
-
-void DeepSeekV41Model::rollback_compressor_after_verify(const std::vector<CompressorCheckpoint>& saved,
-                                                        int verify_start_pos,
-                                                        int accepted_tokens) {
-    const int new_end_pos = verify_start_pos + accepted_tokens;
-    for (int l = 0; l < cfg_.num_hidden_layers; ++l) {
-        if (!cfg_.is_kv_source(l)) continue;
-        const int ratio = std::max(1, cfg_.compress_ratio(l));
-        kv_caches_[l].comp_len = new_end_pos / ratio;
-        if (ratio > 1 && l < static_cast<int>(saved.size()) &&
-            !saved[l].comp_kv_state.empty() &&
-            (new_end_pos / ratio) == (verify_start_pos / ratio)) {
-            const int pre_slots = verify_start_pos % ratio;
-            if (pre_slots > 0) {
-                const size_t elems = static_cast<size_t>(pre_slots) * cfg_.head_dim;
-                std::memcpy(kv_caches_[l].comp_kv_state.data(),
-                            saved[l].comp_kv_state.data(), elems * sizeof(float));
-                std::memcpy(kv_caches_[l].comp_score_state.data(),
-                            saved[l].comp_score_state.data(), elems * sizeof(float));
-            }
-        }
-    }
 }
 
 }  // namespace spark

@@ -40,20 +40,42 @@ else()
     message(STATUS "spark-infer: libibverbs not found -> TCP fallback only")
 endif()
 
-set(SPARK_COMMON_CXX_FLAGS -O3 -Wall -Wextra -Wno-unused-parameter)
+set(SPARK_COMMON_CXX_FLAGS $<$<NOT:$<CONFIG:Debug>>:-O3> -Wall -Wextra -Wno-unused-parameter)
 option(SPARK_ENABLE_ASAN "Enable AddressSanitizer + UBSan for host C++ code" OFF)
 option(SPARK_ENABLE_TSAN "Enable ThreadSanitizer for host C++ code" OFF)
+option(SPARK_NATIVE_ARCH "Tune host code for native CPU ISA (-mcpu=native/-march=native)" ON)
+option(SPARK_ENABLE_HOST_LTO "Enable Release LTO for host C++ code" ON)
 if(SPARK_ENABLE_ASAN)
     list(APPEND SPARK_COMMON_CXX_FLAGS -fsanitize=address,undefined -fno-omit-frame-pointer)
 elseif(SPARK_ENABLE_TSAN)
     list(APPEND SPARK_COMMON_CXX_FLAGS -fsanitize=thread -fno-omit-frame-pointer)
 endif()
+set(SPARK_NATIVE_HOST_FLAG "")
+if(SPARK_NATIVE_ARCH AND NOT CMAKE_CROSSCOMPILING)
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
+        set(SPARK_NATIVE_HOST_FLAG "-mcpu=native")
+    elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+        set(SPARK_NATIVE_HOST_FLAG "-march=native")
+    endif()
+    if(SPARK_NATIVE_HOST_FLAG)
+        list(APPEND SPARK_COMMON_CXX_FLAGS ${SPARK_NATIVE_HOST_FLAG})
+    endif()
+endif()
+set(SPARK_HOST_LTO_ACTIVE OFF)
+if(SPARK_ENABLE_HOST_LTO AND NOT SPARK_ENABLE_ASAN AND NOT SPARK_ENABLE_TSAN)
+    set(SPARK_HOST_LTO_ACTIVE ON)
+    list(APPEND SPARK_COMMON_CXX_FLAGS $<$<CONFIG:Release>:-flto=auto> $<$<CONFIG:Release>:-ffat-lto-objects>)
+endif()
 set(SPARK_COMMON_CUDA_FLAGS
     -O3
     --expt-relaxed-constexpr
+    --extra-device-vectorization
     -Xcompiler=-O3
     -Xcompiler=-fno-strict-aliasing
 )
+if(SPARK_NATIVE_HOST_FLAG)
+    list(APPEND SPARK_COMMON_CUDA_FLAGS -Xcompiler=${SPARK_NATIVE_HOST_FLAG})
+endif()
 
 # Shared compile/link options (pure CPU, no CUDA headers or optional deps)
 add_library(spark_build_opts INTERFACE)
@@ -69,6 +91,8 @@ if(SPARK_ENABLE_ASAN)
     target_link_options(spark_build_opts INTERFACE -fsanitize=address,undefined)
 elseif(SPARK_ENABLE_TSAN)
     target_link_options(spark_build_opts INTERFACE -fsanitize=thread)
+elseif(SPARK_HOST_LTO_ACTIVE)
+    target_link_options(spark_build_opts INTERFACE $<$<AND:$<CONFIG:Release>,$<LINK_LANGUAGE:CXX>>:-flto=auto>)
 endif()
 
 # ============================================================================
@@ -84,6 +108,7 @@ add_library(spark_base STATIC
     src/config.cpp
     src/runtime_config.cpp
     src/engram/engram.cpp
+    src/engram/engram_uring.cpp
     src/model/radix_cache.cpp
     src/model/suffix_cache.cpp
     src/server/tokenizer.cpp
@@ -123,6 +148,7 @@ target_link_libraries(spark_storage PUBLIC spark_base CUDA::cudart)
 # Layer 2b: Lightweight elementwise CUDA kernels (shared by comm & full kernels; zero spkw/runtime_config deps)
 add_library(spark_kernels_elem STATIC
     src/kernels/elem_kernels.cu
+    src/kernels/elem_c2c_graph.cu
 )
 target_include_directories(spark_kernels_elem PUBLIC ${CUDAToolkit_INCLUDE_DIRS})
 target_link_libraries(spark_kernels_elem PUBLIC spark_build_opts CUDA::cudart)
@@ -135,6 +161,7 @@ add_library(spark_comm STATIC
     src/comm/rdma_control.cpp
     src/comm/rdma_collectives.cpp
     src/comm/rdma_c2c_proxy.cpp
+    src/comm/rdma_k3_rsag.cpp
     src/comm/rdma_async_overlap.cpp
 )
 target_include_directories(spark_comm PUBLIC ${CUDAToolkit_INCLUDE_DIRS})
@@ -149,11 +176,13 @@ endif()
 # Layer 2d: Full sm_121a CUDA kernel suite (Norm/RoPE, mHC, GEMV/TC-GEMM, MoE, CSA2, Vision)
 add_library(spark_kernels STATIC
     src/kernels/norm_rope.cu
+    src/kernels/norm_rope_fused.cu
     src/kernels/mhc_kernels.cu
     src/kernels/mhc_fused_kernels.cu
     src/kernels/quant_gemv.cu
     src/kernels/quant_gemv_exl3.cu
     src/kernels/tc_gemm.cu
+    src/kernels/tc_gemm_tma.cu
     src/kernels/tc_shared_w13.cu
     src/kernels/tc_gemm_mxfp4.cu
     src/kernels/grouped_wo_a.cu
@@ -168,6 +197,7 @@ add_library(spark_kernels STATIC
     src/kernels/csa2_attn.cu
     src/kernels/csa2_prefill_tc.cu
     src/kernels/csa2_indexer.cu
+    src/kernels/csa2_indexer_mxf4.cu
     src/kernels/csa2_tree.cu
     src/kernels/vision_kernels.cu
 )
@@ -185,6 +215,7 @@ add_library(spark_model STATIC
     src/model/vision_preprocess.cpp
     src/model/vision_encoder.cpp
     src/model/model_init.cpp
+    src/model/model_decode_graph.cpp
     src/model/model_forward.cpp
     src/model/model_layers.cpp
     src/model/model_attention.cpp

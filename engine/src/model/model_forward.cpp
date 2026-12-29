@@ -12,6 +12,7 @@ namespace detail {
 
 thread_local bool g_argmax_cancel_all = false;
 thread_local const std::vector<uint8_t>* g_argmax_cancel_rows = nullptr;
+thread_local bool g_argmax_saw_cancel = false;
 
 void set_argmax_cancel_state(bool cancel_all, const std::vector<uint8_t>* cancel_rows) noexcept {
     g_argmax_cancel_all = cancel_all;
@@ -21,6 +22,10 @@ void set_argmax_cancel_state(bool cancel_all, const std::vector<uint8_t>* cancel
 void get_argmax_cancel_state(bool& out_all, const std::vector<uint8_t>*& out_rows) noexcept {
     out_all = g_argmax_cancel_all;
     out_rows = g_argmax_cancel_rows;
+}
+
+bool last_argmax_saw_cancel() noexcept {
+    return g_argmax_saw_cancel;
 }
 
 }  // namespace detail
@@ -128,6 +133,7 @@ std::vector<int32_t> DeepSeekV41Model::distributed_argmax_f32(const float* logit
         SPARK_CUDA_CHECK(cudaStreamSynchronize(stream_));
     }
 
+    detail::g_argmax_saw_cancel = false;
     bool cancel_all = false;
     const std::vector<uint8_t>* cancel_rows = nullptr;
     detail::get_argmax_cancel_state(cancel_all, cancel_rows);
@@ -151,7 +157,9 @@ std::vector<int32_t> DeepSeekV41Model::distributed_argmax_f32(const float* logit
         for (int r = 0; r < rows; ++r) {
             float bv = all_p[r].val;
             int32_t bi = all_p[r].idx;
-            if (!(std::isinf(bv) && bv > 0.0f && bi == cfg_.eos_token_id)) {
+            if (std::isinf(bv) && bv > 0.0f && bi == cfg_.eos_token_id) {
+                detail::g_argmax_saw_cancel = true;
+            } else {
                 for (int w = 1; w < comm_->world_size(); ++w) {
                     const auto& cand = all_p[static_cast<size_t>(w) * rows + r];
                     if (cand.val > bv || (cand.val == bv && cand.idx < bi)) {
@@ -164,7 +172,10 @@ std::vector<int32_t> DeepSeekV41Model::distributed_argmax_f32(const float* logit
         }
     } else {
         for (int r = 0; r < rows; ++r) {
-            if (is_row_cancelled(r)) h_idxs[r] = cfg_.eos_token_id;
+            if (is_row_cancelled(r)) {
+                detail::g_argmax_saw_cancel = true;
+                h_idxs[r] = cfg_.eos_token_id;
+            }
         }
     }
     return h_idxs;
@@ -187,11 +198,24 @@ std::vector<kernels::TopKPair> DeepSeekV41Model::distributed_topk_f32(const floa
     kernels::launch_topk_f32(logits_local_dev, topk_pairs_dev_.as<kernels::TopKPair>(),
                              s1_scratch, rows, local_v, vocab_start, k, stream_);
     std::vector<kernels::TopKPair> local_p(out_cnt);
-    SPARK_CUDA_CHECK(cudaMemcpyAsync(local_p.data(), topk_pairs_dev_.data(),
-                                     out_cnt * sizeof(kernels::TopKPair),
-                                     cudaMemcpyDeviceToHost, stream_));
-    SPARK_CUDA_CHECK(cudaStreamSynchronize(stream_));
+    const size_t max_db_elems = static_cast<size_t>(kMaxGraphM) * static_cast<size_t>(kMaxGpuSampleTopK);
+    if (out_cnt <= max_db_elems && topk_doorbell_pairs_host_ != nullptr &&
+        topk_doorbell_pairs_dev_ != nullptr && topk_doorbell_seq_host_ != nullptr &&
+        topk_doorbell_seq_dev_ != nullptr) {
+        const uint64_t target_seq = ++topk_doorbell_seq_;
+        kernels::launch_stage_and_signal_sys(
+            topk_pairs_dev_.data(), topk_doorbell_pairs_dev_, out_cnt * sizeof(kernels::TopKPair),
+            nullptr, nullptr, 0, topk_doorbell_seq_dev_, target_seq, stream_);
+        detail::wait_c2c_doorbell_u64(topk_doorbell_seq_host_, target_seq, stream_);
+        std::memcpy(local_p.data(), topk_doorbell_pairs_host_, out_cnt * sizeof(kernels::TopKPair));
+    } else {
+        SPARK_CUDA_CHECK(cudaMemcpyAsync(local_p.data(), topk_pairs_dev_.data(),
+                                         out_cnt * sizeof(kernels::TopKPair),
+                                         cudaMemcpyDeviceToHost, stream_));
+        SPARK_CUDA_CHECK(cudaStreamSynchronize(stream_));
+    }
 
+    detail::g_argmax_saw_cancel = false;
     bool cancel_all = false;
     const std::vector<uint8_t>* cancel_rows = nullptr;
     detail::get_argmax_cancel_state(cancel_all, cancel_rows);
@@ -206,6 +230,7 @@ std::vector<kernels::TopKPair> DeepSeekV41Model::distributed_topk_f32(const floa
     if (ws <= 1) {
         for (int r = 0; r < rows; ++r) {
             if (is_row_cancelled(r)) {
+                detail::g_argmax_saw_cancel = true;
                 local_p[static_cast<size_t>(r) * k] = kernels::TopKPair{INFINITY, cfg_.eos_token_id};
                 for (int j = 1; j < k; ++j) local_p[static_cast<size_t>(r) * k + j] = kernels::TopKPair{-INFINITY, -1};
             }
@@ -233,6 +258,7 @@ std::vector<kernels::TopKPair> DeepSeekV41Model::distributed_topk_f32(const floa
         auto* dst = merged.data() + static_cast<size_t>(r) * k;
         const auto& p0 = all_p[static_cast<size_t>(r) * k];
         if (std::isinf(p0.val) && p0.val > 0.0f && p0.idx == cfg_.eos_token_id) {
+            detail::g_argmax_saw_cancel = true;
             dst[0] = p0;
             continue;
         }
@@ -347,11 +373,11 @@ void DeepSeekV41Model::validate_and_record_images(const std::vector<int32_t>& to
 std::future<void> DeepSeekV41Model::start_single_engram_prefetch(
     int start_pos,
     int seqlen,
-    std::vector<std::future<std::vector<uint16_t>>>& engram_prefetch) {
+    std::vector<std::future<EngramPrefetchResult>>& engram_prefetch) {
     std::future<void> eng_driver;
     if (engram_tables_.empty()) return eng_driver;
 
-    auto promises = std::make_shared<std::vector<std::promise<std::vector<uint16_t>>>>(engram_tables_.size());
+    auto promises = std::make_shared<std::vector<std::promise<EngramPrefetchResult>>>(engram_tables_.size());
     engram_prefetch.resize(engram_tables_.size());
     bool any_open = false;
     for (size_t ei = 0; ei < engram_tables_.size(); ++ei) {
@@ -369,34 +395,55 @@ std::future<void> DeepSeekV41Model::start_single_engram_prefetch(
     if (!image_mask_history_.empty() && static_cast<int>(image_mask_history_.size()) >= start_pos + seqlen) {
         img_mask_snap.assign(image_mask_history_.begin() + win_base, image_mask_history_.begin() + start_pos + seqlen);
     }
+    const bool tree_active = is_tree_spec_active();
     eng_driver = submit_engram_task([this, promises, hist_snap = std::move(hist_snap),
-                                     img_mask_snap = std::move(img_mask_snap), local_start, seqlen]() {
+                                     img_mask_snap = std::move(img_mask_snap), local_start, seqlen, tree_active]() {
+        const int ncols = engram_hasher_.n_hash_cols();
+        const int out_dim = (cfg_.hc_mult + 1) * cfg_.hidden_size;
         for (size_t ei = 0; ei < engram_tables_.size(); ++ei) {
             if (!engram_tables_[ei] || !engram_tables_[ei]->is_open()) continue;
             try {
-                std::vector<int64_t> hash_ids;
-                compute_active_engram_hashes(static_cast<int>(ei), hist_snap, local_start, seqlen,
-                                             img_mask_snap.empty() ? nullptr : &img_mask_snap, hash_ids);
                 const bool wkv_sharded = (ei < engram_wkv_sharded_.size() && engram_wkv_sharded_[ei] != 0);
-                std::vector<uint16_t> rows_bf16;
-                if (wkv_sharded) {
-                    const int ncols = engram_hasher_.n_hash_cols();
-                    const int local_cols = ncols / comm_->world_size();
-                    const int col_start = comm_->rank() * local_cols;
-                    std::vector<int64_t> local_ids(static_cast<size_t>(seqlen) * local_cols);
-                    for (int s = 0; s < seqlen; ++s) {
-                        for (int c = 0; c < local_cols; ++c) {
-                            local_ids[static_cast<size_t>(s) * local_cols + c] =
-                                hash_ids[static_cast<size_t>(s) * ncols + col_start + c];
-                        }
-                    }
-                    rows_bf16.resize(local_ids.size() * cfg_.engram_head_dim);
-                    engram_tables_[ei]->lookup_bf16(local_ids.data(), local_ids.size(), rows_bf16.data());
+                const int local_cols = wkv_sharded ? (ncols / comm_->world_size()) : ncols;
+                const int col_start = wkv_sharded ? (comm_->rank() * local_cols) : 0;
+                std::vector<int64_t> local_ids;
+                if (!tree_active) {
+                    engram_hasher_.compute_hashes_sharded(
+                        static_cast<int>(ei), hist_snap, local_start, seqlen, col_start, local_cols,
+                        local_ids, img_mask_snap.empty() ? nullptr : &img_mask_snap);
                 } else {
-                    rows_bf16.resize(hash_ids.size() * cfg_.engram_head_dim);
-                    engram_tables_[ei]->lookup_bf16(hash_ids.data(), hash_ids.size(), rows_bf16.data());
+                    std::vector<int64_t> full_ids;
+                    compute_active_engram_hashes(static_cast<int>(ei), hist_snap, local_start, seqlen,
+                                                 img_mask_snap.empty() ? nullptr : &img_mask_snap, full_ids);
+                    if (wkv_sharded) {
+                        local_ids.resize(static_cast<size_t>(seqlen) * local_cols);
+                        for (int s = 0; s < seqlen; ++s) {
+                            for (int c = 0; c < local_cols; ++c) {
+                                local_ids[static_cast<size_t>(s) * local_cols + c] =
+                                    full_ids[static_cast<size_t>(s) * ncols + col_start + c];
+                            }
+                        }
+                    } else {
+                        local_ids = std::move(full_ids);
+                    }
                 }
-                (*promises)[ei].set_value(std::move(rows_bf16));
+                const int in_dim = local_cols * cfg_.engram_head_dim;
+                const int lid = (ei < cfg_.engram_layer_ids.size()) ? cfg_.engram_layer_ids[ei] : -1;
+                const auto* wkv_ptr = (lid >= 0) ? weights_->find("layers." + std::to_string(lid) + ".engram.wkv.weight") : nullptr;
+                const bool use_raw_mxfp8 = (seqlen > 64 && wkv_ptr && wkv_ptr->dtype == TensorDType::MXFP8_UE8M0 &&
+                                            engram_tables_[ei]->is_mxfp8() && (in_dim % 64) == 0 && out_dim >= 128 &&
+                                            (use_bf16_rdma_ || !wkv_sharded || comm_->world_size() == 1));
+                EngramPrefetchResult res;
+                if (use_raw_mxfp8) {
+                    res.is_mxfp8 = true;
+                    res.fp8.resize(local_ids.size() * cfg_.engram_head_dim);
+                    res.sc.resize(local_ids.size() * (cfg_.engram_head_dim / 32));
+                    engram_tables_[ei]->lookup_raw_mxfp8(local_ids.data(), local_ids.size(), res.fp8.data(), res.sc.data());
+                } else {
+                    res.bf16.resize(local_ids.size() * cfg_.engram_head_dim);
+                    engram_tables_[ei]->lookup_bf16(local_ids.data(), local_ids.size(), res.bf16.data());
+                }
+                (*promises)[ei].set_value(std::move(res));
             } catch (...) {
                 (*promises)[ei].set_exception(std::current_exception());
             }
@@ -575,7 +622,8 @@ std::vector<float> DeepSeekV41Model::forward_internal(const std::vector<int32_t>
                                                       std::vector<int32_t>* out_greedy_ids,
                                                       const std::vector<ImageInput>* images,
                                                       int gpu_topk,
-                                                      std::vector<kernels::TopKPair>* out_topk_pairs) {
+                                                      std::vector<kernels::TopKPair>* out_topk_pairs,
+                                                      bool compute_logits) {
     if (start_pos < 0 || start_pos > rope_len_) {
         throw std::invalid_argument("DeepSeekV41Model::forward_internal: start_pos out of [0, rope_len_] bounds");
     }
@@ -593,7 +641,7 @@ std::vector<float> DeepSeekV41Model::forward_internal(const std::vector<int32_t>
     bool has_chunk_images = false;
     validate_and_record_images(tokens, start_pos, images, chunk_img_mask, has_chunk_images);
 
-    std::vector<std::future<std::vector<uint16_t>>> engram_prefetch;
+    std::vector<std::future<EngramPrefetchResult>> engram_prefetch;
     std::future<void> eng_driver = start_single_engram_prefetch(start_pos, seqlen, engram_prefetch);
     detail::PrefetchFutureGuard prefetch_guard{eng_driver};
 
@@ -628,7 +676,7 @@ std::vector<float> DeepSeekV41Model::forward_internal(const std::vector<int32_t>
     const int last_full_layer = compute_last_full_pyramid_layer(cfg_);
     const int tail_keep = cfg_.sliding_window + std::max(4, block_pad);
     const bool can_pyramid = (!all_logits && !is_tree_spec_active() &&
-                              !RuntimeConfig::global().disable_pyramid_prefill &&
+                              !RuntimeConfig::disable_pyramid_prefill_fast() &&
                               cfg_.sliding_window > 0 && seqlen > tail_keep &&
                               last_full_layer < cfg_.num_hidden_layers - 1);
     const bool use_prefill_xnorm_pipe =
@@ -641,7 +689,14 @@ std::vector<float> DeepSeekV41Model::forward_internal(const std::vector<int32_t>
         shared_x_norm = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(seqlen) * D);
         layer_base_mark = scratch_.mark();
     }
-    for (int l = 0; l < cfg_.num_hidden_layers; ++l) {
+    for (int l = 0; l < cfg_.num_hidden_layers; ) {
+        if (!use_prefill_xnorm_pipe && !can_pyramid) {
+            const int ran = try_run_decode_super_graph_span(l, seqlen, start_pos, capture_main, n_targets);
+            if (ran > 0) {
+                l += ran;
+                continue;
+            }
+        }
         if (capture_main) {
             for (int ti = 0; ti < n_targets; ++ti) {
                 if (cfg_.dspark_target_layer_ids[ti] == l) {
@@ -668,8 +723,14 @@ std::vector<float> DeepSeekV41Model::forward_internal(const std::vector<int32_t>
                   active_img_mask_dev ? (active_img_mask_dev + row_off) : nullptr,
                   shared_x_norm ? (shared_x_norm + static_cast<size_t>(row_off) * D) : nullptr,
                   use_prefill_xnorm_pipe ? &x_norm_ready : nullptr, layer_base_mark, row_off);
+        ++l;
     }
 
+    if (!compute_logits) {
+        if (out_greedy_ids) out_greedy_ids->clear();
+        if (out_topk_pairs) out_topk_pairs->clear();
+        return {};
+    }
     return run_forward_lm_head(seqlen, all_logits, v_start, out_greedy_ids, gpu_topk, out_topk_pairs);
 }
 

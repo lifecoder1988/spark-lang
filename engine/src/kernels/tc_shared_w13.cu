@@ -52,7 +52,7 @@ __global__ void shared_quant_bf16_to_mxfp8_row32_kernel(
     if (c8 == 0) out_sc[static_cast<size_t>(m) * k_blocks + kb] = su8;
 }
 
-static __device__ __forceinline__ __nv_bfloat16 eval_clamped_swiglu_bf16(
+static __device__ __forceinline__ float eval_clamped_swiglu_f32(
     float g_raw, float u_raw, float limit) {
     // Preserve intermediate BF16 rounding semantics of separated w1/w3 GEMM + clamped SwiGLU.
     float g = __bfloat162float(__float2bfloat16(g_raw));
@@ -60,11 +60,18 @@ static __device__ __forceinline__ __nv_bfloat16 eval_clamped_swiglu_bf16(
     g = fminf(g, limit);
     u = fminf(fmaxf(u, -limit), limit);
     const float silu_g = g / (1.0f + expf(-g));
-    return __float2bfloat16(silu_g * u);
+    return __bfloat162float(__float2bfloat16(silu_g * u));
+}
+
+static __device__ __forceinline__ __nv_bfloat16 eval_clamped_swiglu_bf16(
+    float g_raw, float u_raw, float limit) {
+    return __float2bfloat16(eval_clamped_swiglu_f32(g_raw, u_raw, limit));
 }
 
 // Native Blackwell sm_121a 3-stage cp.async fused Shared-Expert (w1 + w3 + ClampedSwiGLU) Tensor Core kernel
 // operating on pre-quantized MXFP8 (x_fp8, x_sc): BM=64, BN=64, BK=64, 0 DRAM writes of sh_g/sh_u, 0 spills.
+// When MXFP8_OUT=true, quantizes SwiGLU directly into MXFP8 (out_fp8, out_sc) via reused SMEM (skips BF16 roundtrip!).
+template <bool MXFP8_OUT = false>
 __global__ void __launch_bounds__(256, 2) mxfp8_hw_tc_fused_w13_swiglu_64x64x64_kernel(
     const uint8_t* __restrict__ x_fp8,
     const uint8_t* __restrict__ x_sc,
@@ -73,6 +80,8 @@ __global__ void __launch_bounds__(256, 2) mxfp8_hw_tc_fused_w13_swiglu_64x64x64_
     const uint8_t* __restrict__ w3,
     const uint8_t* __restrict__ w3_scale,
     __nv_bfloat16* __restrict__ out_act,
+    uint8_t* __restrict__ out_fp8,
+    uint8_t* __restrict__ out_sc,
     int M,
     int N,
     int K,
@@ -92,12 +101,24 @@ __global__ void __launch_bounds__(256, 2) mxfp8_hw_tc_fused_w13_swiglu_64x64x64_
     const int num_k = K >> 6;
     const int sf_row_off = (t4 & 1) ? (grp + 8) : grp;
 
-    __shared__ __align__(16) uint8_t sA[ST][BM][BK];
-    __shared__ __align__(16) uint8_t sB1[ST][BN][BK];
-    __shared__ __align__(16) uint8_t sB3[ST][BN][BK];
-    __shared__ uint8_t sSA[ST][BM][2];
-    __shared__ uint8_t sSB1[ST][2][2];
-    __shared__ uint8_t sSB3[ST][2][2];
+    union __align__(16) SharedW13Smem {
+        struct {
+            __align__(16) uint8_t sA[ST][BM][BK];
+            __align__(16) uint8_t sB1[ST][BN][BK];
+            __align__(16) uint8_t sB3[ST][BN][BK];
+            uint8_t sSA[ST][BM][2];
+            uint8_t sSB1[ST][2][2];
+            uint8_t sSB3[ST][2][2];
+        } main;
+        float s_out[BM][BN + 4];
+    };
+    __shared__ SharedW13Smem smem;
+    auto& sA = smem.main.sA;
+    auto& sB1 = smem.main.sB1;
+    auto& sB3 = smem.main.sB3;
+    auto& sSA = smem.main.sSA;
+    auto& sSB1 = smem.main.sSB1;
+    auto& sSB3 = smem.main.sSB3;
 
     float acc1[2][2][4];
     float acc3[2][2][4];
@@ -152,14 +173,11 @@ __global__ void __launch_bounds__(256, 2) mxfp8_hw_tc_fused_w13_swiglu_64x64x64_
 
     pdl_wait_producer();
     if (num_k > 0) load_stage(0, 0);
-    if (num_k > 1) load_stage(1, 1);
 
     int cur = 0;
     for (int ki = 0; ki < num_k; ++ki) {
-        const int nxt_load = (cur + 2 >= ST) ? (cur + 2 - ST) : (cur + 2);
-        if (ki + 2 < num_k) load_stage(ki + 2, nxt_load);
-        if (ki + 2 < num_k) qg_cp_async_wait<2>();
-        else if (ki + 1 < num_k) qg_cp_async_wait<1>();
+        const int nxt_load = (cur + 1 == ST) ? 0 : (cur + 1);
+        if (ki + 1 < num_k) { load_stage(ki + 1, nxt_load); qg_cp_async_wait<1>(); }
         else qg_cp_async_wait<0>();
         __syncthreads();
 
@@ -204,28 +222,76 @@ __global__ void __launch_bounds__(256, 2) mxfp8_hw_tc_fused_w13_swiglu_64x64x64_
         cur = (cur + 1 == ST) ? 0 : (cur + 1);
     }
 
-    #pragma unroll
-    for (int mi = 0; mi < 2; ++mi) {
-        const int gm0 = mb + wm + mi * 16 + grp;
-        const int gm1 = gm0 + 8;
+    if constexpr (!MXFP8_OUT) {
         #pragma unroll
-        for (int ni = 0; ni < 2; ++ni) {
-            const int gn0 = nb + wn + ni * 8 + t4 * 2;
-            if (gm0 < M && gn0 < N) {
-                out_act[static_cast<size_t>(gm0) * N + gn0] =
-                    eval_clamped_swiglu_bf16(acc1[mi][ni][0], acc3[mi][ni][0], swiglu_limit);
+        for (int mi = 0; mi < 2; ++mi) {
+            const int gm0 = mb + wm + mi * 16 + grp;
+            const int gm1 = gm0 + 8;
+            #pragma unroll
+            for (int ni = 0; ni < 2; ++ni) {
+                const int gn0 = nb + wn + ni * 8 + t4 * 2;
+                if (gm0 < M && gn0 < N) {
+                    out_act[static_cast<size_t>(gm0) * N + gn0] =
+                        eval_clamped_swiglu_bf16(acc1[mi][ni][0], acc3[mi][ni][0], swiglu_limit);
+                }
+                if (gm0 < M && gn0 + 1 < N) {
+                    out_act[static_cast<size_t>(gm0) * N + gn0 + 1] =
+                        eval_clamped_swiglu_bf16(acc1[mi][ni][1], acc3[mi][ni][1], swiglu_limit);
+                }
+                if (gm1 < M && gn0 < N) {
+                    out_act[static_cast<size_t>(gm1) * N + gn0] =
+                        eval_clamped_swiglu_bf16(acc1[mi][ni][2], acc3[mi][ni][2], swiglu_limit);
+                }
+                if (gm1 < M && gn0 + 1 < N) {
+                    out_act[static_cast<size_t>(gm1) * N + gn0 + 1] =
+                        eval_clamped_swiglu_bf16(acc1[mi][ni][3], acc3[mi][ni][3], swiglu_limit);
+                }
             }
-            if (gm0 < M && gn0 + 1 < N) {
-                out_act[static_cast<size_t>(gm0) * N + gn0 + 1] =
-                    eval_clamped_swiglu_bf16(acc1[mi][ni][1], acc3[mi][ni][1], swiglu_limit);
+        }
+    } else {
+        __syncthreads();
+        #pragma unroll
+        for (int mi = 0; mi < 2; ++mi) {
+            const int lm0 = wm + mi * 16 + grp;
+            const int lm1 = lm0 + 8;
+            #pragma unroll
+            for (int ni = 0; ni < 2; ++ni) {
+                const int ln0 = wn + ni * 8 + t4 * 2;
+                smem.s_out[lm0][ln0]     = eval_clamped_swiglu_f32(acc1[mi][ni][0], acc3[mi][ni][0], swiglu_limit);
+                smem.s_out[lm0][ln0 + 1] = eval_clamped_swiglu_f32(acc1[mi][ni][1], acc3[mi][ni][1], swiglu_limit);
+                smem.s_out[lm1][ln0]     = eval_clamped_swiglu_f32(acc1[mi][ni][2], acc3[mi][ni][2], swiglu_limit);
+                smem.s_out[lm1][ln0 + 1] = eval_clamped_swiglu_f32(acc1[mi][ni][3], acc3[mi][ni][3], swiglu_limit);
             }
-            if (gm1 < M && gn0 < N) {
-                out_act[static_cast<size_t>(gm1) * N + gn0] =
-                    eval_clamped_swiglu_bf16(acc1[mi][ni][2], acc3[mi][ni][2], swiglu_limit);
-            }
-            if (gm1 < M && gn0 + 1 < N) {
-                out_act[static_cast<size_t>(gm1) * N + gn0 + 1] =
-                    eval_clamped_swiglu_bf16(acc1[mi][ni][3], acc3[mi][ni][3], swiglu_limit);
+        }
+        __syncthreads();
+        const int n_blocks = N >> 5;
+        const int q_r = tid >> 3;         // 0..31
+        const int q_blk = (tid >> 2) & 1; // 0..1
+        const int q_c8 = (tid & 3) * 8;   // 0,8,16,24
+        const uint32_t mask4 = 0xFu << (tid & 28);
+        #pragma unroll
+        for (int rp = 0; rp < 2; ++rp) {
+            const int lr = rp * 32 + q_r;
+            const int gm = mb + lr;
+            const int gn_blk0 = nb + q_blk * 32;
+            if (gm < M && gn_blk0 < N) {
+                const float* sp = &smem.s_out[lr][q_blk * 32 + q_c8];
+                float amax = 1e-12f;
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) amax = fmaxf(amax, fabsf(sp[j]));
+                amax = fmaxf(amax, __shfl_xor_sync(mask4, amax, 1));
+                amax = fmaxf(amax, __shfl_xor_sync(mask4, amax, 2));
+                const uint8_t su8 = moe_ue8m0_ceil(amax / 448.0f);
+                const float sc_f = moe_ue8m0_decode(su8);
+                const float inv = (sc_f > 0.0f) ? (1.0f / sc_f) : 0.0f;
+                const uint16_t q0 = moe_f32x2_to_e4m3x2(sp[0] * inv, sp[1] * inv);
+                const uint16_t q1 = moe_f32x2_to_e4m3x2(sp[2] * inv, sp[3] * inv);
+                const uint16_t q2 = moe_f32x2_to_e4m3x2(sp[4] * inv, sp[5] * inv);
+                const uint16_t q3 = moe_f32x2_to_e4m3x2(sp[6] * inv, sp[7] * inv);
+                *reinterpret_cast<uint2*>(out_fp8 + static_cast<size_t>(gm) * N + gn_blk0 + q_c8) =
+                    make_uint2(static_cast<uint32_t>(q0) | (static_cast<uint32_t>(q1) << 16),
+                               static_cast<uint32_t>(q2) | (static_cast<uint32_t>(q3) << 16));
+                if (q_c8 == 0) out_sc[static_cast<size_t>(gm) * n_blocks + (gn_blk0 >> 5)] = su8;
             }
         }
     }
@@ -277,11 +343,41 @@ bool launch_shared_w13_swiglu_mxfp8_prequant_tc(
     if (!aligned16) return false;
 
     dim3 grid((inter_dim + 63) / 64, (M + 63) / 64);
-    launch_pdl(mxfp8_hw_tc_fused_w13_swiglu_64x64x64_kernel, grid, dim3(256), 0, stream,
+    launch_pdl(mxfp8_hw_tc_fused_w13_swiglu_64x64x64_kernel<false>, grid, dim3(256), 0, stream,
                x_fp8, x_sc,
                static_cast<const uint8_t*>(w1.data), static_cast<const uint8_t*>(w1.scale),
                static_cast<const uint8_t*>(w3.data), static_cast<const uint8_t*>(w3.scale),
-               out_act, M, inter_dim, hidden_size, swiglu_limit);
+               out_act, nullptr, nullptr, M, inter_dim, hidden_size, swiglu_limit);
+    return true;
+}
+
+bool launch_shared_w13_swiglu_mxfp8_out_tc(
+    const uint8_t* x_fp8,
+    const uint8_t* x_sc,
+    const MappedTensor& w1,
+    const MappedTensor& w3,
+    uint8_t* out_fp8,
+    uint8_t* out_sc,
+    int M,
+    int inter_dim,
+    int hidden_size,
+    float swiglu_limit,
+    cudaStream_t stream) {
+    if (!x_fp8 || !x_sc || !out_fp8 || !out_sc) return false;
+    if (M <= 64 || inter_dim < 64 || (inter_dim % 32) != 0 || (hidden_size % 64) != 0 || ((M + 63) / 64 > 65535)) {
+        return false;
+    }
+    if (w1.dtype != TensorDType::MXFP8_UE8M0 || w3.dtype != TensorDType::MXFP8_UE8M0) return false;
+    if (((reinterpret_cast<uintptr_t>(x_fp8) | reinterpret_cast<uintptr_t>(out_fp8) |
+          reinterpret_cast<uintptr_t>(w1.data) | reinterpret_cast<uintptr_t>(w3.data)) & 15u) != 0u) {
+        return false;
+    }
+    dim3 grid((inter_dim + 63) / 64, (M + 63) / 64);
+    launch_pdl(mxfp8_hw_tc_fused_w13_swiglu_64x64x64_kernel<true>, grid, dim3(256), 0, stream,
+               x_fp8, x_sc,
+               static_cast<const uint8_t*>(w1.data), static_cast<const uint8_t*>(w1.scale),
+               static_cast<const uint8_t*>(w3.data), static_cast<const uint8_t*>(w3.scale),
+               nullptr, out_fp8, out_sc, M, inter_dim, hidden_size, swiglu_limit);
     return true;
 }
 
@@ -356,12 +452,10 @@ __global__ void __launch_bounds__(256, 1) mxfp8_hw_tc_gemm_128x128x64_ldm_kernel
 
     pdl_wait_producer();
     if (num_k > 0) load_stage(0, 0);
-    if (num_k > 1) load_stage(1, 1);
 
     for (int ki = 0; ki < num_k; ++ki) {
         const int cur = ki % ST;
-        if (ki + 2 < num_k) { load_stage(ki + 2, (ki + 2) % ST); qg_cp_async_wait<2>(); }
-        else if (ki + 1 < num_k) qg_cp_async_wait<1>();
+        if (ki + 1 < num_k) { load_stage(ki + 1, (ki + 1) % ST); qg_cp_async_wait<1>(); }
         else qg_cp_async_wait<0>();
         __syncthreads();
 

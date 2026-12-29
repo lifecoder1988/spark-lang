@@ -69,23 +69,34 @@ static __device__ __forceinline__ void lm_mma_mxf4_m16n8k64(
 #endif
 }
 
-static __device__ __forceinline__ void lm_cp_async16_evict(void* smem_ptr, const void* gmem_ptr) {
+static __device__ __forceinline__ uint64_t lm_make_evict_first_policy() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint64_t policy;
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(policy));
+    return policy;
+#else
+    return 0ull;
+#endif
+}
+
+static __device__ __forceinline__ void lm_cp_async16_evict(void* smem_ptr, const void* gmem_ptr, uint64_t policy) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
-    uint64_t policy;
-    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(policy));
     asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;\n"
                  :: "r"(addr), "l"(gmem_ptr), "l"(policy));
 #else
+    (void)policy;
     *reinterpret_cast<uint4*>(smem_ptr) = *reinterpret_cast<const uint4*>(gmem_ptr);
 #endif
 }
 
-static __device__ __forceinline__ void lm_cp_async16_safe(void* dst_smem, const uint8_t* src_gmem) {
+static __device__ __forceinline__ void lm_cp_async16_w_hint(
+    void* dst_smem, const uint8_t* src_gmem, bool keep_in_l2, uint64_t evict_policy) {
     if ((reinterpret_cast<uintptr_t>(src_gmem) & 15u) == 0u) {
-        lm_cp_async16_evict(dst_smem, src_gmem);
+        if (keep_in_l2) moe_cp_async16(dst_smem, src_gmem);
+        else lm_cp_async16_evict(dst_smem, src_gmem, evict_policy);
     } else {
-        *reinterpret_cast<uint4*>(dst_smem) = moe_ld_cs_u4_safe(src_gmem);
+        *reinterpret_cast<uint4*>(dst_smem) = moe_ld_u4_l2_hint_safe(src_gmem, keep_in_l2);
     }
 }
 
@@ -170,6 +181,7 @@ __global__ void moe_lm_quant_x_fp4_row32_kernel(
 __global__ void moe_flush_and_zero_y_strip_kernel(
     float* __restrict__ y_acc,
     float* __restrict__ y_strip,
+    __nv_bfloat16* __restrict__ out_bf16,
     int M,
     int N,
     int col0,
@@ -187,7 +199,27 @@ __global__ void moe_flush_and_zero_y_strip_kernel(
             reinterpret_cast<float4*>(y_strip)[idx] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         }
         const int gc = col0 + c4;
-        if (gc + 3 < N && ((reinterpret_cast<uintptr_t>(y_acc) & 15u) == 0u) && ((N & 3) == 0)) {
+        const bool aligned_v4 = (gc + 3 < N && ((reinterpret_cast<uintptr_t>(y_acc) & 15u) == 0u) && ((N & 3) == 0));
+        if (out_bf16 != nullptr) {
+            if (aligned_v4 && ((reinterpret_cast<uintptr_t>(out_bf16) & 7u) == 0u)) {
+                const float4 dv = *reinterpret_cast<const float4*>(&y_acc[static_cast<size_t>(m) * N + gc]);
+                __nv_bfloat162 b0 = __floats2bfloat162_rn(dv.x + sv.x, dv.y + sv.y);
+                __nv_bfloat162 b1 = __floats2bfloat162_rn(dv.z + sv.z, dv.w + sv.w);
+                uint32_t w0, w1;
+                memcpy(&w0, &b0, sizeof(w0));
+                memcpy(&w1, &b1, sizeof(w1));
+                *reinterpret_cast<uint2*>(&out_bf16[static_cast<size_t>(m) * N + gc]) = make_uint2(w0, w1);
+            } else {
+                const float vals[4] = {sv.x, sv.y, sv.z, sv.w};
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    if (gc + j < N) {
+                        const size_t o = static_cast<size_t>(m) * N + gc + j;
+                        out_bf16[o] = __float2bfloat16(y_acc[o] + vals[j]);
+                    }
+                }
+            }
+        } else if (aligned_v4) {
             float4* dp = reinterpret_cast<float4*>(&y_acc[static_cast<size_t>(m) * N + gc]);
             float4 dv = *dp;
             dv.x += sv.x; dv.y += sv.y; dv.z += sv.z; dv.w += sv.w;
@@ -391,7 +423,11 @@ __global__ void __launch_bounds__(512, 1) mxfp4_lm_w13_128x128_512t_kernel(
     const int grp = lane >> 2, t4 = lane & 3;
     const int wm = (wid >> 2) * 32, wn = (wid & 3) * 32;
     const int sf_row_off = (t4 & 1) ? (grp + 8) : grp;
-    const int le = tile_e[tile_idx], m_start = tile_m0[tile_idx], m_cnt = tile_mc[tile_idx];
+    const int le = tile_e[tile_idx], m_start = tile_m0[tile_idx];
+    const int raw_mc = tile_mc[tile_idx];
+    const int m_cnt = raw_mc & kTileCountMask;
+    const bool keep_w_l2 = (raw_mc & kTileKeepWInL2Flag) != 0;
+    const uint64_t evict_policy = lm_make_evict_first_policy();
     const ExpertWeightDesc ed = local_experts[le];
     const uint8_t* w1p = static_cast<const uint8_t*>(ed.w1_data);
     const uint8_t* w1s = static_cast<const uint8_t*>(ed.w1_scale);
@@ -440,8 +476,8 @@ __global__ void __launch_bounds__(512, 1) mxfp4_lm_w13_128x128_512t_kernel(
         if (tid < 256) {
             const int gn = n_blk + br;
             if (gn < N) {
-                lm_cp_async16_safe(&s_b1[st][br][bc16], w1p + static_cast<size_t>(gn) * k_half + kb_off + bc16);
-                lm_cp_async16_safe(&s_b3[st][br][bc16], w3p + static_cast<size_t>(gn) * k_half + kb_off + bc16);
+                lm_cp_async16_w_hint(&s_b1[st][br][bc16], w1p + static_cast<size_t>(gn) * k_half + kb_off + bc16, keep_w_l2, evict_policy);
+                lm_cp_async16_w_hint(&s_b3[st][br][bc16], w3p + static_cast<size_t>(gn) * k_half + kb_off + bc16, keep_w_l2, evict_policy);
             } else {
                 *reinterpret_cast<uint4*>(&s_b1[st][br][bc16]) = make_uint4(0u, 0u, 0u, 0u);
                 *reinterpret_cast<uint4*>(&s_b3[st][br][bc16]) = make_uint4(0u, 0u, 0u, 0u);
@@ -455,13 +491,11 @@ __global__ void __launch_bounds__(512, 1) mxfp4_lm_w13_128x128_512t_kernel(
     };
 
     if (num_pairs > 0) load_stage(0, 0);
-    if (num_pairs > 1) load_stage(1, 1);
 
     float g_acc[2][4][4] = {}, u_acc[2][4][4] = {};
     for (int pi = 0; pi < num_pairs; ++pi) {
         const int cur = pi % SA_ST;
-        if (pi + 2 < num_pairs) { load_stage(pi + 2, (pi + 2) % SA_ST); moe_cp_async_wait<2>(); }
-        else if (pi + 1 < num_pairs) moe_cp_async_wait<1>();
+        if (pi + 1 < num_pairs) { load_stage(pi + 1, (pi + 1) % SA_ST); moe_cp_async_wait<1>(); }
         else moe_cp_async_wait<0>();
         __syncthreads();
 
@@ -576,7 +610,11 @@ __global__ void __launch_bounds__(512, 1) mxfp4_lm_w2_128x128_512t_strip_kernel(
     const int grp = lane >> 2, t4 = lane & 3;
     const int wm = (wid >> 2) * 32, wn = (wid & 3) * 32;
     const int sf_row_off = (t4 & 1) ? (grp + 8) : grp;
-    const int le = tile_e[tile_idx], m_start = tile_m0[tile_idx], m_cnt = tile_mc[tile_idx];
+    const int le = tile_e[tile_idx], m_start = tile_m0[tile_idx];
+    const int raw_mc = tile_mc[tile_idx];
+    const int m_cnt = raw_mc & kTileCountMask;
+    const bool keep_w_l2 = (raw_mc & kTileKeepWInL2Flag) != 0;
+    const uint64_t evict_policy = lm_make_evict_first_policy();
     const ExpertWeightDesc ed = local_experts[le];
     const uint8_t* w2p = static_cast<const uint8_t*>(ed.w2_data);
     const uint8_t* w2s = static_cast<const uint8_t*>(ed.w2_scale);
@@ -600,7 +638,7 @@ __global__ void __launch_bounds__(512, 1) mxfp4_lm_w2_128x128_512t_strip_kernel(
             if (tid < 256) {
                 const bool vr = (br < m_cnt);
                 const size_t gm = static_cast<size_t>(m_start + br);
-                if (vr) lm_cp_async16_evict(&s_a[st][br][bc16], x2_act + gm * k_half + kb_off + bc16);
+                if (vr) lm_cp_async16_evict(&s_a[st][br][bc16], x2_act + gm * k_half + kb_off + bc16, evict_policy);
                 else *reinterpret_cast<uint4*>(&s_a[st][br][bc16]) = make_uint4(0u, 0u, 0u, 0u);
                 if (bc16 == 0) {
                     s_asc[st][0][br] = vr ? __ldg(x2_sc + gm * k_blocks + ki) : 127u;
@@ -611,14 +649,14 @@ __global__ void __launch_bounds__(512, 1) mxfp4_lm_w2_128x128_512t_strip_kernel(
             const int k0 = ki << 5;
             const bool vr = (ar < m_cnt);
             const size_t gm = static_cast<size_t>(m_start + ar);
-            if (vr) lm_cp_async16_evict(&s_a[st][ar][ac], x2_act + gm * K + k0 + ac);
+            if (vr) lm_cp_async16_evict(&s_a[st][ar][ac], x2_act + gm * K + k0 + ac, evict_policy);
             else *reinterpret_cast<uint4*>(&s_a[st][ar][ac]) = make_uint4(0u, 0u, 0u, 0u);
             if (ac == 0) s_asc[st][0][ar] = vr ? __ldg(x2_sc + gm * k_blocks + ki) : 127u;
             else if (ac == 16) s_asc[st][1][ar] = vr ? __ldg(x2_sc + gm * k_blocks + ki + 1) : 127u;
         }
         if (tid < 256) {
             const int gn = n_blk + br;
-            if (gn < N) lm_cp_async16_safe(&s_b2[st][br][bc16], w2p + static_cast<size_t>(gn) * k_half + kb_off + bc16);
+            if (gn < N) lm_cp_async16_w_hint(&s_b2[st][br][bc16], w2p + static_cast<size_t>(gn) * k_half + kb_off + bc16, keep_w_l2, evict_policy);
             else *reinterpret_cast<uint4*>(&s_b2[st][br][bc16]) = make_uint4(0u, 0u, 0u, 0u);
         } else {
             const int sr = (tid - 256) >> 1, ks = tid & 1, gn = n_blk + sr;
@@ -628,13 +666,11 @@ __global__ void __launch_bounds__(512, 1) mxfp4_lm_w2_128x128_512t_strip_kernel(
     };
 
     if (num_pairs > 0) load_stage(0, 0);
-    if (num_pairs > 1) load_stage(1, 1);
 
     float acc[2][4][4] = {};
     for (int pi = 0; pi < num_pairs; ++pi) {
         const int cur = pi % SA_ST;
-        if (pi + 2 < num_pairs) { load_stage(pi + 2, (pi + 2) % SA_ST); moe_cp_async_wait<2>(); }
-        else if (pi + 1 < num_pairs) moe_cp_async_wait<1>();
+        if (pi + 1 < num_pairs) { load_stage(pi + 1, (pi + 1) % SA_ST); moe_cp_async_wait<1>(); }
         else moe_cp_async_wait<0>();
         __syncthreads();
 
@@ -747,12 +783,13 @@ void launch_moe_flush_and_zero_y_strip(
     int col0,
     int strip_cols,
     bool zero_next,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    __nv_bfloat16* out_bf16) {
     const size_t total_v4 = (static_cast<size_t>(M) * strip_cols) >> 2;
     if (total_v4 == 0) return;
     const int blks = static_cast<int>((total_v4 + 255) / 256);
     launch_pdl(moe_flush_and_zero_y_strip_kernel, dim3(blks), dim3(256), 0, stream,
-               y_acc_f32, y_strip, M, N, col0, strip_cols, zero_next);
+               y_acc_f32, y_strip, out_bf16, M, N, col0, strip_cols, zero_next);
 }
 
 bool try_launch_moe_large_m_mxfp4_tc(
@@ -773,9 +810,12 @@ bool try_launch_moe_large_m_mxfp4_tc(
     int n_slots,
     cudaStream_t stream,
     const uint8_t* prequant_x_fp8,
-    const uint8_t* prequant_x_sc) {
-    const int avg_slots = (n_slots + n_local_experts - 1) / n_local_experts;
-    if (M < 512 || avg_slots < 150 || (hidden_size % 128) != 0 || (inter_dim % 128) != 0) return false;
+    const uint8_t* prequant_x_sc,
+    int n_total_experts,
+    __nv_bfloat16* out_bf16) {
+    const int eff_total_exp = std::max(n_local_experts, n_total_experts);
+    const int avg_slots = (n_slots + eff_total_exp - 1) / eff_total_exp;
+    if (M < 512 || avg_slots < 100 || (hidden_size % 128) != 0 || (inter_dim % 128) != 0) return false;
     const int max_tiles = std::min(n_slots, n_local_experts + (n_slots - 1) / 128);
     if (max_tiles > 65535 || !ensure_lm_smem_attrs<false>()) return false;
 
@@ -821,7 +861,7 @@ bool try_launch_moe_large_m_mxfp4_tc(
                    sc.d_tc_tile_e, sc.d_tc_tile_m0, sc.d_tc_tile_mc,
                    sc.d_tc_sorted_tok, y_strip, c0, strip_cols, hidden_size, inter_dim);
         launch_moe_flush_and_zero_y_strip(y_acc_f32, y_strip, M, hidden_size, c0, strip_cols,
-                                          (c0 + strip_cols < hidden_size), stream);
+                                          (c0 + strip_cols < hidden_size), stream, out_bf16);
     }
     set_moe_persisting_l2_window(stream, nullptr, 0);
     return true;
@@ -843,9 +883,12 @@ bool try_launch_moe_large_m_mxf4_tc(
     float swiglu_limit,
     int M,
     int n_slots,
-    cudaStream_t stream) {
-    const int avg_slots = (n_slots + n_local_experts - 1) / n_local_experts;
-    if (M < 512 || avg_slots < 150 || (hidden_size % 128) != 0 || (inter_dim % 128) != 0) return false;
+    cudaStream_t stream,
+    int n_total_experts,
+    __nv_bfloat16* out_bf16) {
+    const int eff_total_exp = std::max(n_local_experts, n_total_experts);
+    const int avg_slots = (n_slots + eff_total_exp - 1) / eff_total_exp;
+    if (M < 512 || avg_slots < 100 || (hidden_size % 128) != 0 || (inter_dim % 128) != 0) return false;
     const int max_tiles = std::min(n_slots, n_local_experts + (n_slots - 1) / 128);
     if (max_tiles > 65535 || !ensure_lm_smem_attrs<true>()) return false;
 
@@ -885,7 +928,7 @@ bool try_launch_moe_large_m_mxf4_tc(
                    sc.d_tc_tile_e, sc.d_tc_tile_m0, sc.d_tc_tile_mc,
                    sc.d_tc_sorted_tok, y_strip, c0, strip_cols, hidden_size, inter_dim);
         launch_moe_flush_and_zero_y_strip(y_acc_f32, y_strip, M, hidden_size, c0, strip_cols,
-                                          (c0 + strip_cols < hidden_size), stream);
+                                          (c0 + strip_cols < hidden_size), stream, out_bf16);
     }
     set_moe_persisting_l2_window(stream, nullptr, 0);
     return true;

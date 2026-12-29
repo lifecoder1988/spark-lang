@@ -28,17 +28,23 @@ static __device__ __forceinline__ void tree_radix_select_kth_u32(
         const int shift = (3 - pass) * 8;
         s_hist[tid] = 0;
         __syncthreads();
-        if (pass == 0) {
-            for (int i = tid; i < limit; i += 256) {
-                if (is_valid(i)) atomicAdd(&s_hist[get_key(i) >> 24], 1);
-            }
-        } else {
-            const uint32_t mask = 0xFFFFFFFFu << (shift + 8);
-            for (int i = tid; i < limit; i += 256) {
-                if (is_valid(i)) {
-                    const uint32_t u = get_key(i);
-                    if ((u & mask) == prefix) atomicAdd(&s_hist[(u >> shift) & 0xFFu], 1);
+        const uint32_t mask = (pass == 0) ? 0u : (0xFFFFFFFFu << (shift + 8));
+        const int lane = tid & 31;
+        for (int i0 = 0; i0 < limit; i0 += 256) {
+            const int i = i0 + tid;
+            bool ok = false;
+            uint32_t bkt = 0u;
+            if (i < limit && is_valid(i)) {
+                const uint32_t u = get_key(i);
+                if (pass == 0 || (u & mask) == prefix) {
+                    ok = true;
+                    bkt = (u >> shift) & 0xFFu;
                 }
+            }
+            const uint32_t active = __ballot_sync(0xFFFFFFFFu, ok);
+            if (active != 0u && ok) {
+                const uint32_t same = __match_any_sync(active, bkt);
+                if (lane == (__ffs(same) - 1)) atomicAdd(&s_hist[bkt], __popc(same));
             }
         }
         __syncthreads();
@@ -117,7 +123,10 @@ __global__ void csa2_tree_2branch_topk_merge_kernel(
     int fork_g,
     int comp_topk,
     int ratio,
-    int mode) {
+    int mode,
+    const uint8_t* __restrict__ cand_mask,
+    int cand_block_size,
+    size_t cand_mask_row_bytes) {
     const int s = blockIdx.x;
     const int tid = threadIdx.x;
     const int total_topk = sw_topk + comp_topk;
@@ -158,9 +167,18 @@ __global__ void csa2_tree_2branch_topk_merge_kernel(
     const int reach_b_own = min(max(0, logical_reach - fork_g), b_groups_avail);
     const int eff_comp_cnt = is_b ? (reach_b_pre + reach_b_own) : reach_a;
 
+    const uint8_t* cm_row = (cand_mask && cand_mask_row_bytes > 0)
+        ? (cand_mask + static_cast<size_t>(s) * cand_mask_row_bytes) : nullptr;
     auto is_comp_valid = [&](int t) -> bool {
-        if (!is_b) return t < reach_a;
-        return (t < reach_b_pre) || (t >= comp_a_end && t < comp_a_end + reach_b_own);
+        const bool causal_ok = (!is_b) ? (t < reach_a)
+            : ((t < reach_b_pre) || (t >= comp_a_end && t < comp_a_end + reach_b_own));
+        if (!causal_ok) return false;
+        if (!cm_row) return true;
+        if (cand_block_size > 0) {
+            const int b = t / cand_block_size;
+            return ((cm_row[b >> 3] >> (b & 7)) & 1u) != 0u;
+        }
+        return cm_row[t] != 0u;
     };
     const int scan_limit = is_b ? (comp_a_end + reach_b_own) : reach_a;
     int32_t* cdst = dst + sw_topk;
@@ -289,11 +307,15 @@ void launch_csa2_tree_2branch_topk_merge(
     int comp_topk,
     int ratio,
     int mode,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    const uint8_t* cand_mask,
+    int cand_block_size,
+    size_t cand_mask_row_bytes) {
     if (total_seqlen <= 0) return;
     csa2_tree_2branch_topk_merge_kernel<<<total_seqlen, 256, 0, stream>>>(
         scores, out_idxs, start_pos, len_a, shared_p, win, sw_len, sw_topk, sw_hist_len,
-        total_comp_len, comp_a_end, fork_g, comp_topk, ratio, mode);
+        total_comp_len, comp_a_end, fork_g, comp_topk, ratio, mode,
+        cand_mask, cand_block_size, cand_mask_row_bytes);
     SPARK_KERNEL_CHECK();
 }
 

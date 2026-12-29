@@ -5,6 +5,7 @@
 #include <netdb.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 
 #ifndef MSG_NOSIGNAL
@@ -475,13 +476,20 @@ void RdmaCommunicator::setup_peer_rails(int p) {
 
 void RdmaCommunicator::alloc_and_pin_rail_mrs(RdmaRail& rl, PeerRailQp& pq) {
     void *sb = nullptr, *rb = nullptr;
-    if (posix_memalign(&sb, 4096, RDMA_SEND_MR_BYTES) != 0) {
+    constexpr size_t kHugeAlign = 2 * 1024 * 1024;
+    if (posix_memalign(&sb, kHugeAlign, RDMA_SEND_MR_BYTES) != 0 &&
+        posix_memalign(&sb, 4096, RDMA_SEND_MR_BYTES) != 0) {
         throw std::runtime_error("posix_memalign failed for RDMA send stage buffer");
     }
-    if (posix_memalign(&rb, 4096, RDMA_RECV_MR_BYTES) != 0) {
+    if (posix_memalign(&rb, kHugeAlign, RDMA_RECV_MR_BYTES) != 0 &&
+        posix_memalign(&rb, 4096, RDMA_RECV_MR_BYTES) != 0) {
         std::free(sb);
         throw std::runtime_error("posix_memalign failed for RDMA recv stage buffer");
     }
+#ifdef MADV_HUGEPAGE
+    (void)::madvise(sb, RDMA_SEND_MR_BYTES, MADV_HUGEPAGE);
+    (void)::madvise(rb, RDMA_RECV_MR_BYTES, MADV_HUGEPAGE);
+#endif
     pq.send_buf = static_cast<uint8_t*>(sb);
     pq.recv_buf = static_cast<uint8_t*>(rb);
     pq.send_dev = nullptr;
@@ -524,26 +532,30 @@ void RdmaCommunicator::setup_one_rail_qp(int p, int qp_slot, int local_rail_idx)
 
     alloc_and_pin_rail_mrs(rl, pq);
 
-    pq.send_cq = ibv_create_cq(rl.ctx, 64, nullptr, nullptr, 0);
-    pq.recv_cq = ibv_create_cq(rl.ctx, 64, nullptr, nullptr, 0);
+    pq.send_cq = ibv_create_cq(rl.ctx, 256, nullptr, nullptr, 0);
+    pq.recv_cq = ibv_create_cq(rl.ctx, 256, nullptr, nullptr, 0);
     if (!pq.send_cq || !pq.recv_cq) throw std::runtime_error("ibv_create_cq failed");
 
     ibv_qp_init_attr qia{};
     qia.send_cq = pq.send_cq;
     qia.recv_cq = pq.recv_cq;
     qia.qp_type = IBV_QPT_RC;
-    qia.cap.max_send_wr = 32;
-    qia.cap.max_recv_wr = 32;
+    qia.cap.max_send_wr = 128;
+    qia.cap.max_recv_wr = 128;
     qia.cap.max_send_sge = 1;
     qia.cap.max_recv_sge = 1;
-    qia.cap.max_inline_data = 256;
+    qia.cap.max_inline_data = 512;
     pq.qp = ibv_create_qp(rl.pd, &qia);
+    if (!pq.qp) {
+        qia.cap.max_inline_data = 256;
+        pq.qp = ibv_create_qp(rl.pd, &qia);
+    }
     if (!pq.qp) {
         qia.cap.max_inline_data = 0;
         pq.qp = ibv_create_qp(rl.pd, &qia);
     }
     if (!pq.qp) throw std::runtime_error("ibv_create_qp failed");
-    pq.max_inline_data = std::min<uint32_t>(qia.cap.max_inline_data, 256u);
+    pq.max_inline_data = std::min<uint32_t>(qia.cap.max_inline_data, 512u);
 
     ibv_qp_attr attr{};
     attr.qp_state = IBV_QPS_INIT;
@@ -554,8 +566,9 @@ void RdmaCommunicator::setup_one_rail_qp(int p, int qp_slot, int local_rail_idx)
         throw std::runtime_error("QP -> INIT failed");
     }
 
-    // Pre-post 16 receive WRs in INIT BEFORE transitioning QP -> RTR -> RTS so remote peer can never hit RNR!
-    for (int k = 0; k < 16; ++k) {
+    // Pre-post 64 receive WRs in INIT BEFORE transitioning QP -> RTR -> RTS so remote peer can never hit RNR,
+    // and async proxy can batch-replenish AFTER waking the GPU!
+    for (int k = 0; k < 64; ++k) {
         ibv_recv_wr rwr{};
         ibv_recv_wr* bad_rwr = nullptr;
         rwr.wr_id = static_cast<uint64_t>(p) * 8 + qp_slot * 2 + 1;

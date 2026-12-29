@@ -19,8 +19,40 @@ void RadixPrefixCache::set_max_bytes(size_t max_bytes) {
 void RadixPrefixCache::clear() {
     std::lock_guard<std::mutex> lk(mu_);
     root_ = std::make_unique<Node>();
+    block_refs_.clear();
     current_bytes_ = 0;
     num_entries_ = 0;
+}
+
+void RadixPrefixCache::acquire_snapshot_bytes(const RadixKVSnapshot& snap) {
+    current_bytes_ += snap.non_block_bytes();
+    for (const auto& l : snap.layers) {
+        for (const auto& blk : l.comp_blocks) {
+            if (!blk) continue;
+            auto& rc = block_refs_[blk.get()];
+            if (rc++ == 0) current_bytes_ += blk->approx_bytes();
+        }
+    }
+}
+
+void RadixPrefixCache::release_snapshot_bytes(const RadixKVSnapshot& snap) {
+    const size_t nb = snap.non_block_bytes();
+    current_bytes_ = (current_bytes_ >= nb) ? (current_bytes_ - nb) : 0;
+    for (const auto& l : snap.layers) {
+        for (const auto& blk : l.comp_blocks) {
+            if (!blk) continue;
+            auto it = block_refs_.find(blk.get());
+            if (it != block_refs_.end()) {
+                if (it->second <= 1) {
+                    const size_t bb = blk->approx_bytes();
+                    current_bytes_ = (current_bytes_ >= bb) ? (current_bytes_ - bb) : 0;
+                    block_refs_.erase(it);
+                } else {
+                    --it->second;
+                }
+            }
+        }
+    }
 }
 
 std::pair<int, std::shared_ptr<const RadixKVSnapshot>> RadixPrefixCache::match_prefix(
@@ -91,9 +123,11 @@ void RadixPrefixCache::insert_prefix(const std::vector<int32_t>& tokens, RadixKV
 
     ++clock_;
     Node* cur = root_.get();
+    const RadixKVSnapshot* deepest_anc = nullptr;
     size_t pos = 0;
 
     while (pos < static_cast<size_t>(plen)) {
+        if (cur->snapshot) deepest_anc = cur->snapshot.get();
         int32_t key = tokens[pos];
         auto it = cur->children.find(key);
         if (it == cur->children.end()) {
@@ -143,19 +177,36 @@ void RadixPrefixCache::insert_prefix(const std::vector<int32_t>& tokens, RadixKV
         }
     }
 
+    // Deduplicate full immutable compressed-KV pages against deepest cached ancestor prefix!
+    if (deepest_anc != nullptr && deepest_anc->layers.size() == snap.layers.size()) {
+        for (size_t l = 0; l < snap.layers.size(); ++l) {
+            auto& dst_blks = snap.layers[l].comp_blocks;
+            const auto& anc_blks = deepest_anc->layers[l].comp_blocks;
+            const size_t lim = std::min(dst_blks.size(), anc_blks.size());
+            for (size_t b = 0; b < lim; ++b) {
+                if (dst_blks[b] && anc_blks[b] &&
+                    dst_blks[b]->n_rows == CompKVBlock::kBlockRows &&
+                    anc_blks[b]->n_rows == CompKVBlock::kBlockRows &&
+                    dst_blks[b]->comp_kv_fp4.size() == anc_blks[b]->comp_kv_fp4.size()) {
+                    dst_blks[b] = anc_blks[b];
+                }
+            }
+        }
+    }
+
     if (cur->snapshot) {
         if (cur->snapshot->has_mtp_kv && !snap.has_mtp_kv) {
             cur->last_access = clock_;
             return;
         }
-        current_bytes_ -= cur->snap_bytes;
+        release_snapshot_bytes(*cur->snapshot);
     } else {
         ++num_entries_;
     }
     cur->snapshot = std::make_shared<RadixKVSnapshot>(std::move(snap));
     cur->snap_bytes = snap_sz;
     cur->last_access = clock_;
-    current_bytes_ += snap_sz;
+    acquire_snapshot_bytes(*cur->snapshot);
 
     evict_if_needed(cur);
 }
@@ -207,7 +258,7 @@ void RadixPrefixCache::evict_if_needed(Node* protected_node) {
             return a->last_access < b->last_access;
         });
         Node* victim = *victim_it;
-        current_bytes_ -= victim->snap_bytes;
+        if (victim->snapshot) release_snapshot_bytes(*victim->snapshot);
         victim->snap_bytes = 0;
         victim->snapshot.reset();
         --num_entries_;

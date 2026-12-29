@@ -203,13 +203,13 @@ void DeepSeekV41Model::tree_update_kv_source_compressor(int layer_id,
 
     if (idx_wk) {
         auto* idx_k_raw = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(total_ng) * cfg_.index_head_dim);
-        auto* idx_k_dst = kc.index_k.as<__nv_bfloat16>() + static_cast<size_t>(base_g) * cfg_.index_head_dim;
-        kernels::launch_linear(lat_norm, *idx_wk, idx_k_raw, total_ng, cfg_.index_head_dim, cfg_.head_dim, false, stream_);
-        detail::launch_rmsnorm_tensor(idx_k_raw, weights_->get(pfx + "indexer.k_norm.weight"),
-                                      idx_k_dst, total_ng, cfg_.index_head_dim, cfg_.rms_norm_eps, stream_);
-        kernels::launch_apply_rope_tail(idx_k_dst, cos_tbl, sin_tbl, gpos_dev, total_ng, 1,
-                                        cfg_.index_head_dim, cfg_.qk_rope_head_dim, false, stream_, rope_len_);
-        kernels::launch_act_quant_fp4_inplace(idx_k_dst, total_ng, cfg_.index_head_dim, 32, false, stream_);
+        uint8_t* idx_k_dst = kc.index_k.as<uint8_t>() + static_cast<size_t>(base_g) * detail::index_k_row_bytes(cfg_);
+        __nv_bfloat16* idx_k_norm = detail::use_mxf4_index_k(cfg_)
+            ? scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(total_ng) * cfg_.index_head_dim)
+            : reinterpret_cast<__nv_bfloat16*>(idx_k_dst);
+        detail::project_indexer_k(cfg_, *idx_wk, weights_->get(pfx + "indexer.k_norm.weight"), lat_norm,
+                                  gpos_dev, cos_tbl, sin_tbl, idx_k_raw, idx_k_norm, idx_k_dst,
+                                  total_ng, rope_len_, stream_);
     }
     kernels::launch_apply_rope_tail(lat_norm, cos_tbl, sin_tbl, gpos_dev, total_ng, 1,
                                     cfg_.head_dim, cfg_.qk_rope_head_dim, false, stream_, rope_len_);
@@ -218,6 +218,137 @@ void DeepSeekV41Model::tree_update_kv_source_compressor(int layer_id,
                                 total_ng, cfg_.head_dim, stream_);
     kc.comp_len += total_ng;
 }
+
+namespace {
+
+void stage_tree_sliding_window(LayerKVCache& kc,
+                               GpuBuffer& b_kv_norm_slot,
+                               int start_pos,
+                               int len_a,
+                               int len_b,
+                               const __nv_bfloat16* kv_norm,
+                               __nv_bfloat16* sw_lin,
+                               int seqlen,
+                               int hist_len,
+                               int win,
+                               int win_cap,
+                               int head_dim,
+                               cudaStream_t stream) {
+    const size_t row_b = static_cast<size_t>(head_dim) * sizeof(__nv_bfloat16);
+    if (hist_len > 0) {
+        const int h_start = (start_pos - hist_len) % win_cap;
+        const int first_c = std::min(hist_len, win_cap - h_start);
+        SPARK_CUDA_CHECK(cudaMemcpyAsync(sw_lin, kc.window_kv.as<__nv_bfloat16>() + static_cast<size_t>(h_start) * head_dim,
+                                         static_cast<size_t>(first_c) * row_b, cudaMemcpyDeviceToDevice, stream));
+        if (hist_len > first_c) {
+            SPARK_CUDA_CHECK(cudaMemcpyAsync(sw_lin + static_cast<size_t>(first_c) * head_dim, kc.window_kv.as<__nv_bfloat16>(),
+                                             static_cast<size_t>(hist_len - first_c) * row_b, cudaMemcpyDeviceToDevice, stream));
+        }
+    }
+    SPARK_CUDA_CHECK(cudaMemcpyAsync(sw_lin + static_cast<size_t>(hist_len) * head_dim,
+                                     kv_norm, static_cast<size_t>(seqlen) * row_b, cudaMemcpyDeviceToDevice, stream));
+
+    // Write Trunk + Branch A into window_kv ring; save Branch B's kv_norm in case Branch B wins verification.
+    const int max_safe_a = std::max(win, win_cap - hist_len);
+    const int w_start_a = std::max(0, len_a - max_safe_a);
+    const int w_cnt_a = len_a - w_start_a;
+    const int w_slot_a = (start_pos + w_start_a) % win_cap;
+    const int w_first_a = std::min(w_cnt_a, win_cap - w_slot_a);
+    SPARK_CUDA_CHECK(cudaMemcpyAsync(kc.window_kv.as<__nv_bfloat16>() + static_cast<size_t>(w_slot_a) * head_dim,
+                                     kv_norm + static_cast<size_t>(w_start_a) * head_dim,
+                                     static_cast<size_t>(w_first_a) * row_b, cudaMemcpyDeviceToDevice, stream));
+    if (w_cnt_a > w_first_a) {
+        SPARK_CUDA_CHECK(cudaMemcpyAsync(kc.window_kv.as<__nv_bfloat16>(),
+                                         kv_norm + static_cast<size_t>(w_start_a + w_first_a) * head_dim,
+                                         static_cast<size_t>(w_cnt_a - w_first_a) * row_b, cudaMemcpyDeviceToDevice, stream));
+    }
+    const size_t save_kv_b = static_cast<size_t>(len_b) * row_b;
+    if (b_kv_norm_slot.requested_bytes() < save_kv_b) b_kv_norm_slot.allocate(save_kv_b);
+    SPARK_CUDA_CHECK(cudaMemcpyAsync(b_kv_norm_slot.data(),
+                                     kv_norm + static_cast<size_t>(len_a) * head_dim,
+                                     save_kv_b, cudaMemcpyDeviceToDevice, stream));
+}
+
+float* score_tree_indexer_candidates(const ModelConfig& cfg,
+                                     const MappedTensor& idx_wqb,
+                                     const MappedTensor& idx_wp,
+                                     const LayerKVCache& src_kc,
+                                     ScratchArena& scratch,
+                                     Communicator& comm,
+                                     bool tp_attn,
+                                     int layer_id,
+                                     const __nv_bfloat16* x_norm,
+                                     const __nv_bfloat16* qr_norm,
+                                     const float* cos_tbl,
+                                     const float* sin_tbl,
+                                     const int32_t* pos_dev,
+                                     int seqlen,
+                                     int total_comp_len,
+                                     int start_pos,
+                                     int len_a,
+                                     int len_b,
+                                     int shared_p,
+                                     int ratio,
+                                     int rope_len,
+                                     bool need_cand,
+                                     GpuBuffer& shared_cand_mask_dev,
+                                     int& shared_candidates_width,
+                                     int& shared_cand_seqlen,
+                                     const uint8_t*& cand_mask_ptr,
+                                     int& cand_blk_sz,
+                                     size_t& cand_row_b,
+                                     cudaStream_t stream) {
+    const int n_idx_h = static_cast<int>(idx_wp.shape[0]);
+    const bool use_mxf4_idx = detail::use_mxf4_index_k(cfg);
+    auto* idx_q = scratch.alloc<__nv_bfloat16>(static_cast<size_t>(seqlen) * n_idx_h * cfg.index_head_dim);
+    auto* idx_w = scratch.alloc<__nv_bfloat16>(static_cast<size_t>(seqlen) * n_idx_h);
+    auto* idx_sc = scratch.alloc<float>(static_cast<size_t>(seqlen) * total_comp_len);
+    detail::project_indexer_qw(cfg, idx_wqb, idx_wp, x_norm, qr_norm, cos_tbl, sin_tbl, pos_dev,
+                               idx_q, idx_w, seqlen, n_idx_h, rope_len, stream,
+                               nullptr, nullptr, /*skip_fp4_inplace=*/use_mxf4_idx);
+    const float hw_sc = 1.0f / (std::sqrt(static_cast<float>(cfg.index_head_dim)) *
+                                std::sqrt(static_cast<float>(cfg.index_n_heads)));
+    const bool build_cand = (need_cand && layer_id == cfg.candidate_source_layer_id);
+    const size_t cm_rb = detail::cand_mask_row_bytes(total_comp_len, cfg.candidate_block_size);
+    const bool reuse_cand = (!build_cand && need_cand && cfg.candidate_source_layer_id >= 0 &&
+                             layer_id > cfg.candidate_source_layer_id &&
+                             shared_candidates_width == total_comp_len && shared_cand_seqlen == seqlen);
+    const uint8_t* skip_cm = reuse_cand ? shared_cand_mask_dev.as<uint8_t>() : nullptr;
+    const bool need_ar = (tp_attn && n_idx_h < cfg.index_n_heads);
+    if (use_mxf4_idx) {
+        auto* idx_q80 = scratch.alloc<uint8_t>(static_cast<size_t>(seqlen) * n_idx_h * kernels::kIndexMxf4RowBytes);
+        kernels::launch_pack_mxfp4_index_128(idx_q, idx_q80, seqlen * n_idx_h, stream);
+        kernels::launch_csa2_indexer_scores_mxf4(
+            idx_q80, src_kc.index_k.as<uint8_t>(), idx_w, idx_sc, seqlen, total_comp_len,
+            n_idx_h, hw_sc, stream, -1, 0, skip_cm, skip_cm ? cfg.candidate_block_size : 0,
+            skip_cm ? cm_rb : 0, need_ar);
+    } else {
+        kernels::launch_csa2_indexer_scores(idx_q, src_kc.index_k.as<__nv_bfloat16>(), idx_w, idx_sc,
+                                            seqlen, total_comp_len, n_idx_h, cfg.index_head_dim, hw_sc, stream);
+    }
+    if (need_ar) comm.all_reduce_sum_f32(idx_sc, static_cast<size_t>(seqlen) * total_comp_len, stream);
+    if (build_cand) {
+        const size_t need_cm = static_cast<size_t>(seqlen) * cm_rb;
+        if (shared_cand_mask_dev.bytes() < need_cm) shared_cand_mask_dev.allocate(need_cm);
+        shared_candidates_width = total_comp_len;
+        shared_cand_seqlen = seqlen;
+        auto* cm_dev = shared_cand_mask_dev.as<uint8_t>();
+        kernels::launch_csa2_gpu_cand_blocks(idx_sc, cm_dev, len_a, total_comp_len, start_pos, ratio,
+                                             cfg.candidate_block_size, cfg.candidate_topk_blocks, stream);
+        if (len_b > 0) {
+            kernels::launch_csa2_gpu_cand_blocks(
+                idx_sc + static_cast<size_t>(len_a) * total_comp_len, cm_dev + static_cast<size_t>(len_a) * cm_rb,
+                len_b, total_comp_len, start_pos + 1 + shared_p, ratio,
+                cfg.candidate_block_size, cfg.candidate_topk_blocks, stream);
+        }
+        cand_mask_ptr = cm_dev; cand_blk_sz = cfg.candidate_block_size; cand_row_b = cm_rb;
+    } else if (reuse_cand) {
+        cand_mask_ptr = shared_cand_mask_dev.as<uint8_t>(); cand_blk_sz = cfg.candidate_block_size; cand_row_b = cm_rb;
+    }
+    return idx_sc;
+}
+
+}  // namespace
 
 void DeepSeekV41Model::run_tree_attention_kv_slice(int layer_id,
                                                    const __nv_bfloat16* x_norm,
@@ -229,52 +360,21 @@ void DeepSeekV41Model::run_tree_attention_kv_slice(int layer_id,
                                                    int seqlen,
                                                    int n_local_heads) {
     auto& ts = *tree_spec_;
-    auto& kc = kv_caches_[layer_id];
     const int ratio = cfg_.compress_ratio(layer_id);
     const float* cos_tbl = (ratio > 0) ? rope_cos_comp_.as<float>() : rope_cos_sw_.as<float>();
     const float* sin_tbl = (ratio > 0) ? rope_sin_comp_.as<float>() : rope_sin_sw_.as<float>();
     const int win = cfg_.sliding_window;
-    const int win_cap = window_ring_cap();
-    const size_t row_b = static_cast<size_t>(cfg_.head_dim) * sizeof(__nv_bfloat16);
-
     const int hist_len = std::min(ts.start_pos, win - 1);
     auto* sw_lin = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(hist_len + seqlen) * cfg_.head_dim);
-    if (hist_len > 0) {
-        const int h_start = (ts.start_pos - hist_len) % win_cap;
-        const int first_c = std::min(hist_len, win_cap - h_start);
-        SPARK_CUDA_CHECK(cudaMemcpyAsync(sw_lin, kc.window_kv.as<__nv_bfloat16>() + static_cast<size_t>(h_start) * cfg_.head_dim,
-                                         static_cast<size_t>(first_c) * row_b, cudaMemcpyDeviceToDevice, stream_));
-        if (hist_len > first_c) {
-            SPARK_CUDA_CHECK(cudaMemcpyAsync(sw_lin + static_cast<size_t>(first_c) * cfg_.head_dim, kc.window_kv.as<__nv_bfloat16>(),
-                                             static_cast<size_t>(hist_len - first_c) * row_b, cudaMemcpyDeviceToDevice, stream_));
-        }
-    }
-    SPARK_CUDA_CHECK(cudaMemcpyAsync(sw_lin + static_cast<size_t>(hist_len) * cfg_.head_dim,
-                                     kv_norm, static_cast<size_t>(seqlen) * row_b, cudaMemcpyDeviceToDevice, stream_));
-
-    // Write Trunk + Branch A into window_kv ring; save Branch B's kv_norm in case Branch B wins verification.
-    const int max_safe_a = std::max(win, win_cap - hist_len);
-    const int w_start_a = std::max(0, ts.len_a - max_safe_a);
-    const int w_cnt_a = ts.len_a - w_start_a;
-    const int w_slot_a = (ts.start_pos + w_start_a) % win_cap;
-    const int w_first_a = std::min(w_cnt_a, win_cap - w_slot_a);
-    SPARK_CUDA_CHECK(cudaMemcpyAsync(kc.window_kv.as<__nv_bfloat16>() + static_cast<size_t>(w_slot_a) * cfg_.head_dim,
-                                     kv_norm + static_cast<size_t>(w_start_a) * cfg_.head_dim,
-                                     static_cast<size_t>(w_first_a) * row_b, cudaMemcpyDeviceToDevice, stream_));
-    if (w_cnt_a > w_first_a) {
-        SPARK_CUDA_CHECK(cudaMemcpyAsync(kc.window_kv.as<__nv_bfloat16>(),
-                                         kv_norm + static_cast<size_t>(w_start_a + w_first_a) * cfg_.head_dim,
-                                         static_cast<size_t>(w_cnt_a - w_first_a) * row_b, cudaMemcpyDeviceToDevice, stream_));
-    }
-    const size_t save_kv_b = static_cast<size_t>(ts.len_b) * row_b;
-    if (ts.b_kv_norm[layer_id].requested_bytes() < save_kv_b) ts.b_kv_norm[layer_id].allocate(save_kv_b);
-    SPARK_CUDA_CHECK(cudaMemcpyAsync(ts.b_kv_norm[layer_id].data(),
-                                     kv_norm + static_cast<size_t>(ts.len_a) * cfg_.head_dim,
-                                     save_kv_b, cudaMemcpyDeviceToDevice, stream_));
+    stage_tree_sliding_window(kv_caches_[layer_id], ts.b_kv_norm[layer_id], ts.start_pos, ts.len_a, ts.len_b,
+                              kv_norm, sw_lin, seqlen, hist_len, win, window_ring_cap(), cfg_.head_dim, stream_);
 
     const int sw_len = hist_len + seqlen;
     const int sw_topk = std::min(hist_len + std::max(ts.len_a, 1 + ts.shared_p + ts.len_b), win);
     const uint8_t *comp_fp4_ptr = nullptr, *comp_sc_ptr = nullptr;
+    const uint8_t* cand_mask_ptr = nullptr;
+    int cand_blk_sz = 0;
+    size_t cand_row_b = 0;
     const float* idx_sc_ptr = nullptr;
     int total_comp_len = 0, comp_topk = 0, merge_mode = 2;
     int comp_a_end = 0, fork_g = 0;
@@ -292,21 +392,17 @@ void DeepSeekV41Model::run_tree_attention_kv_slice(int layer_id,
             const std::string ap = "layers." + std::to_string(layer_id) + ".attn.";
             const auto* idx_wqb = weights_->find(ap + "indexer.wq_b.weight");
             const auto* idx_wp = weights_->find(ap + "indexer.weights_proj.weight");
-            if (cfg_.is_index_source(layer_id) && idx_wqb && idx_wp && total_comp_len > cfg_.index_topk) {
-                const int n_idx_h = static_cast<int>(idx_wp->shape[0]);
-                auto* idx_q = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(seqlen) * n_idx_h * cfg_.index_head_dim);
-                auto* idx_w = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(seqlen) * n_idx_h);
-                auto* idx_sc = scratch_.alloc<float>(static_cast<size_t>(seqlen) * total_comp_len);
-                detail::project_indexer_qw(cfg_, *idx_wqb, *idx_wp, x_norm, qr_norm, cos_tbl, sin_tbl, pos_dev,
-                                           idx_q, idx_w, seqlen, n_idx_h, rope_len_, stream_);
-                const float hw_sc = 1.0f / (std::sqrt(static_cast<float>(cfg_.index_head_dim)) *
-                                            std::sqrt(static_cast<float>(cfg_.index_n_heads)));
-                kernels::launch_csa2_indexer_scores(idx_q, src_kc.index_k.as<__nv_bfloat16>(), idx_w, idx_sc,
-                                                    seqlen, total_comp_len, n_idx_h, cfg_.index_head_dim, hw_sc, stream_);
-                if (tp_attn_ && n_idx_h < cfg_.index_n_heads) {
-                    comm_->all_reduce_sum_f32(idx_sc, static_cast<size_t>(seqlen) * total_comp_len, stream_);
-                }
-                idx_sc_ptr = idx_sc;
+            const int cand_cap = (cfg_.candidate_block_size > 0 && cfg_.candidate_topk_blocks > 0)
+                                     ? (cfg_.candidate_block_size * cfg_.candidate_topk_blocks) : INT32_MAX;
+            const bool need_cand = (total_comp_len > cand_cap &&
+                                    cfg_.candidate_block_size > 0 && cfg_.candidate_topk_blocks > 0);
+            if (cfg_.is_index_source(layer_id) && idx_wqb && idx_wp && (total_comp_len > cfg_.index_topk || need_cand)) {
+                idx_sc_ptr = score_tree_indexer_candidates(
+                    cfg_, *idx_wqb, *idx_wp, src_kc, scratch_, *comm_, tp_attn_, layer_id,
+                    x_norm, qr_norm, cos_tbl, sin_tbl, pos_dev, seqlen, total_comp_len,
+                    ts.start_pos, ts.len_a, ts.len_b, ts.shared_p, ratio, rope_len_, need_cand,
+                    shared_cand_mask_dev_, shared_candidates_width_, shared_cand_seqlen_,
+                    cand_mask_ptr, cand_blk_sz, cand_row_b, stream_);
                 merge_mode = 0;
                 shared_topk_seqlen_ = seqlen; shared_topk_sw_k_ = sw_topk;
                 shared_topk_comp_k_ = comp_topk; shared_topk_sw_len_ = sw_len;
@@ -326,7 +422,8 @@ void DeepSeekV41Model::run_tree_attention_kv_slice(int layer_id,
     if (shared_topk_idxs_dev_.bytes() < need_topk_b) shared_topk_idxs_dev_.allocate(need_topk_b);
     kernels::launch_csa2_tree_2branch_topk_merge(
         idx_sc_ptr, shared_topk_idxs_dev_.as<int32_t>(), seqlen, ts.start_pos, ts.len_a, ts.shared_p,
-        win, sw_len, sw_topk, hist_len, total_comp_len, comp_a_end, fork_g, comp_topk, ratio, merge_mode, stream_);
+        win, sw_len, sw_topk, hist_len, total_comp_len, comp_a_end, fork_g, comp_topk, ratio, merge_mode, stream_,
+        cand_mask_ptr, cand_blk_sz, cand_row_b);
 
     const std::string pfx = "layers." + std::to_string(layer_id) + ".attn.";
     const auto* sink_t = weights_->find(pfx + "attn_sink");
@@ -384,11 +481,12 @@ void DeepSeekV41Model::commit_tree_branch_b_kv(int acc_b, bool capture_mh, size_
             SPARK_CUDA_CHECK(cudaMemcpyAsync(kc.comp_kv_scale.as<uint8_t>() + static_cast<size_t>(fork_g) * (cfg_.head_dim / 16),
                                              tmp_sc, sc_b, cudaMemcpyDeviceToDevice, stream_));
             if (kc.index_k.bytes() > 0) {
-                const size_t ik_b = static_cast<size_t>(keep_b_g) * cfg_.index_head_dim * sizeof(__nv_bfloat16);
+                const size_t ik_rb = detail::index_k_row_bytes(cfg_);
+                const size_t ik_b = static_cast<size_t>(keep_b_g) * ik_rb;
                 auto* tmp_ik = scratch_.alloc<uint8_t>(ik_b);
-                SPARK_CUDA_CHECK(cudaMemcpyAsync(tmp_ik, kc.index_k.as<__nv_bfloat16>() + static_cast<size_t>(src_g) * cfg_.index_head_dim,
+                SPARK_CUDA_CHECK(cudaMemcpyAsync(tmp_ik, kc.index_k.as<uint8_t>() + static_cast<size_t>(src_g) * ik_rb,
                                                  ik_b, cudaMemcpyDeviceToDevice, stream_));
-                SPARK_CUDA_CHECK(cudaMemcpyAsync(kc.index_k.as<__nv_bfloat16>() + static_cast<size_t>(fork_g) * cfg_.index_head_dim,
+                SPARK_CUDA_CHECK(cudaMemcpyAsync(kc.index_k.as<uint8_t>() + static_cast<size_t>(fork_g) * ik_rb,
                                                  tmp_ik, ik_b, cudaMemcpyDeviceToDevice, stream_));
             }
         }
@@ -423,16 +521,6 @@ bool DeepSeekV41Model::can_run_2branch_tree(int start_pos, int len_a, int len_b)
     if (len_a < 2 || len_b < 1 || total > kMaxBitExactSpecM || total > kMaxGraphM) return false;
     for (int r : cfg_.compress_ratios) {
         if (r != 0 && r != 1 && r != 2) return false;
-    }
-    if (cfg_.candidate_source_layer_id >= 0 &&
-        cfg_.candidate_block_size > 0 && cfg_.candidate_topk_blocks > 0) {
-        const int cand_cap = cfg_.candidate_block_size * cfg_.candidate_topk_blocks;
-        for (int l : cfg_.kv_source_layer_ids) {
-            if (l >= 0 && l < static_cast<int>(kv_caches_.size()) &&
-                kv_caches_[l].comp_len + total > cand_cap) {
-                return false;
-            }
-        }
     }
     (void)start_pos;
     return true;
@@ -521,7 +609,7 @@ bool DeepSeekV41Model::generate_verify_and_commit_tree_2branch(
     const int max_b_tail = std::min(static_cast<int>(branch_b.size()) - p, kMaxBitExactSpecM - len_a);
     if (!can_run_2branch_tree(ctx.cur_pos, len_a, max_b_tail)) return false;
 
-    const auto saved_hist = token_history_;
+    const size_t saved_hist_len = token_history_.size();
     const auto comp_ckpts = save_compressor_checkpoints();
 
     auto& ts = *tree_spec_;
@@ -558,7 +646,7 @@ bool DeepSeekV41Model::generate_verify_and_commit_tree_2branch(
     if (verify_cancelled) {
         ctx.cancelled_any = true;
         rollback_compressor_after_verify(comp_ckpts, ctx.cur_pos, 1);
-        token_history_ = saved_hist;
+        token_history_.resize(saved_hist_len);
         ctx.next_tok = cfg_.eos_token_id;
         out_stop_decode_loop = true;
         return true;
@@ -567,7 +655,7 @@ bool DeepSeekV41Model::generate_verify_and_commit_tree_2branch(
     const auto ev = detail::evaluate_tree_2branch_greedy(
         branch_a, ts.hist_b, ctx.greedy_ids, p, len_a,
         static_cast<int>(ctx.output.size()), ctx.eff_max_new, cfg_.eos_token_id);
-    token_history_ = saved_hist;
+    token_history_.resize(saved_hist_len);
     finalize_tree_2branch_commit(branch_a, branch_b_is_copy, comp_ckpts, ev.acc_a, ev.acc_b,
                                  ev.bonus_a, ev.bonus_b, params, on_token, should_stop,
                                  ctx, out_stop_decode_loop);

@@ -90,10 +90,10 @@ void DeepSeekV41Model::run_dspark_prefill_seed_batch_dev(const std::vector<SeedS
     for (int m = 0; m < cfg_.num_nextn_predict_layers; ++m) {
         const std::string ap = "mtp." + std::to_string(m) + ".attn.";
         kernels::launch_linear(mx_norm, weights_->get(ap + "wkv.weight"), kv_raw, total, cfg_.head_dim, D, false, stream_);
-        detail::launch_rmsnorm_tensor(kv_raw, weights_->get(ap + "kv_norm.weight"), kv_norm, total, cfg_.head_dim, cfg_.rms_norm_eps, stream_);
-        kernels::launch_apply_rope_tail(kv_norm, rope_cos_sw_.as<float>(), rope_sin_sw_.as<float>(),
-                                        pos_dev, total, 1, cfg_.head_dim, cfg_.qk_rope_head_dim, false, stream_, rope_len_);
-        kernels::launch_act_quant_fp8_inplace(kv_norm, total, cfg_.head_dim, stream_);
+        detail::launch_rmsnorm_rope_fp8_tensor(kv_raw, weights_->get(ap + "kv_norm.weight"),
+                                               rope_cos_sw_.as<float>(), rope_sin_sw_.as<float>(),
+                                               pos_dev, kv_norm, total, cfg_.head_dim, cfg_.qk_rope_head_dim,
+                                               cfg_.rms_norm_eps, true, stream_, rope_len_);
         for (const auto& it : items) {
             auto* dst = batch_slots_[it.slot_idx].mtp_window_kv[m].as<__nv_bfloat16>();
             const auto* src = kv_norm + static_cast<size_t>(it.off) * cfg_.head_dim;
@@ -216,30 +216,41 @@ void DeepSeekV41Model::dspark_batch_run_stage(int m,
                                     ws.dpos_dev, ws.M_d, n_local_heads_, cfg_.head_dim, cfg_.qk_rope_head_dim, false, stream_, rope_len_);
 
     kernels::launch_linear(ws.x_norm, weights_->get(ap + "wkv.weight"), dkv, ws.M_d, cfg_.head_dim, ws.D, false, stream_);
-    detail::launch_rmsnorm_tensor(dkv, weights_->get(ap + "kv_norm.weight"), dkvn, ws.M_d, cfg_.head_dim, cfg_.rms_norm_eps, stream_);
-    kernels::launch_apply_rope_tail(dkvn, rope_cos_sw_.as<float>(), rope_sin_sw_.as<float>(),
-                                    ws.dpos_dev, ws.M_d, 1, cfg_.head_dim, cfg_.qk_rope_head_dim, false, stream_, rope_len_);
-    kernels::launch_act_quant_fp8_inplace(dkvn, ws.M_d, cfg_.head_dim, stream_);
+    detail::launch_rmsnorm_rope_fp8_tensor(dkv, weights_->get(ap + "kv_norm.weight"),
+                                           rope_cos_sw_.as<float>(), rope_sin_sw_.as<float>(),
+                                           ws.dpos_dev, dkvn, ws.M_d, cfg_.head_dim, cfg_.qk_rope_head_dim,
+                                           cfg_.rms_norm_eps, true, stream_, rope_len_);
 
     const auto* sink_t = weights_->find(ap + "attn_sink");
     const float* sink_p = sink_t ? static_cast<const float*>(sink_t->data) : nullptr;
     const float inv_sq = 1.0f / std::sqrt(static_cast<float>(cfg_.head_dim));
+    const size_t need_direct_b = static_cast<size_t>(ws.win + ws.B) * cfg_.head_dim * sizeof(__nv_bfloat16);
     for (int si = 0; si < ws.C; ++si) {
-        SPARK_CUDA_CHECK(cudaMemcpyAsync(ws.kv_cat, batch_slots_[reqs[si].slot_idx].mtp_window_kv[m].data(),
-                                         static_cast<size_t>(ws.win) * cfg_.head_dim * 2, cudaMemcpyDeviceToDevice, stream_));
-        SPARK_CUDA_CHECK(cudaMemcpyAsync(ws.kv_cat + static_cast<size_t>(ws.win) * cfg_.head_dim,
-                                         dkvn + static_cast<size_t>(si * ws.B) * cfg_.head_dim,
-                                         static_cast<size_t>(ws.B) * cfg_.head_dim * 2, cudaMemcpyDeviceToDevice, stream_));
+        auto& mkv = batch_slots_[reqs[si].slot_idx].mtp_window_kv[m];
+        const __nv_bfloat16* kv_src = ws.kv_cat;
+        if (mkv.bytes() >= need_direct_b) {
+            SPARK_CUDA_CHECK(cudaMemcpyAsync(mkv.as<__nv_bfloat16>() + static_cast<size_t>(ws.win) * cfg_.head_dim,
+                                             dkvn + static_cast<size_t>(si * ws.B) * cfg_.head_dim,
+                                             static_cast<size_t>(ws.B) * cfg_.head_dim * sizeof(__nv_bfloat16),
+                                             cudaMemcpyDeviceToDevice, stream_));
+            kv_src = mkv.as<__nv_bfloat16>();
+        } else {
+            SPARK_CUDA_CHECK(cudaMemcpyAsync(ws.kv_cat, mkv.data(),
+                                             static_cast<size_t>(ws.win) * cfg_.head_dim * 2, cudaMemcpyDeviceToDevice, stream_));
+            SPARK_CUDA_CHECK(cudaMemcpyAsync(ws.kv_cat + static_cast<size_t>(ws.win) * cfg_.head_dim,
+                                             dkvn + static_cast<size_t>(si * ws.B) * cfg_.head_dim,
+                                             static_cast<size_t>(ws.B) * cfg_.head_dim * 2, cudaMemcpyDeviceToDevice, stream_));
+        }
         kernels::launch_csa2_sparse_attn(
             q + static_cast<size_t>(si * ws.B) * n_local_heads_ * cfg_.head_dim,
-            ws.kv_cat, nullptr, nullptr, sink_p, ws.d_idxs_dev + ws.idx_offs[si],
+            kv_src, nullptr, nullptr, sink_p, ws.d_idxs_dev + ws.idx_offs[si],
             ao + static_cast<size_t>(si * ws.B) * n_local_heads_ * cfg_.head_dim,
             ws.B, n_local_heads_, cfg_.head_dim, ws.win + ws.B, 0, ws.total_ks[si], inv_sq, stream_);
     }
 
-    kernels::launch_apply_rope_tail(ao, rope_cos_sw_.as<float>(), rope_sin_sw_.as<float>(),
-                                    ws.dpos_dev, ws.M_d, n_local_heads_, cfg_.head_dim, cfg_.qk_rope_head_dim, true, stream_, rope_len_);
-    kernels::launch_act_quant_fp8_inplace(ao, ws.M_d * n_local_heads_, cfg_.head_dim, stream_);
+    kernels::launch_rope_inv_fp8_inplace(ao, rope_cos_sw_.as<float>(), rope_sin_sw_.as<float>(),
+                                         ws.dpos_dev, ws.M_d, n_local_heads_, cfg_.head_dim, cfg_.qk_rope_head_dim,
+                                         true, stream_, rope_len_);
     const int gid = (n_local_heads_ * cfg_.head_dim) / n_local_groups_;
     auto* wom = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(ws.M_d) * n_local_groups_ * cfg_.o_lora_rank);
     kernels::launch_grouped_wo_a_tensor(ao, weights_->get(ap + "wo_a.weight"),
@@ -295,7 +306,7 @@ void DeepSeekV41Model::dspark_batch_autoreg_steps(const std::vector<DraftSlotReq
     std::vector<uint8_t> alive(ws.C, 0);
     const bool is_tp_moe = (!layer_moe_part_.empty() && layer_moe_part_[0].is_tp);
     std::vector<float> p_cum(ws.C, 1.0f), exp_toks(ws.C, 1.0f), step_ms(ws.C, is_tp_moe ? 26.0f : 34.0f);
-    const bool env_opt_stop = RuntimeConfig::global().optimal_stop;
+    const bool env_opt_stop = RuntimeConfig::optimal_stop_fast();
     const float dt_moe = is_tp_moe ? 4.3f : 6.8f;
     int max_b = 0;
     for (int si = 0; si < ws.C; ++si) {
@@ -304,7 +315,9 @@ void DeepSeekV41Model::dspark_batch_autoreg_steps(const std::vector<DraftSlotReq
         max_b = std::max(max_b, std::min(ws.B, reqs[si].max_draft));
     }
 
-    std::vector<float> h_clogits(ws.C, 0.0f);
+    auto* h_clogits_pin = reinterpret_cast<float*>(alloc_batch_host_staging(static_cast<size_t>(ws.C) * sizeof(float)));
+    auto* pid_pin = reinterpret_cast<int32_t*>(alloc_batch_host_staging(static_cast<size_t>(ws.C) * sizeof(int32_t)));
+    const bool use_repl_mk = (dspark_mk_emb_full_.bytes() >= static_cast<size_t>(cfg_.vocab_size) * std::max(1, mr) * sizeof(__nv_bfloat16));
     for (int i = 0; i < max_b; ++i) {
         bool any_alive = false;
         for (int si = 0; si < ws.C; ++si) if (alive[si]) any_alive = true;
@@ -313,10 +326,13 @@ void DeepSeekV41Model::dspark_batch_autoreg_steps(const std::vector<DraftSlotReq
         float* row_step = logits_local_.as<float>() + static_cast<size_t>(i * ws.C) * ws.local_v;
         bool has_mke = false;
         if (ws.mk_emb && ws.mk_head) {
-            SPARK_CUDA_CHECK(cudaMemcpyAsync(pid_dev, prev_ids.data(), static_cast<size_t>(ws.C) * 4, cudaMemcpyHostToDevice, stream_));
-            const bool ms = (ws.mk_emb->shape[0] < cfg_.vocab_size);
-            kernels::launch_parallel_embedding(pid_dev, static_cast<const __nv_bfloat16*>(ws.mk_emb->data),
-                                               mk_e_dev, ws.C, mr, ms ? ws.v_start : 0, ms ? ws.v_count : cfg_.vocab_size, stream_);
+            std::memcpy(pid_pin, prev_ids.data(), static_cast<size_t>(ws.C) * sizeof(int32_t));
+            SPARK_CUDA_CHECK(cudaMemcpyAsync(pid_dev, pid_pin, static_cast<size_t>(ws.C) * 4, cudaMemcpyHostToDevice, stream_));
+            const bool ms = !use_repl_mk && (ws.mk_emb->shape[0] < cfg_.vocab_size);
+            const auto* mk_ptr = use_repl_mk ? dspark_mk_emb_full_.as<__nv_bfloat16>()
+                                             : static_cast<const __nv_bfloat16*>(ws.mk_emb->data);
+            kernels::launch_parallel_embedding(pid_dev, mk_ptr, mk_e_dev, ws.C, mr,
+                                               ms ? ws.v_start : 0, ms ? ws.v_count : cfg_.vocab_size, stream_);
             if (ms && comm_->world_size() > 1) {
                 comm_->all_reduce_sum_bf16(reinterpret_cast<uint16_t*>(mk_e_dev), static_cast<size_t>(ws.C) * mr, stream_);
             }
@@ -336,17 +352,17 @@ void DeepSeekV41Model::dspark_batch_autoreg_steps(const std::vector<DraftSlotReq
                     static_cast<size_t>(mr) * 2, cudaMemcpyDeviceToDevice, stream_));
             }
             kernels::launch_linear_f32_out(cat_dev, *ws.conf_proj, c_out, ws.C, 1, ws.D + mr, false, stream_);
-            SPARK_CUDA_CHECK(cudaMemcpyAsync(h_clogits.data(), c_out, static_cast<size_t>(ws.C) * 4, cudaMemcpyDeviceToHost, stream_));
+            SPARK_CUDA_CHECK(cudaMemcpyAsync(h_clogits_pin, c_out, static_cast<size_t>(ws.C) * 4, cudaMemcpyDeviceToHost, stream_));
         }
         const auto toks = distributed_argmax_f32(row_step, ws.C, ws.local_v, ws.hs);
         if (has_conf && comm_->world_size() > 1) {
             std::vector<float> all_c(static_cast<size_t>(comm_->world_size()) * ws.C, 0.0f);
-            comm_->all_gather_bytes_host(h_clogits.data(), all_c.data(), static_cast<size_t>(ws.C) * sizeof(float));
-            std::memcpy(h_clogits.data(), all_c.data(), static_cast<size_t>(ws.C) * sizeof(float));
+            comm_->all_gather_bytes_host(h_clogits_pin, all_c.data(), static_cast<size_t>(ws.C) * sizeof(float));
+            std::memcpy(h_clogits_pin, all_c.data(), static_cast<size_t>(ws.C) * sizeof(float));
         }
         for (int si = 0; si < ws.C; ++si) {
             if (!alive[si]) continue;
-            const float conf_prob = has_conf ? (1.0f / (1.0f + std::exp(-h_clogits[si]))) : 1.0f;
+            const float conf_prob = has_conf ? (1.0f / (1.0f + std::exp(-h_clogits_pin[si]))) : 1.0f;
             out_confs[si].push_back(conf_prob);
             const bool use_opt = (reqs[si].conf_threshold < 0.0f) || env_opt_stop;
             if (use_opt) {
@@ -360,7 +376,9 @@ void DeepSeekV41Model::dspark_batch_autoreg_steps(const std::vector<DraftSlotReq
             }
             out_drafts[si].push_back(toks[si]);
             prev_ids[si] = toks[si];
-            if (static_cast<int>(out_drafts[si].size()) >= reqs[si].max_draft) alive[si] = 0;
+            if (toks[si] == cfg_.eos_token_id || static_cast<int>(out_drafts[si].size()) >= reqs[si].max_draft) {
+                alive[si] = 0;
+            }
         }
     }
 }
@@ -398,8 +416,16 @@ bool DeepSeekV41Model::run_dspark_draft_batch_dev(const std::vector<DraftSlotReq
     kernels::launch_hc_pre(ws.h_d, ws.pre_d, ws.x_col, ws.M_d, ws.D, ws.hc, stream_);
     detail::launch_rmsnorm_tensor(ws.x_col, weights_->get(last_p + "norm.weight"),
                                   ws.x_norm, ws.M_d, ws.D, cfg_.rms_norm_eps, stream_);
-    auto* x_norm_t = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(ws.M_d) * ws.D);
-    for (int i = 0; i < ws.B; ++i) {
+    int max_b = 0;
+    for (int si = 0; si < ws.C; ++si) max_b = std::max(max_b, std::min(ws.B, reqs[si].max_draft));
+    if (max_b <= 0) {
+        out_drafts.assign(ws.C, {});
+        out_confs.assign(ws.C, {});
+        return true;
+    }
+    const int head_rows = ws.C * max_b;
+    auto* x_norm_t = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(head_rows) * ws.D);
+    for (int i = 0; i < max_b; ++i) {
         for (int si = 0; si < ws.C; ++si) {
             SPARK_CUDA_CHECK(cudaMemcpyAsync(
                 x_norm_t + static_cast<size_t>(i * ws.C + si) * ws.D,
@@ -407,11 +433,11 @@ bool DeepSeekV41Model::run_dspark_draft_batch_dev(const std::vector<DraftSlotReq
                 static_cast<size_t>(ws.D) * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream_));
         }
     }
-    if (logits_local_.bytes() < static_cast<size_t>(ws.M_d) * ws.local_v * sizeof(float)) {
+    if (logits_local_.bytes() < static_cast<size_t>(head_rows) * ws.local_v * sizeof(float)) {
         invalidate_decode_graphs();
-        logits_local_.allocate(static_cast<size_t>(ws.M_d) * ws.local_v * sizeof(float));
+        logits_local_.allocate(static_cast<size_t>(head_rows) * ws.local_v * sizeof(float));
     }
-    kernels::launch_linear_f32_out(x_norm_t, head_w, logits_local_.as<float>(), ws.M_d, ws.local_v, ws.D, false, stream_);
+    kernels::launch_linear_f32_out(x_norm_t, head_w, logits_local_.as<float>(), head_rows, ws.local_v, ws.D, false, stream_);
 
     dspark_batch_autoreg_steps(reqs, ws, out_drafts, out_confs);
     return true;

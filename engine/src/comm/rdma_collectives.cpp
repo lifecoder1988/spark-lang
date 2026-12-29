@@ -597,7 +597,7 @@ void RdmaCommunicator::all_reduce_bf16_3node(uint16_t* buf, size_t count, size_t
 
 void RdmaCommunicator::all_reduce_sum_bf16(uint16_t* buf, size_t count, cudaStream_t stream) {
     if (count == 0) return;
-    drain_overlap_worker();
+    drain_overlap_worker(/*require_host_sync=*/!cluster_c2c_async_ok_);
     all_reduce_bf16_on_stream(buf, count, stream);
 }
 

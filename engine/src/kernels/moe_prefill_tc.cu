@@ -20,16 +20,24 @@ __global__ void moe_tc_count_and_tiles_kernel(
     int32_t* __restrict__ tile_m0,
     int32_t* __restrict__ tile_mc) {
     const int tid = threadIdx.x;
+    __shared__ int32_t s_cnt[1024];
+    const bool use_smem = (n_local_experts <= 1024);
     for (int e = tid; e < n_local_experts; e += 256) {
-        counts[e] = 0;
+        if (use_smem) s_cnt[e] = 0;
+        else counts[e] = 0;
         cursor[e] = 0;
     }
     __syncthreads();
     for (int s = tid; s < n_slots; s += 256) {
         int le = topk_indices[s] - exp_start;
         if (le >= 0 && le < n_local_experts) {
-            atomicAdd(&counts[le], 1);
+            if (use_smem) atomicAdd(&s_cnt[le], 1);
+            else atomicAdd(&counts[le], 1);
         }
+    }
+    __syncthreads();
+    if (use_smem) {
+        for (int e = tid; e < n_local_experts; e += 256) counts[e] = s_cnt[e];
     }
     __syncthreads();
     if (tid == 0) {
@@ -37,17 +45,18 @@ __global__ void moe_tc_count_and_tiles_kernel(
         int nt = 0;
         // 2-Pass Expert-Locality-Preserving LPT Schedule:
         //   Pass 1: Heavy experts (c > BM/2) with all tiles of expert `e` kept strictly contiguous
-        //           so multi-tile experts share 6.27 MiB weights in GB10's 24 MiB L2 cache!
+        //           and non-last tiles flagged with kTileKeepWInL2Flag so weights stay hot in 24 MiB L2!
         //   Pass 2: Short single-tile tail experts (1 <= c <= BM/2) back-filling SM wave slack!
         constexpr int kHalfBM = BM / 2;
         for (int e = 0; e < n_local_experts; ++e) {
             offsets[e] = total;
-            const int c = counts[e];
+            const int c = use_smem ? s_cnt[e] : counts[e];
             if (c > kHalfBM) {
                 for (int m0 = 0; m0 < c; m0 += BM) {
                     tile_e[nt] = e;
                     tile_m0[nt] = total + m0;
-                    tile_mc[nt] = (c - m0 < BM) ? (c - m0) : BM;
+                    const int mc = (c - m0 < BM) ? (c - m0) : BM;
+                    tile_mc[nt] = mc | ((m0 + BM < c) ? kTileKeepWInL2Flag : 0);
                     ++nt;
                 }
             }
@@ -55,7 +64,7 @@ __global__ void moe_tc_count_and_tiles_kernel(
         }
         offsets[n_local_experts] = total;
         for (int e = 0; e < n_local_experts; ++e) {
-            const int c = counts[e];
+            const int c = use_smem ? s_cnt[e] : counts[e];
             if (c > 0 && c <= kHalfBM) {
                 tile_e[nt] = e;
                 tile_m0[nt] = offsets[e];
@@ -354,7 +363,9 @@ __global__ void __launch_bounds__(256, MIN_BLOCKS) mxfp4_grouped_tc_w13_swiglu_k
 
     const int le = tile_e[tile_idx];
     const int m_start = tile_m0[tile_idx];
-    const int m_cnt = tile_mc[tile_idx];
+    const int raw_mc = tile_mc[tile_idx];
+    const int m_cnt = raw_mc & kTileCountMask;
+    const bool keep_w_l2 = (raw_mc & kTileKeepWInL2Flag) != 0;
     const int m_active_pad = (m_cnt + 15) & ~15;
     const ExpertWeightDesc ed = local_experts[le];
     const uint8_t* w1p = static_cast<const uint8_t*>(ed.w1_data);
@@ -397,11 +408,11 @@ __global__ void __launch_bounds__(256, MIN_BLOCKS) mxfp4_grouped_tc_w13_swiglu_k
 
     auto load_w13_vec = [&](int blk_idx, uint4& out1, uint4& out3) __attribute__((always_inline)) {
         if (w_aligned16) {
-            out1 = moe_ld_cs_u4(reinterpret_cast<const uint4*>(w1_row_b) + blk_idx);
-            out3 = moe_ld_cs_u4(reinterpret_cast<const uint4*>(w3_row_b) + blk_idx);
+            out1 = moe_ld_u4_l2_hint(reinterpret_cast<const uint4*>(w1_row_b) + blk_idx, keep_w_l2);
+            out3 = moe_ld_u4_l2_hint(reinterpret_cast<const uint4*>(w3_row_b) + blk_idx, keep_w_l2);
         } else {
-            out1 = moe_ld_cs_u4_safe(w1_row_b + static_cast<size_t>(blk_idx) * 16);
-            out3 = moe_ld_cs_u4_safe(w3_row_b + static_cast<size_t>(blk_idx) * 16);
+            out1 = moe_ld_u4_l2_hint_safe(w1_row_b + static_cast<size_t>(blk_idx) * 16, keep_w_l2);
+            out3 = moe_ld_u4_l2_hint_safe(w3_row_b + static_cast<size_t>(blk_idx) * 16, keep_w_l2);
         }
     };
 
@@ -607,7 +618,9 @@ __global__ void __launch_bounds__(256, MIN_BLOCKS) mxfp4_grouped_tc_w2_kernel(
 
     const int le = tile_e[tile_idx];
     const int m_start = tile_m0[tile_idx];
-    const int m_cnt = tile_mc[tile_idx];
+    const int raw_mc = tile_mc[tile_idx];
+    const int m_cnt = raw_mc & kTileCountMask;
+    const bool keep_w_l2 = (raw_mc & kTileKeepWInL2Flag) != 0;
     const int m_active_pad = (m_cnt + 15) & ~15;
     const ExpertWeightDesc ed = local_experts[le];
     const uint8_t* w2p = static_cast<const uint8_t*>(ed.w2_data);
@@ -661,8 +674,8 @@ __global__ void __launch_bounds__(256, MIN_BLOCKS) mxfp4_grouped_tc_w2_kernel(
     const bool w2_aligned16 = ((reinterpret_cast<uintptr_t>(w2p) & 15u) == 0u);
 
     auto load_w2_vec = [&](const uint8_t* row_b, int blk_idx) __attribute__((always_inline)) -> uint4 {
-        return w2_aligned16 ? moe_ld_cs_u4(reinterpret_cast<const uint4*>(row_b) + blk_idx)
-                            : moe_ld_cs_u4_safe(row_b + static_cast<size_t>(blk_idx) * 16);
+        return w2_aligned16 ? moe_ld_u4_l2_hint(reinterpret_cast<const uint4*>(row_b) + blk_idx, keep_w_l2)
+                            : moe_ld_u4_l2_hint_safe(row_b + static_cast<size_t>(blk_idx) * 16, keep_w_l2);
     };
 
     uint4 pf_w0 = make_uint4(0u, 0u, 0u, 0u), pf_w1 = make_uint4(0u, 0u, 0u, 0u);
@@ -852,7 +865,11 @@ bool launch_moe_prefill_mxfp4_tc(
     int M,
     cudaStream_t stream,
     const uint8_t* prequant_x_fp8,
-    const uint8_t* prequant_x_sc) {
+    const uint8_t* prequant_x_sc,
+    int n_total_experts,
+    __nv_bfloat16* out_bf16,
+    bool* out_wrote_bf16) {
+    if (out_wrote_bf16) *out_wrote_bf16 = false;
     if (M <= 0 || topk <= 0 || n_local_experts <= 0 || n_local_experts > 1024) return false;
     if (hidden_size <= 0 || inter_dim <= 0 || (hidden_size % 32) != 0 || (inter_dim % 32) != 0) return false;
     const bool has_pre = (prequant_x_fp8 != nullptr && prequant_x_sc != nullptr);
@@ -873,10 +890,12 @@ bool launch_moe_prefill_mxfp4_tc(
     if (detail::try_launch_moe_large_m_mxfp4_tc(
             x, local_experts, topk_indices, topk_weights, x2_fp8_buf, x2_sc_buf, y_acc_f32,
             exp_start, n_local_experts, topk, hidden_size, inter_dim, swiglu_limit, M, n_slots,
-            stream, prequant_x_fp8, prequant_x_sc)) {
+            stream, prequant_x_fp8, prequant_x_sc, n_total_experts, out_bf16)) {
+        if (out_wrote_bf16 && out_bf16 != nullptr) *out_wrote_bf16 = true;
         return true;
     }
-    const int avg_slots = (n_slots + n_local_experts - 1) / n_local_experts;
+    const int eff_total_exp = std::max(n_local_experts, n_total_experts);
+    const int avg_slots = (n_slots + eff_total_exp - 1) / eff_total_exp;
     const int bm_sel = (avg_slots > 48) ? 96 :
                        (avg_slots > 36) ? 64 :
                        (avg_slots > 20) ? 48 :

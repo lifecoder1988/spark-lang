@@ -48,6 +48,13 @@ public:
     // True when AllReduce uses non-blocking NVLink-C2C GPU-doorbell ring pipelining directly on `stream`.
     virtual bool has_c2c_pipelined_allreduce() const noexcept { return false; }
 
+    // True when small/decode AllReduces can be captured directly inside a CUDA Graph via relative C2C seqs.
+    virtual bool has_c2c_graph_capture() const noexcept { return false; }
+    virtual uint64_t begin_c2c_graph_capture(cudaStream_t stream) { (void)stream; return 0; }
+    virtual size_t end_c2c_graph_capture(uint64_t plan_id) { (void)plan_id; return 0; }
+    virtual void prepare_c2c_graph_replay(uint64_t plan_id, cudaStream_t stream) { (void)plan_id; (void)stream; }
+    virtual void destroy_c2c_graph_plan(uint64_t plan_id) noexcept { (void)plan_id; }
+
     // AllGather FP32 slices: sendbuf [local_count] -> recvbuf [world_size * local_count] (or variable counts).
     virtual void all_gather_f32(const float* sendbuf, float* recvbuf, size_t local_count, cudaStream_t stream) = 0;
 

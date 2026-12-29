@@ -55,6 +55,8 @@ static __device__ __forceinline__ void csa2_sparse_attn_splitk_body(
     float m_max = -INFINITY;
     float l_sum = 0.0f;
 
+    auto swz = [](int c) -> int { return c ^ ((c >> 4) & 31); };
+
     for (int t0 = t_beg; t0 < t_end; t0 += KV_TILE) {
         int tile_n = min(KV_TILE, t_end - t0);
 
@@ -69,8 +71,8 @@ static __device__ __forceinline__ void csa2_sparse_attn_splitk_body(
                     for (int e = 0; e < E_ITERS / 2; ++e) {
                         int idx2 = lane + e * 32;
                         float2 f2 = __bfloat1622float2(__ldg(kv2 + idx2));
-                        s_kv[warp_id][idx2 * 2]     = f2.x;
-                        s_kv[warp_id][idx2 * 2 + 1] = f2.y;
+                        s_kv[warp_id][swz(idx2 * 2)]     = f2.x;
+                        s_kv[warp_id][swz(idx2 * 2 + 1)] = f2.y;
                     }
                 } else if (comp_kv_fp4 && comp_kv_scale) {
                     int cidx = kv_idx - sw_len;
@@ -80,19 +82,19 @@ static __device__ __forceinline__ void csa2_sparse_attn_splitk_body(
                         if constexpr (HEAD_DIM == 512) {
                             float sc = fp8_e4m3_to_f32(__ldg(sc_row + lane));
                             uint64_t pack8 = __ldg(reinterpret_cast<const uint64_t*>(fp4_row) + lane);
-                            float* dst = &s_kv[warp_id][lane * 16];
+                            const int base_c = lane * 16;
                             #pragma unroll
                             for (int b = 0; b < 8; ++b) {
                                 uint8_t byte_v = static_cast<uint8_t>((pack8 >> (b * 8)) & 0xFFu);
                                 float2 wf = hw_e2m1x2_to_f32x2(byte_v);
-                                dst[2 * b]     = wf.x * sc;
-                                dst[2 * b + 1] = wf.y * sc;
+                                s_kv[warp_id][swz(base_c + 2 * b)]     = wf.x * sc;
+                                s_kv[warp_id][swz(base_c + 2 * b + 1)] = wf.y * sc;
                             }
                         } else {
                             for (int d = lane; d < HEAD_DIM; d += 32) {
                                 uint8_t pk = __ldg(fp4_row + (d >> 1));
                                 uint8_t nib = (d & 1) ? ((pk >> 4) & 0x0Fu) : (pk & 0x0Fu);
-                                s_kv[warp_id][d] = e2m1_nibble_to_f32(nib) * fp8_e4m3_to_f32(__ldg(sc_row + (d >> 4)));
+                                s_kv[warp_id][swz(d)] = e2m1_nibble_to_f32(nib) * fp8_e4m3_to_f32(__ldg(sc_row + (d >> 4)));
                             }
                         }
                     } else if (lane == 0) {
@@ -106,27 +108,48 @@ static __device__ __forceinline__ void csa2_sparse_attn_splitk_body(
         __syncthreads();
 
         if (h < n_heads) {
-            for (int r = 0; r < tile_n; ++r) {
-                if (!s_valid[r]) continue;
-                const float* kvr = s_kv[r];
-                float dot = 0.0f;
-                #pragma unroll
-                for (int e = 0; e < E_ITERS; ++e) {
-                    dot = fmaf(q_reg[e], kvr[lane + e * 32], dot);
+            float sc_tile[KV_TILE];
+            float tile_max = -INFINITY;
+            bool any_v = false;
+            #pragma unroll
+            for (int r = 0; r < KV_TILE; ++r) {
+                sc_tile[r] = -INFINITY;
+                if (r < tile_n && s_valid[r]) {
+                    const float* kvr = s_kv[r];
+                    float dot = 0.0f;
+                    #pragma unroll
+                    for (int e = 0; e < E_ITERS; ++e) {
+                        dot = fmaf(q_reg[e], kvr[swz(lane + e * 32)], dot);
+                    }
+                    #pragma unroll
+                    for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(0xffffffff, dot, off);
+                    const float sc = dot * softmax_scale;
+                    sc_tile[r] = sc;
+                    tile_max = fmaxf(tile_max, sc);
+                    any_v = true;
                 }
-                #pragma unroll
-                for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(0xffffffff, dot, off);
-
-                float sc = dot * softmax_scale;
-                float new_max = fmaxf(m_max, sc);
-                float alpha = (l_sum > 0.0f) ? ((m_max == new_max) ? 1.0f : __expf(m_max - new_max)) : 0.0f;
-                float p = (sc > -INFINITY) ? __expf(sc - new_max) : 0.0f;
-                l_sum = l_sum * alpha + p;
-                #pragma unroll
-                for (int e = 0; e < E_ITERS; ++e) {
-                    o_acc[e] = fmaf(p, kvr[lane + e * 32], o_acc[e] * alpha);
+            }
+            if (any_v) {
+                const float new_max = fmaxf(m_max, tile_max);
+                const float alpha = (l_sum > 0.0f) ? ((m_max == new_max) ? 1.0f : __expf(m_max - new_max)) : 0.0f;
+                if (alpha != 1.0f) {
+                    #pragma unroll
+                    for (int e = 0; e < E_ITERS; ++e) o_acc[e] *= alpha;
                 }
+                l_sum *= alpha;
                 m_max = new_max;
+                #pragma unroll
+                for (int r = 0; r < KV_TILE; ++r) {
+                    if (r < tile_n && sc_tile[r] > -INFINITY) {
+                        const float p = __expf(sc_tile[r] - new_max);
+                        l_sum += p;
+                        const float* kvr = s_kv[r];
+                        #pragma unroll
+                        for (int e = 0; e < E_ITERS; ++e) {
+                            o_acc[e] = fmaf(p, kvr[swz(lane + e * 32)], o_acc[e]);
+                        }
+                    }
+                }
             }
         }
         __syncthreads();
@@ -683,10 +706,11 @@ __global__ void csa2_batched_compressor_pool_r2_kernel(
 
 __global__ void csa2_batched_pack_scatter_kv_kernel(
     const __nv_bfloat16* __restrict__ kv_in,
-    const __nv_bfloat16* __restrict__ idx_k_in,
+    const void* __restrict__ idx_k_in,
     const BatchCompGroupScatterDesc* __restrict__ descs,
     int head_dim,
-    int index_head_dim) {
+    int index_head_dim,
+    bool idx_is_packed_mxf4) {
     const int g = blockIdx.x;
     const int tid = threadIdx.x;
     const BatchCompGroupScatterDesc desc = descs[g];
@@ -694,29 +718,23 @@ __global__ void csa2_batched_pack_scatter_kv_kernel(
     const __nv_bfloat16* row_in = kv_in + static_cast<size_t>(g) * head_dim;
 
     for (int b = tid; b < n_blks; b += blockDim.x) {
-        const __nv_bfloat16* src = row_in + b * 16;
-        float amax = 6.0f * (1.0f / 512.0f);
-        #pragma unroll
-        for (int i = 0; i < 16; ++i) {
-            amax = fmaxf(amax, fabsf(__bfloat162float(src[i])));
-        }
-        const uint8_t sc_raw = f32_to_fp8_e4m3(amax / 6.0f);
-        const float sc = fp8_e4m3_to_f32(sc_raw);
-        const float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
-        desc.dst_scale[b] = sc_raw;
-        uint8_t* dst = desc.dst_fp4 + b * 8;
-        #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const uint8_t lo = f32_to_e2m1_nibble(fminf(fmaxf(__bfloat162float(src[2 * i]) * inv, -6.0f), 6.0f));
-            const uint8_t hi = f32_to_e2m1_nibble(fminf(fmaxf(__bfloat162float(src[2 * i + 1]) * inv, -6.0f), 6.0f));
-            dst[i] = static_cast<uint8_t>(lo | (hi << 4));
-        }
+        csa2_pack_fp4_block16(row_in + b * 16, desc.dst_fp4 + b * 8, desc.dst_scale[b]);
     }
 
     if (idx_k_in && desc.dst_idx_k) {
-        const __nv_bfloat16* ik_src = idx_k_in + static_cast<size_t>(g) * index_head_dim;
-        for (int d = tid; d < index_head_dim; d += blockDim.x) {
-            desc.dst_idx_k[d] = ik_src[d];
+        if (idx_is_packed_mxf4) {
+            if (tid < 5) {
+                const uint4* src4 = reinterpret_cast<const uint4*>(
+                    static_cast<const uint8_t*>(idx_k_in) + static_cast<size_t>(g) * kIndexMxf4RowBytes);
+                uint4* dst4 = reinterpret_cast<uint4*>(desc.dst_idx_k);
+                dst4[tid] = src4[tid];
+            }
+        } else {
+            const __nv_bfloat16* ik_src = static_cast<const __nv_bfloat16*>(idx_k_in) + static_cast<size_t>(g) * index_head_dim;
+            __nv_bfloat16* ik_dst = static_cast<__nv_bfloat16*>(desc.dst_idx_k);
+            for (int d = tid; d < index_head_dim; d += blockDim.x) {
+                ik_dst[d] = ik_src[d];
+            }
         }
     }
 }
@@ -857,15 +875,16 @@ void launch_csa2_batched_compressor_pool_r2(
 
 void launch_csa2_batched_pack_scatter_kv(
     const __nv_bfloat16* kv_in,
-    const __nv_bfloat16* idx_k_in,
+    const void* idx_k_in,
     const BatchCompGroupScatterDesc* descs,
     int total_new_groups,
     int head_dim,
     int index_head_dim,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    bool idx_is_packed_mxf4) {
     if (total_new_groups <= 0 || head_dim < 16) return;
     csa2_batched_pack_scatter_kv_kernel<<<total_new_groups, 256, 0, stream>>>(
-        kv_in, idx_k_in, descs, head_dim, index_head_dim);
+        kv_in, idx_k_in, descs, head_dim, index_head_dim, idx_is_packed_mxf4);
     SPARK_KERNEL_CHECK();
 }
 

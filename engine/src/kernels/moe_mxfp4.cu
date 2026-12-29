@@ -127,11 +127,8 @@ __global__ void moe_grouped_w13_swiglu_mxfp4_kernel(
         warp_mxfp4_row_w13_grouped_exact<2>(x, toks, w1p, w1s, w3p, w3s, row_i, hidden_size, lane, gv, uv);
     } else if (cnt == 3) {
         warp_mxfp4_row_w13_grouped_exact<3>(x, toks, w1p, w1s, w3p, w3s, row_i, hidden_size, lane, gv, uv);
-    } else if (cnt == 4) {
-        warp_mxfp4_row_w13_grouped_exact<4>(x, toks, w1p, w1s, w3p, w3s, row_i, hidden_size, lane, gv, uv);
     } else {
-        warp_mxfp4_row_grouped<MAX_G, 32>(x, toks, cnt, w1p, w1s, row_i, hidden_size, lane, gv);
-        warp_mxfp4_row_grouped<MAX_G, 32>(x, toks, cnt, w3p, w3s, row_i, hidden_size, lane, uv);
+        warp_mxfp4_row_w13_grouped_exact<4>(x, toks, w1p, w1s, w3p, w3s, row_i, hidden_size, lane, gv, uv);
     }
 
     if (lane == 0) {
@@ -170,8 +167,9 @@ __global__ void moe_grouped_w2_reduce_mxfp4_kernel(
     if (g >= d_n_groups[0]) return;
 
     const int lane = threadIdx.x & 31;
-    const int row_in_blk = (STRIDE == 8) ? (threadIdx.x >> 3)
-                                         : ((STRIDE == 16) ? (threadIdx.x >> 4) : (threadIdx.x >> 5));
+    const int row_in_blk = (STRIDE == 4) ? (threadIdx.x >> 2)
+                         : ((STRIDE == 8) ? (threadIdx.x >> 3)
+                                          : ((STRIDE == 16) ? (threadIdx.x >> 4) : (threadIdx.x >> 5)));
     constexpr int ROWS_PER_BLK = 256 / STRIDE;
     const int row_d = blockIdx.x * ROWS_PER_BLK + row_in_blk;
     if (row_d >= hidden_size) return;
@@ -185,8 +183,9 @@ __global__ void moe_grouped_w2_reduce_mxfp4_kernel(
     float yv[MAX_G];
     warp_mxfp4_row_grouped<MAX_G, STRIDE>(inter_act, slots, cnt, static_cast<const uint8_t*>(ed.w2_data),
                                           static_cast<const uint8_t*>(ed.w2_scale), row_d, inter_dim, lane, yv);
-    const bool is_leader = (STRIDE == 8) ? ((lane & 7) == 0)
-                                         : ((STRIDE == 16) ? ((lane & 15) == 0) : (lane == 0));
+    const bool is_leader = (STRIDE == 4) ? ((lane & 3) == 0)
+                         : ((STRIDE == 8) ? ((lane & 7) == 0)
+                                          : ((STRIDE == 16) ? ((lane & 15) == 0) : (lane == 0)));
     if (is_leader) {
         for (int j = 0; j < cnt; ++j) {
             atomicAdd(&y_acc_f32[static_cast<size_t>(toks[j]) * hidden_size + row_d], yv[j]);
@@ -242,9 +241,9 @@ __global__ void moe_decode_w13_swiglu_mxfp4_kernel(
 }
 
 // 100%-Active-Lane, ZERO-Atomic, Deterministic + Shared-Expert-Fused MXFP4 w2 kernel for M=1 Decode (256 threads)!
-// Flattens all (active_local_expert, kb) pairs into one STRIDE-lane loop with 1-step register prefetch:
-//   - On TP=3 (6 experts x 24 k_blocks = 144 blocks): STRIDE=16 gives 144 / 16 = 9 EXACT full iterations (0% idle lanes!)
-//   - Zero atomicAdd contention, zero y_acc_f32 memset, optionally fuses shared_out_f32 & direct BF16 store!
+// Stages active expert pointers in __shared__ once per CTA (saving 32 regs/thread) + division-free stride stepping:
+//   - TP=3 (6 experts x 24 = 144 blocks): STRIDE=16 -> 9 exact iters (320 CTAs, 0% idle lanes)
+//   - TP=2 (6 experts x 36 = 216 blocks): STRIDE=8  -> 27 exact iters (160 CTAs, 0% idle lanes)
 template <int STRIDE>
 __global__ void moe_decode_w2_det_mxfp4_kernel(
     const __nv_bfloat16* __restrict__ inter_act,
@@ -258,28 +257,38 @@ __global__ void moe_decode_w2_det_mxfp4_kernel(
     int topk,
     int hidden_size,
     int inter_dim) {
-    const int lane = threadIdx.x & 31;
-    const int lane_in = (STRIDE == 16) ? (lane & 15) : lane;
-    constexpr int ROWS_PER_BLK = 256 / STRIDE;
-    const int row_in_blk = (STRIDE == 16) ? (threadIdx.x >> 4) : (threadIdx.x >> 5);
-    const int row_d = blockIdx.x * ROWS_PER_BLK + row_in_blk;
+    __shared__ const uint8_t* s_w2_data[16];
+    __shared__ const uint8_t* s_w2_scale[16];
+    __shared__ int32_t s_slot[16];
+    __shared__ int32_t s_n_active;
 
     pdl_wait_producer();
-    if (row_d < hidden_size) {
-        int active_local[16];
-        int active_slot[16];
-        int n_active = 0;
+    if (threadIdx.x == 0) {
+        int na = 0;
         for (int k = 0; k < topk; ++k) {
-            int raw_idx = topk_indices[k];
+            const int raw_idx = topk_indices[k];
             if (raw_idx < 0) continue;
-            int local_idx = raw_idx - exp_start;
+            const int local_idx = raw_idx - exp_start;
             if (local_idx >= 0 && local_idx < n_local_experts) {
-                active_local[n_active] = local_idx;
-                active_slot[n_active] = k;
-                ++n_active;
+                const ExpertWeightDesc& ed = local_experts[local_idx];
+                s_w2_data[na] = static_cast<const uint8_t*>(ed.w2_data);
+                s_w2_scale[na] = static_cast<const uint8_t*>(ed.w2_scale);
+                s_slot[na] = k;
+                ++na;
             }
         }
+        s_n_active = na;
+    }
+    __syncthreads();
 
+    const int lane = threadIdx.x & 31;
+    const int lane_in = (STRIDE == 8) ? (lane & 7) : ((STRIDE == 16) ? (lane & 15) : lane);
+    constexpr int ROWS_PER_BLK = 256 / STRIDE;
+    const int row_in_blk = (STRIDE == 8) ? (threadIdx.x >> 3) : ((STRIDE == 16) ? (threadIdx.x >> 4) : (threadIdx.x >> 5));
+    const int row_d = blockIdx.x * ROWS_PER_BLK + row_in_blk;
+
+    if (row_d < hidden_size) {
+        const int n_active = s_n_active;
         const int k_blocks = inter_dim >> 5;
         const int total_blks = n_active * k_blocks;
         const size_t w_row_off = static_cast<size_t>(row_d) * (inter_dim >> 1);
@@ -287,26 +296,26 @@ __global__ void moe_decode_w2_det_mxfp4_kernel(
 
         float acc = 0.0f;
         if (lane_in < total_blks) {
-            int a_i = lane_in / k_blocks;
-            int kb  = lane_in - a_i * k_blocks;
-            const ExpertWeightDesc* ed_p = &local_experts[active_local[a_i]];
-            uint4 pk = moe_ld_cs_u4(reinterpret_cast<const uint4*>(static_cast<const uint8_t*>(ed_p->w2_data) + w_row_off) + kb);
-            uint8_t sc_b = __ldg(static_cast<const uint8_t*>(ed_p->w2_scale) + s_row_off + kb);
-            int cur_slot = active_slot[a_i];
-            int cur_kb = kb;
+            int cur_a = lane_in / k_blocks;
+            int cur_kb = lane_in - cur_a * k_blocks;
+            uint4 pk = moe_ld_cs_u4(reinterpret_cast<const uint4*>(s_w2_data[cur_a] + w_row_off) + cur_kb);
+            uint8_t sc_b = __ldg(s_w2_scale[cur_a] + s_row_off + cur_kb);
+            int cur_slot = s_slot[cur_a];
             for (int idx = lane_in; idx < total_blks; idx += STRIDE) {
                 const int nidx = idx + STRIDE;
                 uint4 pk_n = make_uint4(0, 0, 0, 0);
                 uint8_t sc_n = 255u;
+                int nxt_a = cur_a;
+                int nxt_kb = cur_kb + STRIDE;
                 int nxt_slot = 0;
-                int nxt_kb = 0;
                 if (nidx < total_blks) {
-                    int na_i = nidx / k_blocks;
-                    nxt_kb = nidx - na_i * k_blocks;
-                    nxt_slot = active_slot[na_i];
-                    const ExpertWeightDesc& ned = local_experts[active_local[na_i]];
-                    pk_n = moe_ld_cs_u4(reinterpret_cast<const uint4*>(static_cast<const uint8_t*>(ned.w2_data) + w_row_off) + nxt_kb);
-                    sc_n = __ldg(static_cast<const uint8_t*>(ned.w2_scale) + s_row_off + nxt_kb);
+                    while (nxt_kb >= k_blocks) {
+                        nxt_kb -= k_blocks;
+                        ++nxt_a;
+                    }
+                    nxt_slot = s_slot[nxt_a];
+                    pk_n = moe_ld_cs_u4(reinterpret_cast<const uint4*>(s_w2_data[nxt_a] + w_row_off) + nxt_kb);
+                    sc_n = __ldg(s_w2_scale[nxt_a] + s_row_off + nxt_kb);
                 }
                 const uint4* xm8 = reinterpret_cast<const uint4*>(
                     inter_act + static_cast<size_t>(cur_slot) * inter_dim);
@@ -316,12 +325,14 @@ __global__ void moe_decode_w2_det_mxfp4_kernel(
                 acc += mxfp4_dot_block32(xv, pk, moe_ue8m0_decode(sc_b));
                 pk = pk_n;
                 sc_b = sc_n;
+                cur_a = nxt_a;
                 cur_slot = nxt_slot;
                 cur_kb = nxt_kb;
             }
         }
 
-        float sum = (STRIDE == 16) ? half_warp_sum(acc, lane) : moe_warp_sum(acc);
+        float sum = (STRIDE == 8) ? quarter_warp_sum(acc)
+                  : ((STRIDE == 16) ? half_warp_sum(acc, lane) : moe_warp_sum(acc));
         if (lane_in == 0) {
             if (shared_out_f32) sum += shared_out_f32[row_d];
             if (y_out_bf16) {
@@ -510,6 +521,11 @@ void launch_moe_decode_w2_reduce_mxfp4(
             launch_pdl(moe_decode_w2_det_mxfp4_kernel<16>, grid, dim3(256), 0, stream,
                 inter_act, local_experts, topk_indices, shared_out_f32, y_acc_f32, y_out_bf16,
                 exp_start, n_local_experts, topk, hidden_size, inter_dim);
+        } else if (((topk * k_blocks) % 8 == 0) && ((topk * k_blocks) % 32 != 0)) {
+            dim3 grid((hidden_size + 31) / 32, 1);
+            launch_pdl(moe_decode_w2_det_mxfp4_kernel<8>, grid, dim3(256), 0, stream,
+                inter_act, local_experts, topk_indices, shared_out_f32, y_acc_f32, y_out_bf16,
+                exp_start, n_local_experts, topk, hidden_size, inter_dim);
         } else {
             dim3 grid((hidden_size + 7) / 8, 1);
             launch_pdl(moe_decode_w2_det_mxfp4_kernel<32>, grid, dim3(256), 0, stream,
@@ -535,9 +551,15 @@ void launch_moe_decode_w2_reduce_mxfp4(
                 sc.d_group_toks, static_cast<float*>(nullptr), static_cast<size_t>(0));
         }
         const int k_blocks = inter_dim >> 5;
-        if (k_blocks <= 24 && (k_blocks % 8 == 0)) {
+        if (k_blocks <= 32 && (k_blocks % 8 == 0)) {
             dim3 grid((hidden_size + 31) / 32, n_slots);
             launch_pdl(moe_grouped_w2_reduce_mxfp4_kernel<MoeGroupScratch::MAX_G, 8>, grid, dim3(256), 0, stream,
+                inter_act, local_experts, sc.d_n_groups, sc.d_group_local_e,
+                sc.d_group_cnt, sc.d_group_slots,
+                sc.d_group_toks, y_acc_f32, hidden_size, inter_dim);
+        } else if (k_blocks <= 48 && (k_blocks % 4 == 0)) {
+            dim3 grid((hidden_size + 63) / 64, n_slots);
+            launch_pdl(moe_grouped_w2_reduce_mxfp4_kernel<MoeGroupScratch::MAX_G, 4>, grid, dim3(256), 0, stream,
                 inter_act, local_experts, sc.d_n_groups, sc.d_group_local_e,
                 sc.d_group_cnt, sc.d_group_slots,
                 sc.d_group_toks, y_acc_f32, hidden_size, inter_dim);

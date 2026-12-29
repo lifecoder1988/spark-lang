@@ -27,7 +27,7 @@ __global__ void exl3_dequant_to_mxfp8_32x32_kernel(
 
     __shared__ float s_lut[256];
     __shared__ uint32_t s_raw[4][N_WORDS + 2];
-    __shared__ float s_blk[32][32];
+    __shared__ float s_blk[32][33];  // +1 pad eliminates 16-way bank conflict!
     __shared__ float s_wmax[8];
     __shared__ float s_inv;
 
@@ -188,11 +188,12 @@ __global__ void moe_tc_prerot_quant_kernel(
     uint8_t* __restrict__ out_sc,
     int N,
     int K) {
+    pdl_wait_producer();
     const int k_blocks = K >> 5;
     const int row = blockIdx.x;
     const int kb = blockIdx.y * 64 + (threadIdx.x >> 2);
     const int c8 = threadIdx.x & 3;
-    if (row >= *d_total_rows || kb >= k_blocks) return;
+    if (row >= *d_total_rows || kb >= k_blocks) { pdl_trigger_next(); return; }
 
     const int tok = sorted_tok[row];
     const int le = sorted_e[row];
@@ -215,6 +216,7 @@ __global__ void moe_tc_prerot_quant_kernel(
         v, sv, k_off8, c8, mask4,
         out_fp8 + static_cast<size_t>(row) * K,
         out_sc + static_cast<size_t>(row) * k_blocks, kb);
+    pdl_trigger_next();
 }
 
 __global__ void moe_tc_swiglu_prerot_quant_kernel(
@@ -229,11 +231,12 @@ __global__ void moe_tc_swiglu_prerot_quant_kernel(
     int hidden_size,
     int inter_dim,
     float swiglu_limit) {
+    pdl_wait_producer();
     const int k_blocks = inter_dim >> 5;
     const int row = blockIdx.x;
     const int kb = blockIdx.y * 64 + (threadIdx.x >> 2);
     const int c8 = threadIdx.x & 3;
-    if (row >= *d_total_rows || kb >= k_blocks) return;
+    if (row >= *d_total_rows || kb >= k_blocks) { pdl_trigger_next(); return; }
 
     const int le = sorted_e[row];
     const ExpertWeightDesc& ed = local_experts[le];
@@ -266,6 +269,7 @@ __global__ void moe_tc_swiglu_prerot_quant_kernel(
         v, sv, k_off8, c8, mask4,
         out_fp8 + static_cast<size_t>(row) * inter_dim,
         out_sc + static_cast<size_t>(row) * k_blocks, kb);
+    pdl_trigger_next();
 }
 
 template <int RB_CONST>
@@ -370,12 +374,13 @@ static __device__ __forceinline__ void exl3_tc_load_x_stage(
     for (int r0 = 0; r0 < BM; r0 += 64) {
         const int lr = r0 + r_in;
         if (lr < BM) {
+            const int sw_c8 = (c8 * 8) ^ ((lr & 1) << 4);
             if (lr < m_cnt) {
                 const int gm = m_start + lr;
-                moe_cp_async8(&s_a[st][lr][c8 * 8], x_fp8 + static_cast<size_t>(gm) * K + k0 + c8 * 8);
+                moe_cp_async8(&s_a[st][lr][sw_c8], x_fp8 + static_cast<size_t>(gm) * K + k0 + c8 * 8);
                 if (c8 == 0) s_asc[st][lr] = __ldg(x_sc + static_cast<size_t>(gm) * k_blocks + ki);
             } else {
-                *reinterpret_cast<uint2*>(&s_a[st][lr][c8 * 8]) = make_uint2(0u, 0u);
+                *reinterpret_cast<uint2*>(&s_a[st][lr][sw_c8]) = make_uint2(0u, 0u);
                 if (c8 == 0) s_asc[st][lr] = 127u;
             }
         }
@@ -533,7 +538,7 @@ __global__ void exl3_grouped_fp8_tc_gemm_kernel(
 
     const int le = tile_e[tile_idx];
     const int m_start = tile_m0[tile_idx];
-    const int m_cnt = tile_mc[tile_idx];
+    const int m_cnt = tile_mc[tile_idx] & kTileCountMask;
     const ExpertWeightDesc ed = local_experts[le];
     const int eff_bpw = (ROW_BITS > 0) ? 0 : ((uniform_bpw_x100 > 0) ? uniform_bpw_x100 : static_cast<int>(ed.bpw_x100));
     const int row_bits = (ROW_BITS > 0) ? ROW_BITS : ((16 * eff_bpw) / 100);
@@ -633,10 +638,11 @@ __global__ void exl3_grouped_fp8_tc_gemm_kernel(
         for (int mi = 0; mi < RM; ++mi) {
             if (mi * 16 >= m_cnt) break;
             const int rm0 = mi * 16 + group;
-            const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&smem.main.s_a[cur][rm0][tid4 * 4]);
-            const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&smem.main.s_a[cur][rm0 + 8][tid4 * 4]);
-            const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&smem.main.s_a[cur][rm0][tid4 * 4 + 16]);
-            const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&smem.main.s_a[cur][rm0 + 8][tid4 * 4 + 16]);
+            const int sw_a = sw_b_rd;  // (group & 1) << 4 matches both rm0 and rm0 + 8!
+            const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&smem.main.s_a[cur][rm0][(tid4 * 4) ^ sw_a]);
+            const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&smem.main.s_a[cur][rm0 + 8][(tid4 * 4) ^ sw_a]);
+            const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&smem.main.s_a[cur][rm0][(tid4 * 4 + 16) ^ sw_a]);
+            const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&smem.main.s_a[cur][rm0 + 8][(tid4 * 4 + 16) ^ sw_a]);
             const uint32_t sfa = static_cast<uint32_t>(smem.main.s_asc[cur][mi * 16 + sf_row_off]);
             moe_mma_mxf8_m16n8k32(acc[mi][0][0], acc[mi][0][1], acc[mi][0][2], acc[mi][0][3], a0, a1, a2, a3, b00, b01, sfa, sfb);
             moe_mma_mxf8_m16n8k32(acc[mi][1][0], acc[mi][1][1], acc[mi][1][2], acc[mi][1][3], a0, a1, a2, a3, b10, b11, sfa, sfb);
@@ -681,20 +687,18 @@ static void dispatch_exl3_tc_prefill_impl(
     dim3 q13_grid(n_slots, ((hidden_size >> 5) + 63) / 64);
     const int32_t* d_tot_rows = sc.d_tc_offsets + n_local_experts;
     dim3 g13((inter_dim + 127) / 128, max_tiles);
-    moe_tc_prerot_quant_kernel<0><<<q13_grid, 256, 0, stream>>>(
-        x, local_experts, sc.d_tc_sorted_tok, sc.d_tc_sorted_e,
-        d_tot_rows, sc.d_tc_x_fp8, sc.d_tc_x_sc, inter_dim, hidden_size);
-    SPARK_KERNEL_CHECK();
+    launch_pdl(moe_tc_prerot_quant_kernel<0>, q13_grid, dim3(256), 0, stream,
+               x, local_experts, sc.d_tc_sorted_tok, sc.d_tc_sorted_e,
+               d_tot_rows, sc.d_tc_x_fp8, sc.d_tc_x_sc, inter_dim, hidden_size);
     launch_pdl(exl3_grouped_fp8_tc_gemm_kernel<ROW_BITS, BM, 0>, g13, dim3(256), 0, stream,
                sc.d_tc_x_fp8, sc.d_tc_x_sc,
                local_experts, sc.d_tc_num_tiles,
                sc.d_tc_tile_e, sc.d_tc_tile_m0,
                sc.d_tc_tile_mc, sc.d_tc_sorted_tok,
                static_cast<void*>(g_buf), inter_dim, hidden_size, uniform_bpw_x100);
-    moe_tc_prerot_quant_kernel<1><<<q13_grid, 256, 0, stream>>>(
-        x, local_experts, sc.d_tc_sorted_tok, sc.d_tc_sorted_e,
-        d_tot_rows, sc.d_tc_x_fp8, sc.d_tc_x_sc, inter_dim, hidden_size);
-    SPARK_KERNEL_CHECK();
+    launch_pdl(moe_tc_prerot_quant_kernel<1>, q13_grid, dim3(256), 0, stream,
+               x, local_experts, sc.d_tc_sorted_tok, sc.d_tc_sorted_e,
+               d_tot_rows, sc.d_tc_x_fp8, sc.d_tc_x_sc, inter_dim, hidden_size);
     launch_pdl(exl3_grouped_fp8_tc_gemm_kernel<ROW_BITS, BM, 1>, g13, dim3(256), 0, stream,
                sc.d_tc_x_fp8, sc.d_tc_x_sc,
                local_experts, sc.d_tc_num_tiles,
@@ -702,12 +706,11 @@ static void dispatch_exl3_tc_prefill_impl(
                sc.d_tc_tile_mc, sc.d_tc_sorted_tok,
                static_cast<void*>(u_buf), inter_dim, hidden_size, uniform_bpw_x100);
     dim3 q2_grid(n_slots, ((inter_dim >> 5) + 63) / 64);
-    moe_tc_swiglu_prerot_quant_kernel<<<q2_grid, 256, 0, stream>>>(
-        g_buf, u_buf, sc.d_tc_sorted_w, local_experts,
-        sc.d_tc_sorted_e, d_tot_rows,
-        sc.d_tc_x_fp8, sc.d_tc_x_sc,
-        hidden_size, inter_dim, swiglu_limit);
-    SPARK_KERNEL_CHECK();
+    launch_pdl(moe_tc_swiglu_prerot_quant_kernel, q2_grid, dim3(256), 0, stream,
+               g_buf, u_buf, sc.d_tc_sorted_w, local_experts,
+               sc.d_tc_sorted_e, d_tot_rows,
+               sc.d_tc_x_fp8, sc.d_tc_x_sc,
+               hidden_size, inter_dim, swiglu_limit);
     dim3 g2((hidden_size + 127) / 128, max_tiles);
     launch_pdl(exl3_grouped_fp8_tc_gemm_kernel<ROW_BITS, BM, 2>, g2, dim3(256), 0, stream,
                sc.d_tc_x_fp8, sc.d_tc_x_sc,
@@ -769,7 +772,8 @@ bool launch_moe_prefill_exl3_fp8_tc(
     float swiglu_limit,
     int M,
     int uniform_bpw_x100,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    int n_total_experts) {
     if (M <= 0 || topk <= 0 || n_local_experts <= 0 || n_local_experts > 1024) return false;
     if (hidden_size <= 0 || inter_dim <= 0 || (hidden_size % 32) != 0 || (inter_dim % 32) != 0) return false;
     if (!x || !local_experts || !topk_indices || !topk_weights || !g_buf || !u_buf || !y_acc_f32) return false;
@@ -783,16 +787,18 @@ bool launch_moe_prefill_exl3_fp8_tc(
     if (n_slots64 <= 0 || n_slots64 > INT_MAX) return false;
     if ((((hidden_size >> 5) + 63) / 64) > 65535 || (((inter_dim >> 5) + 63) / 64) > 65535) return false;
     const int n_slots = static_cast<int>(n_slots64);
-    const int bm_sel = (M > 2560) ? 80 : (M > 1280) ? 48 : (M > 640) ? 32 : 16;
+    const int eff_total_exp = std::max(n_local_experts, n_total_experts);
+    const int avg_slots = (n_slots + eff_total_exp - 1) / eff_total_exp;
+    const int bm_sel = (avg_slots > 40) ? 80 : (avg_slots > 20) ? 48 : (avg_slots > 10) ? 32 : 16;
     const int max_tiles = std::min(n_slots, n_local_experts + (n_slots - 1) / bm_sel);
     if (max_tiles > 65535) return false;
     auto run_rb = [&](auto rb_tag) {
         constexpr int RB = decltype(rb_tag)::value;
-        if (M > 2560) {
+        if (bm_sel == 80) {
             dispatch_exl3_tc_prefill_impl<RB, 80>(x, local_experts, topk_indices, topk_weights, g_buf, u_buf, act_buf, y_acc_f32, exp_start, n_local_experts, topk, hidden_size, inter_dim, swiglu_limit, n_slots, uniform_bpw_x100, stream);
-        } else if (M > 1280) {
+        } else if (bm_sel == 48) {
             dispatch_exl3_tc_prefill_impl<RB, 48>(x, local_experts, topk_indices, topk_weights, g_buf, u_buf, act_buf, y_acc_f32, exp_start, n_local_experts, topk, hidden_size, inter_dim, swiglu_limit, n_slots, uniform_bpw_x100, stream);
-        } else if (M > 640) {
+        } else if (bm_sel == 32) {
             dispatch_exl3_tc_prefill_impl<RB, 32>(x, local_experts, topk_indices, topk_weights, g_buf, u_buf, act_buf, y_acc_f32, exp_start, n_local_experts, topk, hidden_size, inter_dim, swiglu_limit, n_slots, uniform_bpw_x100, stream);
         } else {
             dispatch_exl3_tc_prefill_impl<RB, 16>(x, local_experts, topk_indices, topk_weights, g_buf, u_buf, act_buf, y_acc_f32, exp_start, n_local_experts, topk, hidden_size, inter_dim, swiglu_limit, n_slots, uniform_bpw_x100, stream);

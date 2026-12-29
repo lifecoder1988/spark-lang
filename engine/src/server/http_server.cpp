@@ -11,6 +11,7 @@
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -52,20 +53,53 @@ namespace {
 static constexpr size_t kMaxPendingSseChunks = 4096;
 static constexpr int kProbeConnHeadroom = 16;
 
+void format_sse_tokens(const std::deque<int32_t>& toks,
+                       const Tokenizer& tokenizer,
+                       int32_t eos_id,
+                       const std::string& req_id,
+                       int64_t created_ts,
+                       const std::string& model_name,
+                       bool is_completion,
+                       SseStreamState& sstate,
+                       std::deque<std::string>& out_chunks) {
+    for (int32_t tok : toks) {
+        if (tok == eos_id) continue;
+        std::string piece = decode_token_for_sse(tokenizer, tok, sstate.utf8_carry, is_completion);
+        if (piece.empty()) continue;
+        if (is_completion) {
+            out_chunks.push_back("data: " + http::build_sse_chunk_json(
+                req_id, created_ts, model_name, true, nullptr, &piece, nullptr) + "\n\n");
+        } else {
+            auto deltas = sstate.parser.feed(piece);
+            queue_sse_parser_deltas(req_id, created_ts, model_name, false, deltas, out_chunks);
+        }
+    }
+}
+
 void drain_live_sse_chunks(int client_fd,
+                           const std::string& req_id,
+                           int64_t created_ts,
+                           const std::string& model_name,
+                           bool is_completion,
+                           const Tokenizer& tokenizer,
+                           int32_t eos_id,
                            const std::shared_ptr<std::atomic<bool>>& client_disconnected,
                            SseStreamState& sstate) {
     for (;;) {
-        std::deque<std::string> local_q;
+        std::deque<int32_t> local_toks;
         bool done = false;
         {
             std::unique_lock<std::mutex> lk(sstate.mu);
             sstate.cv.wait_for(lk, std::chrono::seconds(10),
-                               [&]() { return !sstate.out_chunks.empty() || sstate.gen_done; });
-            local_q.swap(sstate.out_chunks);
+                               [&]() { return !sstate.pending_toks.empty() || sstate.gen_done; });
+            local_toks.swap(sstate.pending_toks);
             done = sstate.gen_done;
         }
-        if (local_q.empty() && !done) {
+        std::deque<std::string> local_q;
+        if (!local_toks.empty()) {
+            format_sse_tokens(local_toks, tokenizer, eos_id, req_id, created_ts, model_name,
+                              is_completion, sstate, local_q);
+        } else if (!done) {
             local_q.emplace_back(": ping\n\n");
         }
         bool send_ok = true;
@@ -79,7 +113,7 @@ void drain_live_sse_chunks(int client_fd,
             if (client_disconnected) client_disconnected->store(true, std::memory_order_relaxed);
             std::lock_guard<std::mutex> lk(sstate.mu);
             sstate.write_ok = false;
-            sstate.out_chunks.clear();
+            sstate.pending_toks.clear();
         }
         if (done) break;
     }
@@ -102,6 +136,11 @@ void send_final_sse_chunks(int client_fd,
     {
         std::lock_guard<std::mutex> lk(sstate.mu);
         const bool write_ok = sstate.write_ok;
+        if (write_ok && !sstate.pending_toks.empty()) {
+            format_sse_tokens(sstate.pending_toks, tokenizer, eos_id, req_id, created_ts, model_name,
+                              is_completion, sstate, final_chunks);
+            sstate.pending_toks.clear();
+        }
         if (write_ok && !sstate.streamed_any) {
             for (int32_t tok : out_ids) {
                 if (tok == eos_id) break;
@@ -149,52 +188,6 @@ void send_final_sse_chunks(int client_fd,
     for (const auto& c : final_chunks) {
         if (!http::send_all_str(client_fd, c)) break;
     }
-}
-
-int bind_and_listen_http_socket(const std::string& host,
-                                int port,
-                                void (*prev_sigint)(int),
-                                void (*prev_sigterm)(int),
-                                int& out_actual_port) {
-    struct addrinfo hints{};
-    hints.ai_family = AF_INET;
-    hints.ai_socktype = SOCK_STREAM;
-    if (host.empty()) hints.ai_flags = AI_PASSIVE;
-    struct addrinfo* res = nullptr;
-    std::string port_str = std::to_string(port);
-    int gai = ::getaddrinfo(host.empty() ? nullptr : host.c_str(), port_str.c_str(), &hints, &res);
-    if (gai != 0 || !res) {
-        std::signal(SIGINT, prev_sigint);
-        std::signal(SIGTERM, prev_sigterm);
-        throw std::runtime_error("Failed to resolve HTTP bind host '" + host + "': " + ::gai_strerror(gai));
-    }
-
-    int sfd = ::socket(res->ai_family, res->ai_socktype, res->ai_protocol);
-    if (sfd < 0) {
-        ::freeaddrinfo(res);
-        std::signal(SIGINT, prev_sigint);
-        std::signal(SIGTERM, prev_sigterm);
-        throw std::runtime_error("HTTP socket() failed");
-    }
-    int one = 1;
-    setsockopt(sfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-
-    if (::bind(sfd, res->ai_addr, res->ai_addrlen) != 0 || ::listen(sfd, 64) != 0) {
-        ::freeaddrinfo(res);
-        ::close(sfd);
-        std::signal(SIGINT, prev_sigint);
-        std::signal(SIGTERM, prev_sigterm);
-        throw std::runtime_error("HTTP bind/listen failed on " + host + ":" + std::to_string(port));
-    }
-    ::freeaddrinfo(res);
-
-    sockaddr_in bound_addr{};
-    socklen_t blen = sizeof(bound_addr);
-    out_actual_port = port;
-    if (::getsockname(sfd, reinterpret_cast<sockaddr*>(&bound_addr), &blen) == 0) {
-        out_actual_port = ntohs(bound_addr.sin_port);
-    }
-    return sfd;
 }
 
 }  // namespace
@@ -308,23 +301,14 @@ void OpenAIServer::dispatch_inference_and_respond(int client_fd, const std::shar
         const bool stream_think = (!pr->is_completion && pr->thinking && tokenizer_.token_id("</think>") >= 0);
         sstate = std::make_shared<SseStreamState>(stream_think, pr->has_tools);
         auto disc = pr->client_disconnected;
-        pr->on_token = [sstate, disc, eos_id, this,
-                        req_id = pr->request_id, created_ts = pr->created_ts, is_comp = pr->is_completion](int32_t tok) {
+        pr->on_token = [sstate, disc](int32_t tok) {
             std::lock_guard<std::mutex> lk(sstate->mu);
             sstate->streamed_any = true;
-            if (!sstate->write_ok || tok == eos_id) return;
-            std::string piece = decode_token_for_sse(tokenizer_, tok, sstate->utf8_carry, is_comp);
-            if (piece.empty()) return;
-            if (is_comp) {
-                sstate->out_chunks.push_back("data: " + http::build_sse_chunk_json(
-                    req_id, created_ts, served_model_name_, true, nullptr, &piece, nullptr) + "\n\n");
-            } else {
-                auto deltas = sstate->parser.feed(piece);
-                queue_sse_parser_deltas(req_id, created_ts, served_model_name_, false, deltas, sstate->out_chunks);
-            }
-            if (sstate->out_chunks.size() > kMaxPendingSseChunks) {
+            if (!sstate->write_ok) return;
+            sstate->pending_toks.push_back(tok);
+            if (sstate->pending_toks.size() > kMaxPendingSseChunks) {
                 sstate->write_ok = false;
-                sstate->out_chunks.clear();
+                sstate->pending_toks.clear();
                 if (disc) disc->store(true, std::memory_order_relaxed);
             }
             sstate->cv.notify_one();
@@ -342,7 +326,8 @@ void OpenAIServer::dispatch_inference_and_respond(int client_fd, const std::shar
     }
 
     if (pr->stream && sstate) {
-        drain_live_sse_chunks(client_fd, pr->client_disconnected, *sstate);
+        drain_live_sse_chunks(client_fd, pr->request_id, pr->created_ts, served_model_name_,
+                              pr->is_completion, tokenizer_, eos_id, pr->client_disconnected, *sstate);
     }
 
     PendingResult res;
@@ -394,6 +379,10 @@ void OpenAIServer::run_accept_loop(int sfd) {
         if (pr <= 0) continue;
         int cfd = ::accept(sfd, nullptr, nullptr);
         if (cfd < 0) continue;
+        {
+            int nodelay = 1;
+            setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+        }
         if (active_conns_.fetch_add(1) >= max_concurrent_conns_ + kProbeConnHeadroom) {
             active_conns_.fetch_sub(1);
             metrics_http_errors_.fetch_add(1, std::memory_order_relaxed);
@@ -406,7 +395,7 @@ void OpenAIServer::run_accept_loop(int sfd) {
         }
         {
             std::lock_guard<std::mutex> clk(conns_mu_);
-            active_client_fds_.push_back(cfd);
+            active_client_fds_.insert(cfd);
         }
         try {
             std::thread([this, cfd]() {
@@ -415,8 +404,7 @@ void OpenAIServer::run_accept_loop(int sfd) {
                     int fd;
                     ~ConnGuard() {
                         std::lock_guard<std::mutex> clk(self->conns_mu_);
-                        auto it = std::find(self->active_client_fds_.begin(), self->active_client_fds_.end(), fd);
-                        if (it != self->active_client_fds_.end()) self->active_client_fds_.erase(it);
+                        self->active_client_fds_.erase(fd);
                         ::close(fd);
                         if (self->active_conns_.fetch_sub(1) == 1) {
                             self->conns_cv_.notify_all();
@@ -437,8 +425,7 @@ void OpenAIServer::run_accept_loop(int sfd) {
             http::send_openai_error(cfd, "503 Service Unavailable", "Failed to spawn worker thread", "server_error");
             {
                 std::lock_guard<std::mutex> clk(conns_mu_);
-                auto it = std::find(active_client_fds_.begin(), active_client_fds_.end(), cfd);
-                if (it != active_client_fds_.end()) active_client_fds_.erase(it);
+                active_client_fds_.erase(cfd);
                 ::close(cfd);
                 if (active_conns_.fetch_sub(1) == 1) {
                     conns_cv_.notify_all();
@@ -526,12 +513,13 @@ void OpenAIServer::execute_single_request(const std::shared_ptr<PendingChatReq>&
             }
         };
     }
-    auto should_stop = [disc = r->client_disconnected, cfd = r->client_fd, &cb_err, this]() noexcept -> bool {
+    uint32_t stop_poll_cnt = 0;
+    auto should_stop = [disc = r->client_disconnected, cfd = r->client_fd, &cb_err, &stop_poll_cnt, this]() noexcept -> bool {
         if (cb_err != nullptr || stop_requested_.load(std::memory_order_relaxed) || is_signal_stop()) {
             return true;
         }
         if (disc && disc->load(std::memory_order_relaxed)) return true;
-        if (poll_socket_disconnected(cfd)) {
+        if ((stop_poll_cnt++ & 7u) == 0u && poll_socket_disconnected(cfd)) {
             if (disc) disc->store(true, std::memory_order_relaxed);
             return true;
         }
@@ -550,22 +538,16 @@ void OpenAIServer::execute_single_request(const std::shared_ptr<PendingChatReq>&
 }
 
 void OpenAIServer::execute_batch_requests(std::vector<std::shared_ptr<PendingChatReq>>& batch) {
+    const bool enable_cont_admit = (max_batch_ > 1);
+    const float base_topp = batch.front()->params.expert_topp;
     std::vector<BatchRequest> breqs;
     breqs.reserve(batch.size());
-    if (comm_ && comm_->world_size() > 1) {
-        CtrlHeader bhdr{};
-        bhdr.magic = kSparkBatchMagic;
-        bhdr.count = static_cast<int32_t>(batch.size());
-        bhdr.max_new_or_batch = max_batch_;
-        comm_->broadcast_ctrl_bytes_host(&bhdr, sizeof(bhdr), 0);
-        for (auto& r : batch) {
-            CtrlHeader rh = pack_req_hdr(r->prompt_ids, r->params);
-            comm_->broadcast_ctrl_bytes_host(&rh, sizeof(rh), 0);
-            comm_->broadcast_ctrl_bytes_host(r->prompt_ids.data(), r->prompt_ids.size() * sizeof(int32_t), 0);
-        }
-    }
     for (auto& r : batch) breqs.push_back(BatchRequest{r->prompt_ids, r->params});
+    if (comm_ && comm_->world_size() > 1) {
+        broadcast_batch_requests(*comm_, kSparkBatchMagic, breqs, max_batch_, enable_cont_admit ? 1u : 0u);
+    }
     std::vector<std::exception_ptr> slot_errs(batch.size(), nullptr);
+    std::vector<uint8_t> slot_completed(batch.size(), 0);
     auto on_slot_token = [&batch, &slot_errs](int idx, int32_t tok) noexcept {
         if (idx < 0 || static_cast<size_t>(idx) >= batch.size()) return;
         const size_t u = static_cast<size_t>(idx);
@@ -586,14 +568,62 @@ void OpenAIServer::execute_batch_requests(std::vector<std::shared_ptr<PendingCha
         if (slot_errs[u] != nullptr) return true;
         return is_req_abandoned(batch[u]);
     };
-    auto results = model_.generate_batch(breqs, max_batch_, nullptr, on_slot_token, should_stop_slot);
-    for (size_t i = 0; i < batch.size(); ++i) {
-        if (slot_errs[i]) {
-            try { batch[i]->promise.set_exception(slot_errs[i]); } catch (...) {}
+    auto on_slot_done = [&batch, &slot_errs, &slot_completed](int idx, const BatchResult& res) {
+        if (idx < 0 || static_cast<size_t>(idx) >= batch.size()) return;
+        const size_t u = static_cast<size_t>(idx);
+        if (slot_completed[u]) return;
+        slot_completed[u] = 1;
+        if (slot_errs[u]) {
+            try { batch[u]->promise.set_exception(slot_errs[u]); } catch (...) {}
         } else {
-            batch[i]->promise.set_value(PendingResult{std::move(results[i].output_tokens), results[i].stats});
+            try { batch[u]->promise.set_value(PendingResult{res.output_tokens, res.stats}); } catch (...) {}
         }
-        if (batch[i]->on_done) batch[i]->on_done();
+        if (batch[u]->on_done) batch[u]->on_done();
+    };
+    std::function<int(int, std::vector<BatchRequest>&)> poll_admit;
+    if (enable_cont_admit) {
+        poll_admit = [this, &batch, &slot_errs, &slot_completed, base_topp](int max_new, std::vector<BatchRequest>& out) -> int {
+            std::vector<std::shared_ptr<PendingChatReq>> admitted;
+            std::vector<std::shared_ptr<PendingChatReq>> abandoned;
+            if (!stop_requested_.load(std::memory_order_relaxed) && !is_signal_stop() && max_new > 0) {
+                std::lock_guard<std::mutex> lk(queue_mu_);
+                while (!pending_.empty() && static_cast<int>(admitted.size()) < max_new) {
+                    auto& f = pending_.front();
+                    if (is_req_abandoned(f)) {
+                        abandoned.push_back(std::move(f));
+                        pending_.pop_front();
+                        continue;
+                    }
+                    if (f->constrained != nullptr || !f->images.empty() ||
+                        std::fabs(f->params.expert_topp - base_topp) > 1e-6f) {
+                        break;
+                    }
+                    admitted.push_back(std::move(f));
+                    pending_.pop_front();
+                }
+            }
+            for (auto& ar : abandoned) {
+                try { ar->promise.set_value(PendingResult{}); } catch (...) {}
+                if (ar->on_done) ar->on_done();
+            }
+            std::vector<BatchRequest> new_breqs;
+            new_breqs.reserve(admitted.size());
+            for (auto& r : admitted) new_breqs.push_back(BatchRequest{r->prompt_ids, r->params});
+            if (comm_ && comm_->world_size() > 1) {
+                broadcast_batch_requests(*comm_, kSparkAdmitMagic, new_breqs);
+            }
+            for (size_t i = 0; i < admitted.size(); ++i) {
+                out.push_back(std::move(new_breqs[i]));
+                batch.push_back(std::move(admitted[i]));
+                slot_errs.push_back(nullptr);
+                slot_completed.push_back(0);
+            }
+            return static_cast<int>(admitted.size());
+        };
+    }
+    auto results = model_.generate_batch(breqs, max_batch_, nullptr, on_slot_token, should_stop_slot, on_slot_done, poll_admit);
+    for (size_t i = 0; i < batch.size(); ++i) {
+        if (!slot_completed[i]) on_slot_done(static_cast<int>(i), results[i]);
     }
 }
 
@@ -706,7 +736,10 @@ void OpenAIServer::serve(const std::string& host, int port) {
 
         last_keepalive = std::chrono::steady_clock::now();
         try {
-            if (batch.size() == 1) execute_single_request(batch[0]);
+            const bool force_solo = (batch.size() == 1) &&
+                (max_batch_ <= 1 || batch[0]->constrained != nullptr || !batch[0]->images.empty() ||
+                 batch[0]->params.enable_tree_dspark || RuntimeConfig::global().tree_dspark);
+            if (force_solo) execute_single_request(batch[0]);
             else execute_batch_requests(batch);
         } catch (const std::exception& e) {
             auto eptr = std::current_exception();

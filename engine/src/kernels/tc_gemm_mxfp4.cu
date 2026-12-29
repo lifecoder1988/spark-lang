@@ -474,9 +474,109 @@ void launch_tc_batched_gemm_impl(const __nv_bfloat16* x, const void* w, const ui
     }
 }
 
+// High-bandwidth 128-bit batched MXFP4 GEMV for M=2..8 decode/verify (reads packed weight ONCE across M tokens!).
+template <typename OutT, int M_TILE, bool EXACT_M = false>
+__global__ void __launch_bounds__(256, 2) mxfp4_batched_gemv_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const uint8_t* __restrict__ w_packed,
+    const uint8_t* __restrict__ w_scale,
+    OutT* __restrict__ y,
+    int M, int N, int K,
+    bool accumulate) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane    = threadIdx.x & 31;
+    const int row_n   = blockIdx.x * 8 + warp_id;
+    const int m_base  = blockIdx.y * M_TILE;
+    if (row_n >= N || m_base >= M) return;
+    const int m_cnt = EXACT_M ? M_TILE : min(M_TILE, M - m_base);
+    const int k_blocks = K >> 5;
+    const uint4* w_ptr = reinterpret_cast<const uint4*>(w_packed + static_cast<size_t>(row_n) * (K >> 1));
+    const uint8_t* srow = w_scale + static_cast<size_t>(row_n) * k_blocks;
+    const uint4* x_base = reinterpret_cast<const uint4*>(x + static_cast<size_t>(m_base) * K);
+    const size_t x_m_stride = static_cast<size_t>(K) >> 3;
+
+    float acc[M_TILE];
+    #pragma unroll
+    for (int m = 0; m < M_TILE; ++m) acc[m] = 0.0f;
+
+    pdl_wait_producer();
+    if (lane < k_blocks) {
+        uint4 pk = qg_ld_cs_u4(w_ptr + lane);
+        uint8_t sc_b = __ldg(srow + lane);
+        for (int kb = lane; kb < k_blocks; kb += 32) {
+            const int nkb = kb + 32;
+            uint4 pk_n = make_uint4(0u, 0u, 0u, 0u);
+            uint8_t sc_n = 255u;
+            if (nkb < k_blocks) {
+                pk_n = qg_ld_cs_u4(w_ptr + nkb);
+                sc_n = __ldg(srow + nkb);
+            }
+            const float sc = ue8m0_decode(sc_b);
+            const uint8_t* pb = reinterpret_cast<const uint8_t*>(&pk);
+            float b_acc[M_TILE];
+            #pragma unroll
+            for (int m = 0; m < M_TILE; ++m) b_acc[m] = 0.0f;
+            #pragma unroll
+            for (int g = 0; g < 4; ++g) {
+                const float2 wf0 = hw_e2m1x2_to_f32x2(pb[g * 4 + 0]);
+                const float2 wf1 = hw_e2m1x2_to_f32x2(pb[g * 4 + 1]);
+                const float2 wf2 = hw_e2m1x2_to_f32x2(pb[g * 4 + 2]);
+                const float2 wf3 = hw_e2m1x2_to_f32x2(pb[g * 4 + 3]);
+                #pragma unroll
+                for (int m = 0; m < M_TILE; ++m) {
+                    if (EXACT_M || m < m_cnt) {
+                        const uint4 xv = __ldg(x_base + static_cast<size_t>(m) * x_m_stride + kb * 4 + g);
+                        const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
+                        const float2 xf0 = __bfloat1622float2(x2[0]);
+                        const float2 xf1 = __bfloat1622float2(x2[1]);
+                        const float2 xf2 = __bfloat1622float2(x2[2]);
+                        const float2 xf3 = __bfloat1622float2(x2[3]);
+                        float s = b_acc[m];
+                        s = fmaf(xf0.x, wf0.x, s); s = fmaf(xf0.y, wf0.y, s);
+                        s = fmaf(xf1.x, wf1.x, s); s = fmaf(xf1.y, wf1.y, s);
+                        s = fmaf(xf2.x, wf2.x, s); s = fmaf(xf2.y, wf2.y, s);
+                        s = fmaf(xf3.x, wf3.x, s); s = fmaf(xf3.y, wf3.y, s);
+                        b_acc[m] = s;
+                    }
+                }
+            }
+            #pragma unroll
+            for (int m = 0; m < M_TILE; ++m) acc[m] = fmaf(b_acc[m], sc, acc[m]);
+            pk = pk_n;
+            sc_b = sc_n;
+        }
+    }
+    #pragma unroll
+    for (int m = 0; m < M_TILE; ++m) {
+        if (EXACT_M || m < m_cnt) {
+            const float v = warp_sum(acc[m]);
+            if (lane == 0) gemm_store_idx(y, static_cast<size_t>(m_base + m) * N + row_n, v, accumulate);
+        }
+    }
+    pdl_trigger_next();
+}
+
 template <typename OutT>
 void launch_mxfp4_gemv_impl(const __nv_bfloat16* x, const uint8_t* w_packed, const uint8_t* w_scale,
                             OutT* y, int M, int N, int K, bool accumulate, cudaStream_t stream) {
+    const bool aligned16 = ((reinterpret_cast<uintptr_t>(x) & 15u) == 0u) &&
+                           ((reinterpret_cast<uintptr_t>(w_packed) & 15u) == 0u);
+    if (aligned16 && M >= 2 && M <= 8 && (K % 32 == 0)) {
+        auto run_b = [&](auto m_tag) {
+            constexpr int MT = decltype(m_tag)::value;
+            dim3 grid((N + 7) / 8, 1);
+            launch_pdl(mxfp4_batched_gemv_kernel<OutT, MT, true>, grid, dim3(256), 0, stream,
+                       x, w_packed, w_scale, y, M, N, K, accumulate);
+        };
+        if (M == 2) run_b(std::integral_constant<int, 2>{});
+        else if (M == 3) run_b(std::integral_constant<int, 3>{});
+        else if (M == 4) run_b(std::integral_constant<int, 4>{});
+        else if (M == 5) run_b(std::integral_constant<int, 5>{});
+        else if (M == 6) run_b(std::integral_constant<int, 6>{});
+        else if (M == 7) run_b(std::integral_constant<int, 7>{});
+        else run_b(std::integral_constant<int, 8>{});
+        return;
+    }
     for (int m0 = 0; m0 < M; m0 += 65535) {
         int cm = std::min(M - m0, 65535);
         const __nv_bfloat16* xc = x + static_cast<size_t>(m0) * K;

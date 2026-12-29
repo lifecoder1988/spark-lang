@@ -32,6 +32,13 @@ namespace detail {
 
 static __device__ __forceinline__ uint4 qg_ld_cs_u4(const uint4* p) { return ld_cs_u4(p); }
 
+static __device__ __forceinline__ float4 qg_ld_cs_f4(const float4* p) {
+    float4 v;
+    asm volatile("ld.global.cs.v4.f32 {%0,%1,%2,%3}, [%4];"
+                 : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w) : "l"(p));
+    return v;
+}
+
 // Blackwell sm_121a single-cycle hardware PTX FP8 E4M3x2 -> FP32x2 decode (200+ GB/s, zero LUT!)
 static __device__ __forceinline__ float2 hw_e4m3x2_to_f32x2(uint16_t raw2) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
@@ -275,6 +282,13 @@ bool try_launch_mxfp8_128x128x64_ldm_bf16(const uint8_t* act_fp8, const uint8_t*
 bool try_launch_mxfp8_128x128x64_ldm_f32(const uint8_t* act_fp8, const uint8_t* act_sc, const uint8_t* wd,
                                          const uint8_t* ws, float* y, int M, int N, int K,
                                          bool accumulate, cudaStream_t stream);
+bool try_launch_mxfp8_tma_or_splitk_bf16(const uint8_t* act_fp8, const uint8_t* act_sc, const uint8_t* wd,
+                                         const uint8_t* ws, __nv_bfloat16* y, int M, int N, int K,
+                                         bool accumulate, cudaStream_t stream);
+bool try_launch_mxfp8_tma_or_splitk_f32(const uint8_t* act_fp8, const uint8_t* act_sc, const uint8_t* wd,
+                                        const uint8_t* ws, float* y, int M, int N, int K,
+                                        bool accumulate, cudaStream_t stream);
+void release_mxfp8_tma_scratch(cudaStream_t stream);
 
 }  // namespace detail
 }  // namespace kernels

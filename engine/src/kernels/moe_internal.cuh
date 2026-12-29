@@ -26,13 +26,8 @@ static __device__ __forceinline__ float moe_ue8m0_decode(uint8_t u) { return ue8
 static __device__ __forceinline__ float moe_warp_sum(float v) { return warp_sum(v); }
 static __device__ __forceinline__ float moe_fwht16(float v, int lane16) { return fwht16_exact(v, lane16); }
 static __device__ __forceinline__ uint4 moe_ld_cs_u4(const uint4* p) { return ld_cs_u4(p); }
-static __device__ __forceinline__ void moe_extract_smem_u32x2(
-    const uint32_t* st, int n_words, int bit_off, uint32_t& lo, uint32_t& hi) {
-    extract_smem_u32x2(st, n_words, bit_off, lo, hi);
-}
-static __device__ __forceinline__ uint64_t moe_extract_smem_u64(const uint32_t* st, int n_words, int bit_off) {
-    return extract_smem_u64(st, n_words, bit_off);
-}
+static __device__ __forceinline__ void moe_extract_smem_u32x2(const uint32_t* st, int n_words, int bit_off, uint32_t& lo, uint32_t& hi) { extract_smem_u32x2(st, n_words, bit_off, lo, hi); }
+static __device__ __forceinline__ uint64_t moe_extract_smem_u64(const uint32_t* st, int n_words, int bit_off) { return extract_smem_u64(st, n_words, bit_off); }
 
 static __device__ __forceinline__ uint8_t moe_ue8m0_ceil(float x) {
     uint32_t bits = __float_as_uint(x);
@@ -53,6 +48,13 @@ static __device__ __forceinline__ uint16_t moe_f32x2_to_e4m3x2(float a, float b)
 #endif
 }
 
+static constexpr int32_t kTileKeepWInL2Flag = 0x40000000;
+static constexpr int32_t kTileCountMask = 0x3FFFFFFF;
+
+static __device__ __forceinline__ uint4 moe_ld_u4_l2_hint(const uint4* p, bool keep_in_l2) {
+    return keep_in_l2 ? __ldg(p) : moe_ld_cs_u4(p);
+}
+
 static __device__ __forceinline__ uint4 moe_ld_cs_u4_safe(const void* ptr) {
     if ((reinterpret_cast<uintptr_t>(ptr) & 15u) == 0u) {
         return moe_ld_cs_u4(static_cast<const uint4*>(ptr));
@@ -68,6 +70,13 @@ static __device__ __forceinline__ uint4 moe_ld_cs_u4_safe(const void* ptr) {
                (static_cast<uint32_t>(__ldg(b + off + 3)) << 24);
     };
     return make_uint4(rd32(0), rd32(4), rd32(8), rd32(12));
+}
+
+static __device__ __forceinline__ uint4 moe_ld_u4_l2_hint_safe(const void* ptr, bool keep_in_l2) {
+    if ((reinterpret_cast<uintptr_t>(ptr) & 15u) == 0u) {
+        return moe_ld_u4_l2_hint(static_cast<const uint4*>(ptr), keep_in_l2);
+    }
+    return moe_ld_cs_u4_safe(ptr);
 }
 
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 1200
@@ -298,21 +307,30 @@ static __device__ __forceinline__ void warp_mxfp4_row_w13(
         uint8_t s3_b = __ldg(s3row + lane);
         for (int kb = lane; kb < k_blocks; kb += 32) {
             const int nkb = kb + 32;
-            uint4 pk1_n = make_uint4(0, 0, 0, 0);
-            uint4 pk3_n = make_uint4(0, 0, 0, 0);
-            uint8_t s1_n = 255u;
-            uint8_t s3_n = 255u;
+            uint4 pk1_n = make_uint4(0, 0, 0, 0), pk3_n = make_uint4(0, 0, 0, 0);
+            uint8_t s1_n = 255u, s3_n = 255u;
             if (nkb < k_blocks) {
-                pk1_n = moe_ld_cs_u4(w1n16 + nkb);
-                s1_n  = __ldg(s1row + nkb);
-                pk3_n = moe_ld_cs_u4(w3n16 + nkb);
-                s3_n  = __ldg(s3row + nkb);
+                pk1_n = moe_ld_cs_u4(w1n16 + nkb); s1_n = __ldg(s1row + nkb);
+                pk3_n = moe_ld_cs_u4(w3n16 + nkb); s3_n = __ldg(s3row + nkb);
             }
-            uint4 xv[4];
+            const uint8_t* p1 = reinterpret_cast<const uint8_t*>(&pk1);
+            const uint8_t* p3 = reinterpret_cast<const uint8_t*>(&pk3);
+            float bg = 0.0f, bu = 0.0f;
             #pragma unroll
-            for (int g = 0; g < 4; ++g) xv[g] = __ldg(xm8 + kb * 4 + g);
-            g_acc += mxfp4_dot_block32(xv, pk1, moe_ue8m0_decode(s1_b));
-            u_acc += mxfp4_dot_block32(xv, pk3, moe_ue8m0_decode(s3_b));
+            for (int g = 0; g < 4; ++g) {
+                const uint4 xv = __ldg(xm8 + kb * 4 + g);
+                const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float2 xf = __bfloat1622float2(x2[j]);
+                    const float2 w1f = hw_e2m1x2_to_f32x2(p1[g * 4 + j]);
+                    const float2 w3f = hw_e2m1x2_to_f32x2(p3[g * 4 + j]);
+                    bg = fmaf(xf.x, w1f.x, bg); bg = fmaf(xf.y, w1f.y, bg);
+                    bu = fmaf(xf.x, w3f.x, bu); bu = fmaf(xf.y, w3f.y, bu);
+                }
+            }
+            g_acc = fmaf(bg, moe_ue8m0_decode(s1_b), g_acc);
+            u_acc = fmaf(bu, moe_ue8m0_decode(s3_b), u_acc);
             pk1 = pk1_n; s1_b = s1_n;
             pk3 = pk3_n; s3_b = s3_n;
         }
@@ -321,7 +339,7 @@ static __device__ __forceinline__ void warp_mxfp4_row_w13(
     out_u = moe_warp_sum(u_acc);
 }
 
-// Specialized zero-spill register-only grouped MXFP4 matvec (exact G_EXACT tokens, STRIDE = 8, 16, or 32 lanes/row).
+// Specialized zero-spill register-only grouped MXFP4 matvec (exact G_EXACT tokens, STRIDE = 4, 8, 16, or 32 lanes/row).
 template <int G_EXACT, int STRIDE>
 static __device__ __forceinline__ void mxfp4_row_grouped_exact(
     const __nv_bfloat16* __restrict__ x,
@@ -335,7 +353,7 @@ static __device__ __forceinline__ void mxfp4_row_grouped_exact(
     const int k_blocks = K >> 5;
     const uint4* wn16 = reinterpret_cast<const uint4*>(wp + static_cast<size_t>(row_n) * (K >> 1));
     const uint8_t* srow = ws + static_cast<size_t>(row_n) * k_blocks;
-    const int lane_in = (STRIDE == 8) ? (lane & 7) : ((STRIDE == 16) ? (lane & 15) : lane);
+    const int lane_in = (STRIDE == 4) ? (lane & 3) : ((STRIDE == 8) ? (lane & 7) : ((STRIDE == 16) ? (lane & 15) : lane));
 
     const uint4* xm[G_EXACT];
     float acc[G_EXACT];
@@ -391,8 +409,8 @@ static __device__ __forceinline__ void mxfp4_row_grouped_exact(
     }
     #pragma unroll
     for (int j = 0; j < G_EXACT; ++j) {
-        out[j] = (STRIDE == 8) ? quarter_warp_sum(acc[j])
-                               : ((STRIDE == 16) ? half_warp_sum(acc[j], lane) : moe_warp_sum(acc[j]));
+        out[j] = (STRIDE == 4) ? eighth_warp_sum(acc[j]) : ((STRIDE == 8) ? quarter_warp_sum(acc[j])
+                               : ((STRIDE == 16) ? half_warp_sum(acc[j], lane) : moe_warp_sum(acc[j])));
     }
 }
 
@@ -434,15 +452,11 @@ static __device__ __forceinline__ void warp_mxfp4_row_w13_grouped_exact(
         uint8_t s3_b = __ldg(s3row + lane);
         for (int kb = lane; kb < k_blocks; kb += 32) {
             const int nkb = kb + 32;
-            uint4 pk1_n = make_uint4(0, 0, 0, 0);
-            uint4 pk3_n = make_uint4(0, 0, 0, 0);
-            uint8_t s1_n = 255u;
-            uint8_t s3_n = 255u;
+            uint4 pk1_n = make_uint4(0, 0, 0, 0), pk3_n = make_uint4(0, 0, 0, 0);
+            uint8_t s1_n = 255u, s3_n = 255u;
             if (nkb < k_blocks) {
-                pk1_n = moe_ld_cs_u4(w1n16 + nkb);
-                s1_n  = __ldg(s1row + nkb);
-                pk3_n = moe_ld_cs_u4(w3n16 + nkb);
-                s3_n  = __ldg(s3row + nkb);
+                pk1_n = moe_ld_cs_u4(w1n16 + nkb); s1_n = __ldg(s1row + nkb);
+                pk3_n = moe_ld_cs_u4(w3n16 + nkb); s3_n = __ldg(s3row + nkb);
             }
             float sc1 = moe_ue8m0_decode(s1_b);
             float sc3 = moe_ue8m0_decode(s3_b);
@@ -517,7 +531,7 @@ static __device__ __forceinline__ void warp_mxfp4_row_grouped(
     const uint4* wn16 = reinterpret_cast<const uint4*>(wp + static_cast<size_t>(row_n) * (K >> 1));
     const int k_blocks = K >> 5;
     const uint8_t* srow = ws + static_cast<size_t>(row_n) * k_blocks;
-    const int lane_in = (STRIDE == 8) ? (lane & 7) : ((STRIDE == 16) ? (lane & 15) : lane);
+    const int lane_in = (STRIDE == 4) ? (lane & 3) : ((STRIDE == 8) ? (lane & 7) : ((STRIDE == 16) ? (lane & 15) : lane));
 
     float acc[MAX_G];
     #pragma unroll
@@ -555,8 +569,8 @@ static __device__ __forceinline__ void warp_mxfp4_row_grouped(
         for (int j = 0; j < cnt; ++j) acc[j] = fmaf(b_acc[j], sc, acc[j]);
     }
     for (int j = 0; j < cnt; ++j) {
-        out[j] = (STRIDE == 8) ? quarter_warp_sum(acc[j])
-                               : ((STRIDE == 16) ? half_warp_sum(acc[j], lane) : moe_warp_sum(acc[j]));
+        out[j] = (STRIDE == 4) ? eighth_warp_sum(acc[j]) : ((STRIDE == 8) ? quarter_warp_sum(acc[j])
+                               : ((STRIDE == 16) ? half_warp_sum(acc[j], lane) : moe_warp_sum(acc[j])));
     }
 }
 
@@ -928,48 +942,25 @@ void launch_moe_flush_and_zero_y_strip(
     int col0,
     int strip_cols,
     bool zero_next,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    __nv_bfloat16* out_bf16 = nullptr);
 void set_moe_persisting_l2_window(cudaStream_t stream, void* base_ptr, size_t num_bytes);
 bool try_launch_moe_large_m_mxfp4_tc(
-    const __nv_bfloat16* x,
-    const ExpertWeightDesc* local_experts,
-    const int32_t* topk_indices,
-    const float* topk_weights,
-    uint8_t* x2_fp8_buf,
-    uint8_t* x2_sc_buf,
-    float* y_acc_f32,
-    int exp_start,
-    int n_local_experts,
-    int topk,
-    int hidden_size,
-    int inter_dim,
-    float swiglu_limit,
-    int M,
-    int n_slots,
-    cudaStream_t stream,
-    const uint8_t* prequant_x_fp8,
-    const uint8_t* prequant_x_sc);
+    const __nv_bfloat16* x, const ExpertWeightDesc* local_experts, const int32_t* topk_indices,
+    const float* topk_weights, uint8_t* x2_fp8_buf, uint8_t* x2_sc_buf, float* y_acc_f32,
+    int exp_start, int n_local_experts, int topk, int hidden_size, int inter_dim, float swiglu_limit,
+    int M, int n_slots, cudaStream_t stream, const uint8_t* prequant_x_fp8, const uint8_t* prequant_x_sc,
+    int n_total_experts, __nv_bfloat16* out_bf16 = nullptr);
 bool try_launch_moe_large_m_mxf4_tc(
-    const __nv_bfloat16* x,
-    const ExpertWeightDesc* local_experts,
-    const int32_t* topk_indices,
-    const float* topk_weights,
-    uint8_t* x2_fp4_buf,
-    uint8_t* x2_sc_buf,
-    float* y_acc_f32,
-    int exp_start,
-    int n_local_experts,
-    int topk,
-    int hidden_size,
-    int inter_dim,
-    float swiglu_limit,
-    int M,
-    int n_slots,
-    cudaStream_t stream);
+    const __nv_bfloat16* x, const ExpertWeightDesc* local_experts, const int32_t* topk_indices,
+    const float* topk_weights, uint8_t* x2_fp4_buf, uint8_t* x2_sc_buf, float* y_acc_f32,
+    int exp_start, int n_local_experts, int topk, int hidden_size, int inter_dim, float swiglu_limit,
+    int M, int n_slots, cudaStream_t stream, int n_total_experts, __nv_bfloat16* out_bf16 = nullptr);
 void release_moe_group_scratch(cudaStream_t stream);
 void release_hc_scratch(cudaStream_t stream);
 void release_gemv_splitk_scratch(cudaStream_t stream);
 void release_mxfp8_act_scratch(cudaStream_t stream);
+void release_mxfp8_tma_scratch(cudaStream_t stream);
 void release_csa2_splitk_scratch(cudaStream_t stream);
 
 }  // namespace detail

@@ -3709,6 +3709,152 @@ int test_wave6_large_m_and_ldmatrix_kernels() {
     return 0;
 }
 
+int test_wave9_tma_splitk_shared() {
+    std::mt19937 rng(9001);
+    std::normal_distribution<float> nd(0.0f, 0.35f);
+
+    auto quant_mxfp8_w = [&](int N, int K, std::vector<uint8_t>& wq, std::vector<uint8_t>& ws, std::vector<float>& wf) {
+        wq.assign(static_cast<size_t>(N) * K, 0);
+        ws.assign(static_cast<size_t>(N / 32) * (K / 32), 127);
+        wf.assign(static_cast<size_t>(N) * K, 0.0f);
+        for (int rb = 0; rb < N / 32; ++rb) {
+            for (int cb = 0; cb < K / 32; ++cb) {
+                float amax = 1e-6f;
+                float blk[32 * 32];
+                for (int i = 0; i < 1024; ++i) { blk[i] = nd(rng); amax = std::max(amax, std::fabs(blk[i])); }
+                int exp_i = std::max(1, std::min(254, static_cast<int>(std::ceil(std::log2(amax / 448.0f))) + 127));
+                uint8_t su8 = static_cast<uint8_t>(exp_i);
+                ws[static_cast<size_t>(rb) * (K / 32) + cb] = su8;
+                uint32_t su = static_cast<uint32_t>(su8) << 23;
+                float sf; std::memcpy(&sf, &su, 4);
+                float inv = 1.0f / sf;
+                for (int r = 0; r < 32; ++r) {
+                    for (int c = 0; c < 32; ++c) {
+                        __nv_fp8_e4m3 fq(std::max(-448.0f, std::min(448.0f, blk[r * 32 + c] * inv)));
+                        wq[static_cast<size_t>(rb * 32 + r) * K + cb * 32 + c] = fq.__x;
+                        wf[static_cast<size_t>(rb * 32 + r) * K + cb * 32 + c] = static_cast<float>(fq) * sf;
+                    }
+                }
+            }
+        }
+    };
+
+    // 1. 2D TMA 128x128x64 MXFP8 TC GEMM (non-128-multiple M=300, N=384, K=256)
+    {
+        const int M = 300, N = 384, K = 256;
+        std::vector<uint16_t> hx(M * K);
+        for (auto& v : hx) v = f32_to_bf16(nd(rng));
+        std::vector<uint8_t> wq, ws;
+        std::vector<float> wf;
+        quant_mxfp8_w(N, K, wq, ws, wf);
+        GpuBuffer dx(hx.size() * 2), dw(wq.size()), dws(ws.size()), dy(M * N * 2), dyf(M * N * 4);
+        SPARK_CUDA_CHECK(cudaMemcpy(dx.data(), hx.data(), hx.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
+        SPARK_CUDA_CHECK(cudaMemcpy(dw.data(), wq.data(), wq.size(), cudaMemcpyHostToDevice));
+        SPARK_CUDA_CHECK(cudaMemcpy(dws.data(), ws.data(), ws.size(), cudaMemcpyHostToDevice));
+        MappedTensor wt{}; wt.dtype = TensorDType::MXFP8_UE8M0; wt.data = dw.data(); wt.scale = dws.data();
+        kernels::launch_linear(dx.as<__nv_bfloat16>(), wt, dy.as<__nv_bfloat16>(), M, N, K, false, nullptr);
+        kernels::launch_linear_f32_out(dx.as<__nv_bfloat16>(), wt, dyf.as<float>(), M, N, K, false, nullptr);
+        SPARK_CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<uint16_t> hy(M * N);
+        std::vector<float> hyf(M * N);
+        SPARK_CUDA_CHECK(cudaMemcpy(hy.data(), dy.data(), hy.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+        SPARK_CUDA_CHECK(cudaMemcpy(hyf.data(), dyf.data(), hyf.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        double dot_b = 0, na_b = 0, nb_b = 0, dot_f = 0, na_f = 0, nb_f = 0;
+        for (int m : {0, 1, 127, 128, 255, 299}) {
+            for (int n = 0; n < N; ++n) {
+                float ref = 0.0f;
+                for (int k = 0; k < K; ++k) ref += bf16_to_f32(hx[m * K + k]) * wf[n * K + k];
+                float vb = bf16_to_f32(hy[m * N + n]), vf = hyf[m * N + n];
+                dot_b += ref * vb; na_b += ref * ref; nb_b += vb * vb;
+                dot_f += ref * vf; na_f += ref * ref; nb_f += vf * vf;
+            }
+        }
+        double cb = dot_b / (std::sqrt(na_b * nb_b) + 1e-12);
+        double cf = dot_f / (std::sqrt(na_f * nb_f) + 1e-12);
+        ASSERT_TRUE(cb > 0.998 && cf > 0.998, "Wave9 TMA 128x128 MXFP8 cos too low: bf16=" + std::to_string(cb) + " f32=" + std::to_string(cf));
+    }
+
+    // 2. Deterministic Narrow-N Split-K 64x64x64 MXFP8 TC GEMM (M=128, N=256, K=2048, acc=false & true)
+    {
+        const int M = 128, N = 256, K = 2048;
+        std::vector<uint16_t> hx(M * K);
+        for (auto& v : hx) v = f32_to_bf16(nd(rng) * 0.25f);
+        std::vector<uint8_t> wq, ws;
+        std::vector<float> wf;
+        quant_mxfp8_w(N, K, wq, ws, wf);
+        GpuBuffer dx(hx.size() * 2), dw(wq.size()), dws(ws.size()), dy(M * N * 2);
+        SPARK_CUDA_CHECK(cudaMemcpy(dx.data(), hx.data(), hx.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
+        SPARK_CUDA_CHECK(cudaMemcpy(dw.data(), wq.data(), wq.size(), cudaMemcpyHostToDevice));
+        SPARK_CUDA_CHECK(cudaMemcpy(dws.data(), ws.data(), ws.size(), cudaMemcpyHostToDevice));
+        MappedTensor wt{}; wt.dtype = TensorDType::MXFP8_UE8M0; wt.data = dw.data(); wt.scale = dws.data();
+        kernels::launch_linear(dx.as<__nv_bfloat16>(), wt, dy.as<__nv_bfloat16>(), M, N, K, false, nullptr);
+        kernels::launch_linear(dx.as<__nv_bfloat16>(), wt, dy.as<__nv_bfloat16>(), M, N, K, true, nullptr);
+        SPARK_CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<uint16_t> hy(M * N);
+        SPARK_CUDA_CHECK(cudaMemcpy(hy.data(), dy.data(), hy.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+        double dot = 0, na = 0, nb = 0;
+        for (int m : {0, 63, 64, 127}) {
+            for (int n = 0; n < N; ++n) {
+                float ref = 0.0f;
+                for (int k = 0; k < K; ++k) ref += bf16_to_f32(hx[m * K + k]) * wf[n * K + k];
+                ref *= 2.0f;
+                float v = bf16_to_f32(hy[m * N + n]);
+                dot += ref * v; na += ref * ref; nb += v * v;
+            }
+        }
+        double cs = dot / (std::sqrt(na * nb) + 1e-12);
+        ASSERT_TRUE(cs > 0.998, "Wave9 Split-K 64x64 MXFP8 cos too low: " + std::to_string(cs));
+    }
+
+    // 3. Fused Shared W13 SwiGLU -> Direct MXFP8 Output + PreQuant W2 F32 Out (M=96, I=128, D=128)
+    {
+        const int M = 96, I = 128, D = 128;
+        std::vector<uint16_t> hx(M * D);
+        for (auto& v : hx) v = f32_to_bf16(nd(rng));
+        std::vector<uint8_t> w1q, w1s, w3q, w3s, w2q, w2s;
+        std::vector<float> w1f, w3f, w2f;
+        quant_mxfp8_w(I, D, w1q, w1s, w1f);
+        quant_mxfp8_w(I, D, w3q, w3s, w3f);
+        quant_mxfp8_w(D, I, w2q, w2s, w2f);
+        GpuBuffer dx(hx.size() * 2), dx8(M * D), dxs(M * (D / 32));
+        GpuBuffer dw1(w1q.size()), ds1(w1s.size()), dw3(w3q.size()), ds3(w3s.size()), dw2(w2q.size()), ds2(w2s.size());
+        GpuBuffer dsh_bf(M * I * 2), dsh_8(M * I), dsh_s(M * (I / 32)), dy_ref(M * D * 4), dy_fused(M * D * 4);
+        SPARK_CUDA_CHECK(cudaMemcpy(dx.data(), hx.data(), hx.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
+        SPARK_CUDA_CHECK(cudaMemcpy(dw1.data(), w1q.data(), w1q.size(), cudaMemcpyHostToDevice));
+        SPARK_CUDA_CHECK(cudaMemcpy(ds1.data(), w1s.data(), w1s.size(), cudaMemcpyHostToDevice));
+        SPARK_CUDA_CHECK(cudaMemcpy(dw3.data(), w3q.data(), w3q.size(), cudaMemcpyHostToDevice));
+        SPARK_CUDA_CHECK(cudaMemcpy(ds3.data(), w3s.data(), w3s.size(), cudaMemcpyHostToDevice));
+        SPARK_CUDA_CHECK(cudaMemcpy(dw2.data(), w2q.data(), w2q.size(), cudaMemcpyHostToDevice));
+        SPARK_CUDA_CHECK(cudaMemcpy(ds2.data(), w2s.data(), w2s.size(), cudaMemcpyHostToDevice));
+        MappedTensor t1{}, t3{}, t2{};
+        t1.dtype = t3.dtype = t2.dtype = TensorDType::MXFP8_UE8M0;
+        t1.data = dw1.data(); t1.scale = ds1.data();
+        t3.data = dw3.data(); t3.scale = ds3.data();
+        t2.data = dw2.data(); t2.scale = ds2.data();
+        kernels::launch_quant_bf16_to_mxfp8_row32(dx.as<__nv_bfloat16>(), dx8.as<uint8_t>(), dxs.as<uint8_t>(), M, D, nullptr);
+        ASSERT_TRUE(kernels::launch_shared_w13_swiglu_mxfp8_prequant_tc(
+                        dx8.as<uint8_t>(), dxs.as<uint8_t>(), t1, t3, dsh_bf.as<__nv_bfloat16>(), M, I, D, 10.0f, nullptr),
+                    "shared_w13 BF16 failed");
+        kernels::launch_linear_f32_out(dsh_bf.as<__nv_bfloat16>(), t2, dy_ref.as<float>(), M, D, I, false, nullptr);
+        ASSERT_TRUE(kernels::launch_shared_w13_swiglu_mxfp8_out_tc(
+                        dx8.as<uint8_t>(), dxs.as<uint8_t>(), t1, t3, dsh_8.as<uint8_t>(), dsh_s.as<uint8_t>(), M, I, D, 10.0f, nullptr),
+                    "shared_w13 MXFP8 out failed");
+        ASSERT_TRUE(kernels::launch_linear_mxfp8_prequant_f32_out(
+                        dsh_8.as<uint8_t>(), dsh_s.as<uint8_t>(), t2, dy_fused.as<float>(), M, D, I, false, nullptr),
+                    "linear_mxfp8_prequant_f32_out failed");
+        SPARK_CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<float> href(M * D), hfused(M * D);
+        SPARK_CUDA_CHECK(cudaMemcpy(href.data(), dy_ref.data(), href.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        SPARK_CUDA_CHECK(cudaMemcpy(hfused.data(), dy_fused.data(), hfused.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        double dot = 0, na = 0, nb = 0;
+        for (size_t i = 0; i < href.size(); ++i) { dot += href[i] * hfused[i]; na += href[i] * href[i]; nb += hfused[i] * hfused[i]; }
+        double cs = dot / (std::sqrt(na * nb) + 1e-12);
+        ASSERT_TRUE(cs > 0.9999, "Wave9 fused Shared W13->MXFP8 + W2 prequant cos too low: " + std::to_string(cs));
+    }
+    std::cout << "[PASS] test_wave9_tma_splitk_shared (2D TMA 128x128x64 SWIZZLE_64B, Narrow-N Split-K 64x64x64, Fused Shared W13->MXFP8)\n";
+    return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -3734,6 +3880,7 @@ int main() {
     rc |= test_sota_prefill_and_c2c_kernels();
     rc |= test_prefill_ceiling_mxf4_and_bh24();
     rc |= test_wave6_large_m_and_ldmatrix_kernels();
+    rc |= test_wave9_tma_splitk_shared();
     if (rc == 0) std::cout << "ALL CUDA KERNEL TESTS PASSED!\n";
     return rc;
 }

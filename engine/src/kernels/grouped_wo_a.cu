@@ -280,7 +280,7 @@ __global__ void grouped_wo_a_tc_mxfp8_kernel(
 }
 
 template <int M_TILE, bool EXACT_M = false>
-__global__ void grouped_wo_a_batched_mxfp8_kernel(
+__global__ void __launch_bounds__(256, 2) grouped_wo_a_batched_mxfp8_kernel(
     const __nv_bfloat16* __restrict__ o,
     const uint8_t* __restrict__ wo_a,
     const uint8_t* __restrict__ wo_a_scale,
@@ -298,15 +298,12 @@ __global__ void grouped_wo_a_batched_mxfp8_kernel(
     const uint8_t* srow = wo_a_scale + static_cast<size_t>(gr >> 5) * k_blocks;
     const int n_chunks16 = D_in >> 4;
     const uint4* w_ptr = reinterpret_cast<const uint4*>(wo_a + static_cast<size_t>(gr) * D_in);
+    const size_t o_m_stride_u4 = (static_cast<size_t>(G) * D_in) >> 3;
+    const uint4* o_base = reinterpret_cast<const uint4*>(o + (static_cast<size_t>(m_base) * G + g) * D_in);
 
-    const uint4* o_ptrs[M_TILE];
     float acc[M_TILE];
     #pragma unroll
-    for (int m = 0; m < M_TILE; ++m) {
-        int gm = (EXACT_M || m < m_cnt) ? (m_base + m) : m_base;
-        o_ptrs[m] = reinterpret_cast<const uint4*>(o + (static_cast<size_t>(gm) * G + g) * D_in);
-        acc[m] = 0.0f;
-    }
+    for (int m = 0; m < M_TILE; ++m) acc[m] = 0.0f;
 
     pdl_wait_producer();
     if (lane < n_chunks16) {
@@ -329,7 +326,7 @@ __global__ void grouped_wo_a_batched_mxfp8_kernel(
             #pragma unroll
             for (int m = 0; m < M_TILE; ++m) {
                 if (EXACT_M || m < m_cnt) {
-                    const uint4* o8 = o_ptrs[m];
+                    const uint4* o8 = o_base + static_cast<size_t>(m) * o_m_stride_u4;
                     uint4 ov0 = __ldg(o8 + ci * 2);
                     uint4 ov1 = __ldg(o8 + ci * 2 + 1);
                     const __nv_bfloat162* o2a = reinterpret_cast<const __nv_bfloat162*>(&ov0);

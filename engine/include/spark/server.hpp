@@ -8,6 +8,7 @@
 #include <future>
 #include <mutex>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "spark/model.hpp"
@@ -140,7 +141,7 @@ private:
     int listen_fd_ = -1;
     std::mutex conns_mu_;
     std::condition_variable conns_cv_;
-    std::vector<int> active_client_fds_;
+    std::unordered_set<int> active_client_fds_;
     std::mutex queue_mu_;
     std::condition_variable queue_cv_;
     std::deque<std::shared_ptr<PendingChatReq>> pending_;

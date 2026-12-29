@@ -30,12 +30,16 @@ __global__ void moe_split_group_slots_kernel(
     int32_t* __restrict__ out_g4_slots,
     int32_t* __restrict__ out_g4_toks) {
     __shared__ int16_t s_e2g[512];
+    pdl_wait_producer();
     const bool use_lut = (n_local_experts <= 512);
     if (use_lut) {
         for (int e = threadIdx.x; e < n_local_experts; e += blockDim.x) s_e2g[e] = -1;
     }
     __syncthreads();
-    if (threadIdx.x != 0 || blockIdx.x != 0) return;
+    if (threadIdx.x != 0 || blockIdx.x != 0) {
+        pdl_trigger_next();
+        return;
+    }
 
     int ng = 0;
     for (int slot = 0; slot < n_slots; ++slot) {
@@ -91,6 +95,7 @@ __global__ void moe_split_group_slots_kernel(
     out_n_s1[0] = ns1;
     out_n_g2[0] = ng2;
     out_n_g4[0] = ng4;
+    pdl_trigger_next();
 }
 
 template <int RB_CONST, int G_EXACT>
@@ -394,9 +399,21 @@ __global__ void __launch_bounds__(256, (ROW_BITS > 0 ? 3 : (G_EXACT > 2 ? 1 : 2)
     int inter_dim,
     float swiglu_limit,
     int uniform_bpw_x100) {
+    constexpr int MAX_WORDS = (ROW_BITS > 0) ? ((16 * ROW_BITS) >> 5) : 32;
+    __shared__ float s_lut[256];
+    __shared__ __align__(16) float s_xrot[16 * 16 * G_EXACT];
+    __shared__ uint32_t s_tiles[2][NT_PER_BLK][16 * MAX_WORDS];
+    __shared__ float s_sc[2][NT_PER_BLK][16];
+    __shared__ float s_red[8][G_EXACT][16];
+    int tid = threadIdx.x;
+    s_lut[tid] = __ldg(&kExl3GaussLut[tid]);
+
     int g = blockIdx.y;
     pdl_wait_producer();
-    if (g >= d_n_g[0]) return;
+    if (g >= d_n_g[0]) {
+        pdl_trigger_next();
+        return;
+    }
     int cnt = (G_EXACT == 2) ? 2 : d_g_cnt[g];
     int nt_base = blockIdx.x * NT_PER_BLK;
     if (nt_base * 16 >= inter_dim) {
@@ -412,20 +429,11 @@ __global__ void __launch_bounds__(256, (ROW_BITS > 0 ? 3 : (G_EXACT > 2 ? 1 : 2)
     int t2 = (G_EXACT > 2 && cnt > 2) ? toks[2] : t0;
     int t3 = (G_EXACT > 2 && cnt > 3) ? toks[3] : t0;
 
-    int tid = threadIdx.x;
     int warp_id = tid >> 5;
     int lane = tid & 31;
     int lane16 = lane & 15;
     int hw = lane >> 4;
     int hw_id = warp_id * 2 + hw;
-
-    constexpr int MAX_WORDS = (ROW_BITS > 0) ? ((16 * ROW_BITS) >> 5) : 32;
-    __shared__ float s_lut[256];
-    __shared__ __align__(16) float s_xrot[16 * 16 * G_EXACT];
-    __shared__ uint32_t s_tiles[2][NT_PER_BLK][16 * MAX_WORDS];
-    __shared__ float s_sc[2][NT_PER_BLK][16];
-    __shared__ float s_red[8][G_EXACT][16];
-    s_lut[tid] = __ldg(&kExl3GaussLut[tid]);
 
     const ExpertWeightDesc& ed = local_experts[local_idx];
     if constexpr (ROW_BITS == 0) {
@@ -494,9 +502,21 @@ __global__ void __launch_bounds__(256, (ROW_BITS > 0 ? 3 : 2)) moe_u4_w2_exl3_g_
     int hidden_size,
     int inter_dim,
     int uniform_bpw_x100) {
+    constexpr int MAX_WORDS = (ROW_BITS > 0) ? ((16 * ROW_BITS) >> 5) : 32;
+    __shared__ float s_lut[256];
+    __shared__ __align__(16) float s_xrot[16 * 16 * G_EXACT];
+    __shared__ uint32_t s_tiles[2][NT_PER_BLK][16 * MAX_WORDS];
+    __shared__ float s_sc[2][NT_PER_BLK][16];
+    __shared__ float s_red[8][G_EXACT][16];
+    int tid = threadIdx.x;
+    s_lut[tid] = __ldg(&kExl3GaussLut[tid]);
+
     int g = blockIdx.y;
     pdl_wait_producer();
-    if (g >= d_n_g[0]) return;
+    if (g >= d_n_g[0]) {
+        pdl_trigger_next();
+        return;
+    }
     int cnt = (G_EXACT == 2) ? 2 : d_g_cnt[g];
     int nt_base = blockIdx.x * NT_PER_BLK;
     if (nt_base * 16 >= hidden_size) {
@@ -512,20 +532,11 @@ __global__ void __launch_bounds__(256, (ROW_BITS > 0 ? 3 : 2)) moe_u4_w2_exl3_g_
     int s2 = (G_EXACT > 2 && cnt > 2) ? slots[2] : s0;
     int s3 = (G_EXACT > 2 && cnt > 3) ? slots[3] : s0;
 
-    int tid = threadIdx.x;
     int warp_id = tid >> 5;
     int lane = tid & 31;
     int lane16 = lane & 15;
     int hw = lane >> 4;
     int hw_id = warp_id * 2 + hw;
-
-    constexpr int MAX_WORDS = (ROW_BITS > 0) ? ((16 * ROW_BITS) >> 5) : 32;
-    __shared__ float s_lut[256];
-    __shared__ __align__(16) float s_xrot[16 * 16 * G_EXACT];
-    __shared__ uint32_t s_tiles[2][NT_PER_BLK][16 * MAX_WORDS];
-    __shared__ float s_sc[2][NT_PER_BLK][16];
-    __shared__ float s_red[8][G_EXACT][16];
-    s_lut[tid] = __ldg(&kExl3GaussLut[tid]);
 
     const ExpertWeightDesc& ed = local_experts[local_idx];
     if constexpr (ROW_BITS == 0) {
@@ -601,13 +612,12 @@ void launch_moe_decode_multi_w13(
     cudaStream_t stream) {
     auto& sc = moe_group_scratch(stream);
     sc.ensure(stream);
-    moe_split_group_slots_kernel<<<1, 128, 0, stream>>>(
+    launch_pdl(moe_split_group_slots_kernel, dim3(1), dim3(128), 0, stream,
         topk_indices, exp_start, n_local_experts, topk, n_slots,
         sc.d_group_local_e, sc.d_group_cnt, sc.d_group_slots, sc.d_group_toks,
         sc.d_n_s1, sc.d_s1_local_e, sc.d_s1_slot, sc.d_s1_tok,
         sc.d_n_g2, sc.d_g2_local_e, sc.d_g2_slots, sc.d_g2_toks,
         sc.d_n_g4, sc.d_g4_local_e, sc.d_g4_cnt, sc.d_g4_slots, sc.d_g4_toks);
-    SPARK_KERNEL_CHECK();
     launch_moe_u4_w13_s1_from_list(
         rb, tail, true, x, local_experts, topk_indices, sc, topk_weights, inter_act_out,
         exp_start, n_local_experts, topk, n_slots, hidden_size, inter_dim, swiglu_limit, uniform_bpw_x100, stream);
@@ -739,17 +749,17 @@ bool launch_moe_decode_exl3_paired(
     } else {
         SPARK_CUDA_CHECK(cudaMemsetAsync(y_acc_f32, 0, static_cast<size_t>(M) * hidden_size * sizeof(float), stream));
     }
-    moe_split_group_slots_kernel<<<1, 128, 0, stream>>>(
+    launch_pdl(moe_split_group_slots_kernel, dim3(1), dim3(128), 0, stream,
         topk_indices, exp_start, n_local_experts, topk, n_slots,
         sc.d_group_local_e, sc.d_group_cnt, sc.d_group_slots, sc.d_group_toks,
         sc.d_n_s1, sc.d_s1_local_e, sc.d_s1_slot, sc.d_s1_tok,
         sc.d_n_g2, sc.d_g2_local_e, sc.d_g2_slots, sc.d_g2_toks,
         sc.d_n_g4, sc.d_g4_local_e, sc.d_g4_cnt, sc.d_g4_slots, sc.d_g4_toks);
-    SPARK_KERNEL_CHECK();
 
+    const bool single_stream_pdl = (M <= 8);
     const bool use_g2 = (n_slots >= 2);
-    const bool use_g4 = (n_slots >= 3);
-    if (use_g2 || use_g4) {
+    const bool use_g4 = (M >= 3 && n_slots >= 3);
+    if (!single_stream_pdl && (use_g2 || use_g4)) {
         SPARK_CUDA_CHECK(cudaEventRecord(sc.ev_split, stream));
         if (use_g2) SPARK_CUDA_CHECK(cudaStreamWaitEvent(sc.s_g2, sc.ev_split, 0));
         if (use_g4) SPARK_CUDA_CHECK(cudaStreamWaitEvent(sc.s_g4, sc.ev_split, 0));
@@ -759,7 +769,7 @@ bool launch_moe_decode_exl3_paired(
     const bool h_tail = ((hidden_size % 256) != 0);
     const bool i_tail = ((inter_dim % 256) != 0);
 
-    // Branch 1 (caller stream): s1 w13 -> w2 (DRAM-bound)
+    // Branch 1 (caller stream): s1 w13 -> w2 (DRAM-bound, PDL-chained)
     detail::launch_moe_u4_w13_s1_from_list(
         rb, h_tail, false, x, local_experts, topk_indices, sc, topk_weights, inter_act_scratch,
         exp_start, n_local_experts, topk, n_slots, hidden_size, inter_dim, swiglu_limit, uniform_bpw_x100, stream);
@@ -775,28 +785,26 @@ bool launch_moe_decode_exl3_paired(
         if (use_g2) {
             dim3 gg2_13((inter_dim + 15) / 16, n_slots / 2);
             dim3 gg2_2((hidden_size + 15) / 16, n_slots / 2);
-            moe_u4_w13_exl3_g_kernel<RB, 2, 1, T13><<<gg2_13, 256, 0, sc.s_g2>>>(
+            cudaStream_t sg2 = single_stream_pdl ? stream : sc.s_g2;
+            launch_pdl(moe_u4_w13_exl3_g_kernel<RB, 2, 1, T13>, gg2_13, dim3(256), 0, sg2,
                 x, local_experts, sc.d_n_g2, sc.d_g2_local_e, nullptr, sc.d_g2_slots, sc.d_g2_toks,
                 topk_weights, inter_act_scratch, hidden_size, inter_dim, swiglu_limit, uniform_bpw_x100);
-            SPARK_KERNEL_CHECK();
-            moe_u4_w2_exl3_g_kernel<RB, 2, 1, T2, DET><<<gg2_2, 256, 0, sc.s_g2>>>(
+            launch_pdl(moe_u4_w2_exl3_g_kernel<RB, 2, 1, T2, DET>, gg2_2, dim3(256), 0, sg2,
                 inter_act_scratch, local_experts, sc.d_n_g2, sc.d_g2_local_e, nullptr, sc.d_g2_slots, sc.d_g2_toks,
                 w2_dst, hidden_size, inter_dim, uniform_bpw_x100);
-            SPARK_KERNEL_CHECK();
-            SPARK_CUDA_CHECK(cudaEventRecord(sc.ev_g2_done, sc.s_g2));
+            if (!single_stream_pdl) SPARK_CUDA_CHECK(cudaEventRecord(sc.ev_g2_done, sc.s_g2));
         }
         if (use_g4) {
             dim3 gg4_13((inter_dim + 31) / 32, n_slots / 3);
             dim3 gg4_2((hidden_size + 31) / 32, n_slots / 3);
-            moe_u4_w13_exl3_g_kernel<RB, 4, 2, T13><<<gg4_13, 256, 0, sc.s_g4>>>(
+            cudaStream_t sg4 = single_stream_pdl ? stream : sc.s_g4;
+            launch_pdl(moe_u4_w13_exl3_g_kernel<RB, 4, 2, T13>, gg4_13, dim3(256), 0, sg4,
                 x, local_experts, sc.d_n_g4, sc.d_g4_local_e, sc.d_g4_cnt, sc.d_g4_slots, sc.d_g4_toks,
                 topk_weights, inter_act_scratch, hidden_size, inter_dim, swiglu_limit, uniform_bpw_x100);
-            SPARK_KERNEL_CHECK();
-            moe_u4_w2_exl3_g_kernel<RB, 4, 2, T2, DET><<<gg4_2, 256, 0, sc.s_g4>>>(
+            launch_pdl(moe_u4_w2_exl3_g_kernel<RB, 4, 2, T2, DET>, gg4_2, dim3(256), 0, sg4,
                 inter_act_scratch, local_experts, sc.d_n_g4, sc.d_g4_local_e, sc.d_g4_cnt, sc.d_g4_slots, sc.d_g4_toks,
                 w2_dst, hidden_size, inter_dim, uniform_bpw_x100);
-            SPARK_KERNEL_CHECK();
-            SPARK_CUDA_CHECK(cudaEventRecord(sc.ev_g4_done, sc.s_g4));
+            if (!single_stream_pdl) SPARK_CUDA_CHECK(cudaEventRecord(sc.ev_g4_done, sc.s_g4));
         }
     };
     auto dispatch_det = [&](auto rb_tag, auto t13_tag, auto t2_tag) {
@@ -814,8 +822,10 @@ bool launch_moe_decode_exl3_paired(
     else if (rb == 48) dispatch_t(std::integral_constant<int, 48>{});
     else dispatch_t(std::integral_constant<int, 0>{});
 
-    if (use_g2) SPARK_CUDA_CHECK(cudaStreamWaitEvent(stream, sc.ev_g2_done, 0));
-    if (use_g4) SPARK_CUDA_CHECK(cudaStreamWaitEvent(stream, sc.ev_g4_done, 0));
+    if (!single_stream_pdl) {
+        if (use_g2) SPARK_CUDA_CHECK(cudaStreamWaitEvent(stream, sc.ev_g2_done, 0));
+        if (use_g4) SPARK_CUDA_CHECK(cudaStreamWaitEvent(stream, sc.ev_g4_done, 0));
+    }
     if (wait_ev_before_reduce) SPARK_CUDA_CHECK(cudaStreamWaitEvent(stream, wait_ev_before_reduce, 0));
     if (use_det) {
         launch_moe_slot_reduce_impl(

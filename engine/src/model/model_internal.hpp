@@ -22,6 +22,7 @@ namespace detail {
 
 void set_argmax_cancel_state(bool cancel_all, const std::vector<uint8_t>* cancel_rows) noexcept;
 void get_argmax_cancel_state(bool& out_all, const std::vector<uint8_t>*& out_rows) noexcept;
+bool last_argmax_saw_cancel() noexcept;
 
 struct ArgmaxCancelGuard {
     bool prev_all = false;
@@ -79,6 +80,24 @@ inline void launch_rmsnorm_tensor(const __nv_bfloat16* x,
     kernels::launch_rmsnorm(x, as_bf16_weight(nw), as_f32_weight(nw), out, rows, dim, eps, stream);
 }
 
+inline void launch_rmsnorm_rope_fp8_tensor(const __nv_bfloat16* x,
+                                           const MappedTensor& nw,
+                                           const float* cos_tbl,
+                                           const float* sin_tbl,
+                                           const int32_t* pos_dev,
+                                           __nv_bfloat16* out,
+                                           int rows,
+                                           int dim,
+                                           int rope_dim,
+                                           float eps,
+                                           bool quant_fp8,
+                                           cudaStream_t stream,
+                                           int max_rope_pos) {
+    kernels::launch_rmsnorm_rope_fp8_inplace(
+        x, as_bf16_weight(nw), as_f32_weight(nw), cos_tbl, sin_tbl, pos_dev,
+        out, rows, dim, rope_dim, eps, quant_fp8, stream, max_rope_pos);
+}
+
 inline void launch_hc_pre_rmsnorm_tensor(const __nv_bfloat16* h_stream,
                                          const float* pre_mix,
                                          const MappedTensor& nw,
@@ -95,7 +114,7 @@ inline void launch_hc_pre_rmsnorm_tensor(const __nv_bfloat16* h_stream,
 inline int compute_prefill_step_end(int ppos, int seg_end, int max_prefill_chunk) {
     const int rem_seg = seg_end - ppos;
     const int n_rem = (rem_seg + max_prefill_chunk - 1) / max_prefill_chunk;
-    const bool balance = (n_rem > 1 && max_prefill_chunk >= 8192 && !RuntimeConfig::global().prefill_chunk_explicit);
+    const bool balance = (n_rem > 1 && max_prefill_chunk >= 1024 && !RuntimeConfig::prefill_chunk_explicit_fast());
     const int target = balance ? std::min(max_prefill_chunk, (((rem_seg + n_rem - 1) / n_rem) + 127) & ~127)
                                : max_prefill_chunk;
     return std::min(seg_end, ppos + std::max(1, target));
@@ -191,6 +210,16 @@ inline int initial_comp_kv_slots(int rope_len, int ratio, int dspark_block_size)
     return std::max(1, (init_seq + eff_ratio - 1) / eff_ratio);
 }
 
+inline bool use_mxf4_index_k(const ModelConfig& cfg) noexcept {
+    return cfg.index_head_dim == 128;
+}
+
+inline size_t index_k_row_bytes(const ModelConfig& cfg) noexcept {
+    return use_mxf4_index_k(cfg)
+               ? static_cast<size_t>(kernels::kIndexMxf4RowBytes)
+               : static_cast<size_t>(cfg.index_head_dim) * sizeof(__nv_bfloat16);
+}
+
 inline void ensure_comp_kv_capacity(LayerKVCache& kc, const ModelConfig& cfg, int ratio, int rope_len,
                                     bool has_idx_wk, int base_g, int new_groups, cudaStream_t stream,
                                     const char* caller) {
@@ -202,7 +231,7 @@ inline void ensure_comp_kv_capacity(LayerKVCache& kc, const ModelConfig& cfg, in
     const size_t need = static_cast<size_t>(base_g) + static_cast<size_t>(new_groups);
     const size_t fp4_rb = static_cast<size_t>(cfg.head_dim / 2);
     const size_t sc_rb = static_cast<size_t>(cfg.head_dim / 16);
-    const size_t idx_rb = static_cast<size_t>(cfg.index_head_dim) * sizeof(__nv_bfloat16);
+    const size_t idx_rb = index_k_row_bytes(cfg);
     size_t cur = (fp4_rb > 0 && sc_rb > 0)
                      ? std::min(kc.comp_kv_fp4.requested_bytes() / fp4_rb,
                                 kc.comp_kv_scale.requested_bytes() / sc_rb)
@@ -250,7 +279,7 @@ inline void shrink_oversized_kv_buffers(std::vector<LayerKVCache>& kv_caches, Gp
         if (kc.comp_kv_fp4.requested_bytes() / fp4_rb > static_cast<size_t>(keep_slots)) {
             kc.comp_kv_fp4.allocate(static_cast<size_t>(init_slots) * fp4_rb);
             kc.comp_kv_scale.allocate(static_cast<size_t>(init_slots) * (cfg.head_dim / 16));
-            kc.index_k.allocate(static_cast<size_t>(init_slots) * cfg.index_head_dim * sizeof(__nv_bfloat16));
+            kc.index_k.allocate(static_cast<size_t>(init_slots) * index_k_row_bytes(cfg));
         }
     }
     if (shared_cand_mask.requested_bytes() > (64ULL << 20)) shared_cand_mask.release();
@@ -261,26 +290,38 @@ inline void project_indexer_qw(const ModelConfig& cfg, const MappedTensor& idx_w
                                const float* cos_tbl, const float* sin_tbl, const int32_t* pos_dev,
                                __nv_bfloat16* idx_q, __nv_bfloat16* idx_w, int rows, int n_idx_local_h,
                                int rope_len, cudaStream_t stream,
-                               const uint8_t* qr_fp8 = nullptr, const uint8_t* qr_sc = nullptr) {
+                               const uint8_t* qr_fp8 = nullptr, const uint8_t* qr_sc = nullptr,
+                               bool skip_fp4_inplace = false) {
     if (!kernels::launch_linear_mxfp8_prequant(qr_fp8, qr_sc, idx_wqb, idx_q, rows,
                                                n_idx_local_h * cfg.index_head_dim, cfg.q_lora_rank, false, stream)) {
         kernels::launch_linear(qr_norm, idx_wqb, idx_q, rows, n_idx_local_h * cfg.index_head_dim, cfg.q_lora_rank, false, stream);
     }
     kernels::launch_apply_rope_tail(idx_q, cos_tbl, sin_tbl, pos_dev, rows, n_idx_local_h,
                                     cfg.index_head_dim, cfg.qk_rope_head_dim, false, stream, rope_len);
-    kernels::launch_act_quant_fp4_inplace(idx_q, rows * n_idx_local_h, cfg.index_head_dim, 32, false, stream);
+    if (!skip_fp4_inplace) {
+        kernels::launch_act_quant_fp4_inplace(idx_q, rows * n_idx_local_h, cfg.index_head_dim, 32, false, stream);
+    }
     kernels::launch_linear(x_norm, idx_wp, idx_w, rows, n_idx_local_h, cfg.hidden_size, false, stream);
 }
 
 inline void project_indexer_k(const ModelConfig& cfg, const MappedTensor& idx_wk, const MappedTensor& ikn,
                               const __nv_bfloat16* lat_norm, const int32_t* gpos_dev, const float* cos_tbl,
-                              const float* sin_tbl, __nv_bfloat16* idx_k_raw, __nv_bfloat16* idx_k_dst,
-                              int groups, int rope_len, cudaStream_t stream) {
+                              const float* sin_tbl, __nv_bfloat16* idx_k_raw, __nv_bfloat16* idx_k_norm,
+                              void* idx_k_dst, int groups, int rope_len, cudaStream_t stream) {
     kernels::launch_linear(lat_norm, idx_wk, idx_k_raw, groups, cfg.index_head_dim, cfg.head_dim, false, stream);
-    launch_rmsnorm_tensor(idx_k_raw, ikn, idx_k_dst, groups, cfg.index_head_dim, cfg.rms_norm_eps, stream);
-    kernels::launch_apply_rope_tail(idx_k_dst, cos_tbl, sin_tbl, gpos_dev, groups, 1,
+    launch_rmsnorm_tensor(idx_k_raw, ikn, idx_k_norm, groups, cfg.index_head_dim, cfg.rms_norm_eps, stream);
+    kernels::launch_apply_rope_tail(idx_k_norm, cos_tbl, sin_tbl, gpos_dev, groups, 1,
                                     cfg.index_head_dim, cfg.qk_rope_head_dim, false, stream, rope_len);
-    kernels::launch_act_quant_fp4_inplace(idx_k_dst, groups, cfg.index_head_dim, 32, false, stream);
+    if (use_mxf4_index_k(cfg)) {
+        kernels::launch_pack_mxfp4_index_128(idx_k_norm, static_cast<uint8_t*>(idx_k_dst), groups, stream);
+    } else {
+        kernels::launch_act_quant_fp4_inplace(idx_k_norm, groups, cfg.index_head_dim, 32, false, stream);
+        if (idx_k_dst != idx_k_norm) {
+            SPARK_CUDA_CHECK(cudaMemcpyAsync(idx_k_dst, idx_k_norm,
+                                             static_cast<size_t>(groups) * cfg.index_head_dim * sizeof(__nv_bfloat16),
+                                             cudaMemcpyDeviceToDevice, stream));
+        }
+    }
 }
 
 }  // namespace detail
@@ -341,6 +382,7 @@ struct DeepSeekV41Model::GenerateCtx {
     size_t mh_stride = 0;
     bool has_last_mh = false;
     int matched_len = 0;
+    std::shared_ptr<const RadixKVSnapshot> matched_snap;
     int pending_radix_snap_len = 0;
     int last_cap_rows = 0;
     bool prefill_cancelled = false;
@@ -385,6 +427,48 @@ struct DeepSeekV41Model::GenerateCtx {
         mh_stride = static_cast<size_t>(cfg.dspark_target_layer_ids.size()) * cfg.hidden_size;
         eff_conf_thresh = detail::init_adaptive_dspark_thresh(params.dspark_conf_threshold, params.temperature);
     }
+};
+
+struct DeepSeekV41Model::BatchActiveSlot {
+    int req_idx = 0;
+    int slot_idx = 0;
+    GenerationParams params;
+    int prompt_len = 0;
+    int cached_prompt_tokens = 0;
+    int cur_pos = 0;
+    int32_t next_tok = 0;
+    bool use_spec = false;
+    bool use_copy_drafter = false;
+    bool used_copy_step = false;
+    int copy_cooldown = 0;
+    uint64_t rng = 42ULL;
+    float ema_accept_rate = 0.65f;
+    float eff_conf_thresh = 0.60f;
+    int total_drafted = 0;
+    int total_accepted = 0;
+    int total_copy_drafted = 0;
+    int total_copy_accepted = 0;
+    int skipped_steps = 0;
+    double conf_sum = 0.0;
+    int conf_cnt = 0;
+    double prefill_ms = 0.0;
+    std::chrono::steady_clock::time_point t_prefill_start;
+    std::chrono::steady_clock::time_point t_prefill_done;
+    std::vector<int32_t> output;
+    std::vector<int32_t> drafts;
+    std::vector<CompressorCheckpoint> comp_ckpts;
+    int slice_off = 0;
+    int logit_off = -1;
+    bool is_prefilling = false;
+    int prefill_pos = 0;
+    int prefill_chunk_len = 0;
+    int prefill_matched_len = 0;
+    bool prefill_use_radix = false;
+    std::shared_ptr<const RadixKVSnapshot> matched_snap;
+    int pending_radix_snap_len = 0;
+    int pending_seed_ppos = 0;
+    int pending_last_cap_rows = 0;
+    bool pending_slot_use_radix = false;
 };
 
 }  // namespace spark

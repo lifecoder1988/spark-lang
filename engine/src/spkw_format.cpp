@@ -325,6 +325,11 @@ struct SlabLoader {
     uint64_t total_gpu_bytes = 0;
     uint64_t slab_cursor = 0;
     std::vector<uint8_t> stage_buf;
+    spkw_detail::AsyncPinnedStager stager;
+
+    SlabLoader(PreadStream& r, bool reg, const uint8_t* mm, uint8_t* slab, uint64_t total_b)
+        : reader(r), cuda_register(reg), mmap_base(mm), gpu_slab(slab),
+          total_gpu_bytes(total_b), stager(reg && total_b > 0) {}
 
     uint8_t* alloc(uint64_t bytes) {
         uint64_t aligned = checked_align256(bytes);
@@ -341,6 +346,18 @@ struct SlabLoader {
         check_file_range(off, bytes, reader.file_size, "tensor slice");
         if (!cuda_register) return mmap_base + off;
         uint8_t* dst_ptr = alloc(bytes);
+        if (stager.active) {
+            uint64_t done = 0;
+            while (done < bytes) {
+                const size_t cur = static_cast<size_t>(std::min<uint64_t>(spkw_detail::AsyncPinnedStager::kChunkBytes, bytes - done));
+                int buf_slot = 0;
+                uint8_t* pbuf = stager.acquire_buffer(buf_slot);
+                reader.read_exact(off + done, pbuf, cur);
+                stager.submit_h2d(dst_ptr + done, buf_slot, cur);
+                done += cur;
+            }
+            return dst_ptr;
+        }
         constexpr size_t CHUNK = 64ULL * 1024 * 1024;
         size_t buf_sz = std::min<size_t>(static_cast<size_t>(bytes), CHUNK);
         if (stage_buf.size() < buf_sz) stage_buf.resize(buf_sz);
@@ -403,42 +420,8 @@ void quantize_bf16_head_to_mxfp8_slab(const SpkwTensorEntry& e, SlabLoader& load
         uint64_t row_off = rb0 * 32;
         uint64_t cur_rows = std::min<uint64_t>(cur_rb * 32, rows - row_off);
         loader.reader.read_exact(e.data_offset + row_off * cols * 2, bf_strip.data(), cur_rows * cols * 2);
-        for (uint64_t lr = 0; lr < cur_rb; ++lr) {
-            uint64_t dr_lim = std::min<uint64_t>(32, cur_rows - lr * 32);
-            for (uint64_t cb = 0; cb < cblk; ++cb) {
-                float amax = 0.0f;
-                for (uint64_t dr = 0; dr < dr_lim; ++dr) {
-                    const uint16_t* rp = bf_strip.data() + (lr * 32 + dr) * cols + cb * 32;
-                    for (uint64_t dc = 0; dc < 32; ++dc) {
-                        uint32_t u = static_cast<uint32_t>(rp[dc]) << 16;
-                        float v; std::memcpy(&v, &u, 4);
-                        float av = std::fabs(v);
-                        if (av > amax) amax = av;
-                    }
-                }
-                uint8_t sc_u8 = 255;
-                float inv_sc = 0.0f;
-                if (std::isfinite(amax) && amax > 0.0f) {
-                    float raw_sc = amax / 448.0f;
-                    int exp_i = std::max(1, std::min(254, static_cast<int>(std::ceil(std::log2(std::max(raw_sc, 1e-37f)))) + 127));
-                    sc_u8 = static_cast<uint8_t>(exp_i);
-                    uint32_t su = static_cast<uint32_t>(sc_u8) << 23;
-                    float sc_f; std::memcpy(&sc_f, &su, 4);
-                    inv_sc = 1.0f / sc_f;
-                }
-                s_host[(rb0 + lr) * cblk + cb] = sc_u8;
-                for (uint64_t dr = 0; dr < dr_lim; ++dr) {
-                    const uint16_t* rp = bf_strip.data() + (lr * 32 + dr) * cols + cb * 32;
-                    uint8_t* qp = q_strip.data() + (lr * 32 + dr) * cols + cb * 32;
-                    for (uint64_t dc = 0; dc < 32; ++dc) {
-                        uint32_t u = static_cast<uint32_t>(rp[dc]) << 16;
-                        float v; std::memcpy(&v, &u, 4);
-                        __nv_fp8_e4m3 fq(std::max(-448.0f, std::min(448.0f, v * inv_sc)));
-                        qp[dc] = fq.__x;
-                    }
-                }
-            }
-        }
+        spkw_detail::quantize_bf16_strip_to_mxfp8(
+            bf_strip.data(), q_strip.data(), s_host.data(), rb0, cur_rb, cur_rows, cols, cblk);
         SPARK_CUDA_CHECK(cudaMemcpy(d_dst + row_off * cols, q_strip.data(), cur_rows * cols, cudaMemcpyHostToDevice));
     }
     SPARK_CUDA_CHECK(cudaMemcpy(s_dst, s_host.data(), sb, cudaMemcpyHostToDevice));
@@ -651,11 +634,12 @@ void WeightStore::load_spkw(const std::string& path, bool cuda_register) {
         }
     }
 
-    SlabLoader loader{reader, cuda_register, static_cast<const uint8_t*>(mapped_), gpu_slab, total_gpu_bytes, 0, {}};
+    SlabLoader loader(reader, cuda_register, static_cast<const uint8_t*>(mapped_), gpu_slab, total_gpu_bytes);
     for (uint32_t i = 0; i < header_.n_tensors; ++i) {
         MappedTensor t = populate_mapped_tensor(entries[i], header_, config_, pol, loader);
         tensors_.emplace(t.name, std::move(t));
     }
+    loader.stager.flush();
     if (cuda_register && fd_ >= 0) {
 #if defined(POSIX_FADV_DONTNEED)
         ::posix_fadvise(fd_, 0, 0, POSIX_FADV_DONTNEED);

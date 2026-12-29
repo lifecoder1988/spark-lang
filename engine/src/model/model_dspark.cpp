@@ -98,10 +98,10 @@ void DeepSeekV41Model::run_dspark_prefill_seed_dev(const __nv_bfloat16* mh_dev,
     for (int m = 0; m < cfg_.num_nextn_predict_layers; ++m) {
         const std::string ap = "mtp." + std::to_string(m) + ".attn.";
         kernels::launch_linear(mx_norm, weights_->get(ap + "wkv.weight"), kv_raw, seqlen, cfg_.head_dim, D, false, stream_);
-        detail::launch_rmsnorm_tensor(kv_raw, weights_->get(ap + "kv_norm.weight"), kv_norm, seqlen, cfg_.head_dim, cfg_.rms_norm_eps, stream_);
-        kernels::launch_apply_rope_tail(kv_norm, rope_cos_sw_.as<float>(), rope_sin_sw_.as<float>(),
-                                        pos_dev, seqlen, 1, cfg_.head_dim, cfg_.qk_rope_head_dim, false, stream_, rope_len_);
-        kernels::launch_act_quant_fp8_inplace(kv_norm, seqlen, cfg_.head_dim, stream_);
+        detail::launch_rmsnorm_rope_fp8_tensor(kv_raw, weights_->get(ap + "kv_norm.weight"),
+                                               rope_cos_sw_.as<float>(), rope_sin_sw_.as<float>(),
+                                               pos_dev, kv_norm, seqlen, cfg_.head_dim, cfg_.qk_rope_head_dim,
+                                               cfg_.rms_norm_eps, true, stream_, rope_len_);
 
         const int write_start = std::max(0, seqlen - win);
         const int write_n = seqlen - write_start;
@@ -321,10 +321,9 @@ void DeepSeekV41Model::dspark_run_mtp_attn_stage(int m,
             auto* mkv = scratch_.alloc<__nv_bfloat16>(cfg_.head_dim);
             auto* mkvn = scratch_.alloc<__nv_bfloat16>(cfg_.head_dim);
             kernels::launch_linear(ws.mx_norm, weights_->get(ap + "wkv.weight"), mkv, 1, cfg_.head_dim, ws.D, false, stream_);
-            detail::launch_rmsnorm_tensor(mkv, kvnw, mkvn, 1, cfg_.head_dim, cfg_.rms_norm_eps, stream_);
-            kernels::launch_apply_rope_tail(mkvn, rope_cos_sw_.as<float>(), rope_sin_sw_.as<float>(),
-                                            ws.mpos_dev, 1, 1, cfg_.head_dim, cfg_.qk_rope_head_dim, false, stream_, rope_len_);
-            kernels::launch_act_quant_fp8_inplace(mkvn, 1, cfg_.head_dim, stream_);
+            detail::launch_rmsnorm_rope_fp8_tensor(mkv, kvnw, rope_cos_sw_.as<float>(), rope_sin_sw_.as<float>(),
+                                                   ws.mpos_dev, mkvn, 1, cfg_.head_dim, cfg_.qk_rope_head_dim,
+                                                   cfg_.rms_norm_eps, true, stream_, rope_len_);
             SPARK_CUDA_CHECK(cudaMemcpyAsync(
                 mtp_window_kv_[m].as<__nv_bfloat16>() + static_cast<size_t>(cur_pos % ws.win) * cfg_.head_dim,
                 mkvn, static_cast<size_t>(cfg_.head_dim) * 2, cudaMemcpyDeviceToDevice, stream_));
@@ -337,22 +336,29 @@ void DeepSeekV41Model::dspark_run_mtp_attn_stage(int m,
                                         ws.dpos_dev, ws.B, n_local_heads_, cfg_.head_dim, cfg_.qk_rope_head_dim, false, stream_, rope_len_);
 
         kernels::launch_linear(ws.x_norm, weights_->get(ap + "wkv.weight"), ws.dkv, ws.B, cfg_.head_dim, ws.D, false, stream_);
-        detail::launch_rmsnorm_tensor(ws.dkv, kvnw, ws.dkvn, ws.B, cfg_.head_dim, cfg_.rms_norm_eps, stream_);
-        kernels::launch_apply_rope_tail(ws.dkvn, rope_cos_sw_.as<float>(), rope_sin_sw_.as<float>(),
-                                        ws.dpos_dev, ws.B, 1, cfg_.head_dim, cfg_.qk_rope_head_dim, false, stream_, rope_len_);
-        kernels::launch_act_quant_fp8_inplace(ws.dkvn, ws.B, cfg_.head_dim, stream_);
-
-        kernels::launch_concat_bf16_rows(mtp_window_kv_[m].as<__nv_bfloat16>(), ws.win * cfg_.head_dim,
-                                         ws.dkvn, ws.B * cfg_.head_dim, ws.kv_cat, stream_);
+        // Write draft kv_norm directly into mtp_window_kv_[m][win .. win + B - 1], eliminating 393 KiB/step dspark_kv_cat copy!
+        const bool direct_kv = (mtp_window_kv_[m].bytes() >= static_cast<size_t>(ws.win + ws.B) * cfg_.head_dim * sizeof(__nv_bfloat16));
+        __nv_bfloat16* dkvn_dst = direct_kv
+                                      ? (mtp_window_kv_[m].as<__nv_bfloat16>() + static_cast<size_t>(ws.win) * cfg_.head_dim)
+                                      : ws.dkvn;
+        detail::launch_rmsnorm_rope_fp8_tensor(ws.dkv, kvnw, rope_cos_sw_.as<float>(), rope_sin_sw_.as<float>(),
+                                               ws.dpos_dev, dkvn_dst, ws.B, cfg_.head_dim, cfg_.qk_rope_head_dim,
+                                               cfg_.rms_norm_eps, true, stream_, rope_len_);
+        const __nv_bfloat16* attn_kv_src = mtp_window_kv_[m].as<__nv_bfloat16>();
+        if (!direct_kv) {
+            kernels::launch_concat_bf16_rows(mtp_window_kv_[m].as<__nv_bfloat16>(), ws.win * cfg_.head_dim,
+                                             ws.dkvn, ws.B * cfg_.head_dim, ws.kv_cat, stream_);
+            attn_kv_src = ws.kv_cat;
+        }
 
         const auto* sink_t = weights_->find(ap + "attn_sink");
-        kernels::launch_csa2_sparse_attn(ws.q, ws.kv_cat, nullptr, nullptr,
+        kernels::launch_csa2_sparse_attn(ws.q, attn_kv_src, nullptr, nullptr,
                                          sink_t ? static_cast<const float*>(sink_t->data) : nullptr,
                                          ws.d_idxs_dev, ws.ao, ws.B, n_local_heads_, cfg_.head_dim, ws.win + ws.B, 0, ws.total_k,
                                          1.0f / std::sqrt(static_cast<float>(cfg_.head_dim)), stream_);
-        kernels::launch_apply_rope_tail(ws.ao, rope_cos_sw_.as<float>(), rope_sin_sw_.as<float>(),
-                                        ws.dpos_dev, ws.B, n_local_heads_, cfg_.head_dim, cfg_.qk_rope_head_dim, true, stream_, rope_len_);
-        kernels::launch_act_quant_fp8_inplace(ws.ao, ws.B * n_local_heads_, cfg_.head_dim, stream_);
+        kernels::launch_rope_inv_fp8_inplace(ws.ao, rope_cos_sw_.as<float>(), rope_sin_sw_.as<float>(),
+                                             ws.dpos_dev, ws.B, n_local_heads_, cfg_.head_dim, cfg_.qk_rope_head_dim,
+                                             true, stream_, rope_len_);
 
         const int gid = (n_local_heads_ * cfg_.head_dim) / n_local_groups_;
         kernels::launch_grouped_wo_a_tensor(ws.ao, weights_->get(ap + "wo_a.weight"),
@@ -491,12 +497,12 @@ std::vector<int32_t> DeepSeekV41Model::dspark_sample_markov_gpu(int32_t last_tok
                          ? dspark_mk_e_.as<__nv_bfloat16>()
                          : scratch_.alloc<__nv_bfloat16>(std::max(1, mr));
 
-    const bool use_opt_stop = (conf_threshold < 0.0f) || RuntimeConfig::global().optimal_stop;
-    const bool is_tp_moe = (!layer_moe_part_.empty() && layer_moe_part_[0].is_tp);
+    const bool use_opt_stop = (conf_threshold < 0.0f) || RuntimeConfig::optimal_stop_fast();
+    float step_ms = 22.0f, dt_moe = 3.5f;
+    get_dspark_optimal_stop_params(step_ms, dt_moe);
     float p_cum = 1.0f;
     float exp_toks = 1.0f;
-    float step_ms = is_tp_moe ? 26.0f : 34.0f;
-    const float dt_moe = is_tp_moe ? 4.3f : 6.8f;
+    const bool use_repl_mk = (dspark_mk_emb_full_.bytes() >= static_cast<size_t>(cfg_.vocab_size) * std::max(1, mr) * sizeof(__nv_bfloat16));
 
     std::vector<int32_t> drafted;
     int32_t prev_id = last_tok;
@@ -504,10 +510,11 @@ std::vector<int32_t> DeepSeekV41Model::dspark_sample_markov_gpu(int32_t last_tok
         float* row_local = logits_local_.as<float>() + static_cast<size_t>(i) * ws.local_v;
         bool has_mke = false;
         if (mk_emb && mk_head) {
-            const bool ms = (mk_emb->shape[0] < cfg_.vocab_size);
+            const bool ms = !use_repl_mk && (mk_emb->shape[0] < cfg_.vocab_size);
+            const auto* mk_ptr = use_repl_mk ? dspark_mk_emb_full_.as<__nv_bfloat16>()
+                                             : static_cast<const __nv_bfloat16*>(mk_emb->data);
             kernels::launch_parallel_embedding_scalar(
-                prev_id, static_cast<const __nv_bfloat16*>(mk_emb->data),
-                mk_e_dev, mr, ms ? ws.v_start : 0, ms ? ws.v_count : cfg_.vocab_size, stream_);
+                prev_id, mk_ptr, mk_e_dev, mr, ms ? ws.v_start : 0, ms ? ws.v_count : cfg_.vocab_size, stream_);
             if (ms && comm_->world_size() > 1) {
                 comm_->all_reduce_sum_bf16(reinterpret_cast<uint16_t*>(mk_e_dev), mr, stream_);
             }
@@ -527,14 +534,15 @@ std::vector<int32_t> DeepSeekV41Model::dspark_sample_markov_gpu(int32_t last_tok
         int32_t sec_tok = dspark_step_host_->second_idx;
         float clogit = has_conf ? dspark_step_host_->clogit : 0.0f;
         if (comm_->world_size() > 1) {
-            struct DraftArgConf { float val; int32_t idx; float sval; int32_t sidx; float clogit; };
-            DraftArgConf my_ac{best_val, tok, sec_val, sec_tok, clogit};
+            struct DraftArgConf { float val; int32_t idx; float sval; int32_t sidx; float clogit; float b_ms; float s_ms; };
+            DraftArgConf my_ac{best_val, tok, sec_val, sec_tok, clogit, step_ms, dt_moe};
             DraftArgConf all_ac[16];
             std::vector<DraftArgConf> all_ac_vec;
             DraftArgConf* ac_ptr = (comm_->world_size() <= 16)
                                        ? all_ac
                                        : (all_ac_vec.resize(static_cast<size_t>(comm_->world_size())), all_ac_vec.data());
             comm_->all_gather_bytes_host(&my_ac, ac_ptr, sizeof(DraftArgConf));
+            if (i == 0) { step_ms = ac_ptr[0].b_ms; dt_moe = ac_ptr[0].s_ms; }
             if (ws.local_v < cfg_.vocab_size) {
                 float bv = -INFINITY, sv = -INFINITY;
                 int32_t bi = 0, si = -1;
@@ -551,15 +559,9 @@ std::vector<int32_t> DeepSeekV41Model::dspark_sample_markov_gpu(int32_t last_tok
                     push_cand(ac_ptr[w].val, ac_ptr[w].idx);
                     push_cand(ac_ptr[w].sval, ac_ptr[w].sidx);
                 }
-                best_val = bv;
-                tok = bi;
-                sec_val = sv;
-                sec_tok = si;
+                best_val = bv; tok = bi; sec_val = sv; sec_tok = si;
             } else {
-                best_val = ac_ptr[0].val;
-                tok = ac_ptr[0].idx;
-                sec_val = ac_ptr[0].sval;
-                sec_tok = ac_ptr[0].sidx;
+                best_val = ac_ptr[0].val; tok = ac_ptr[0].idx; sec_val = ac_ptr[0].sval; sec_tok = ac_ptr[0].sidx;
             }
             if (has_conf) clogit = ac_ptr[0].clogit;
         }
@@ -572,7 +574,11 @@ std::vector<int32_t> DeepSeekV41Model::dspark_sample_markov_gpu(int32_t last_tok
         if (out_conf) out_conf->push_back(conf_prob);
         if (use_opt_stop) {
             p_cum *= conf_prob;
-            if (p_cum < (dt_moe * exp_toks / step_ms)) break;
+            if (i == 0) {
+                if (conf_prob < 0.18f) break;  // Sunk-cost guard: draft forward already paid!
+            } else if (p_cum < (dt_moe * exp_toks / step_ms)) {
+                break;
+            }
             exp_toks += p_cum;
             step_ms += dt_moe;
         } else if (conf_prob < conf_threshold) {
@@ -580,6 +586,7 @@ std::vector<int32_t> DeepSeekV41Model::dspark_sample_markov_gpu(int32_t last_tok
         }
         drafted.push_back(tok);
         prev_id = tok;
+        if (tok == cfg_.eos_token_id) break;
     }
     return drafted;
 }
@@ -680,6 +687,7 @@ std::vector<int32_t> DeepSeekV41Model::dspark_sample_markov_fallback(int32_t las
         if (conf_prob < conf_threshold) break;
         drafted.push_back(tok);
         prev_id = tok;
+        if (tok == cfg_.eos_token_id) break;
     }
     return drafted;
 }
@@ -698,31 +706,51 @@ std::vector<int32_t> DeepSeekV41Model::run_dspark_draft_dev(int32_t last_tok,
     DSparkDraftWorkspace ws;
     dspark_prepare_draft_workspace(last_tok, mh_last_dev, cur_pos, main_kv_already_seeded, ws);
 
-    for (int m = 0; m < cfg_.num_nextn_predict_layers; ++m) {
-        dspark_run_mtp_attn_stage(m, cur_pos, main_kv_already_seeded, ws);
-        dspark_run_mtp_ffn_stage(m, ws);
-    }
-
     const std::string last_p = "mtp." + std::to_string(cfg_.num_nextn_predict_layers - 1) + ".";
     const auto& head_w = weights_->get("head.weight");
-    auto head_body = [&]() {
-        if (ws.can_graph && cfg_.num_nextn_predict_layers > 0) {
-            if (use_bf16_rdma_ || comm_->world_size() == 1) {
-                kernels::launch_hc_post_bf16_update(
-                    ws.sub_out, ws.h_next, ws.ffn_post, ws.ffn_comb, ws.h_d, ws.pre_d, ws.ffn_pre, ws.B, ws.D, ws.hc, stream_);
-            } else {
-                kernels::launch_hc_post_f32_update(
-                    ws.y_acc_f32, ws.h_next, ws.ffn_post, ws.ffn_comb, ws.h_d, ws.pre_d, ws.ffn_pre, ws.B, ws.D, ws.hc, stream_);
-            }
+    const bool ran_whole = ws.can_graph && main_kv_already_seeded && !mtp_window_kv_.empty() &&
+                           run_or_capture_dspark_whole_graph(
+                               mtp_window_kv_[0].data(), logits_local_.data(), [&]() {
+                                   const bool saved_cg = ws.can_graph;
+                                   ws.can_graph = false;
+                                   kernels::launch_dspark_broadcast_hc_init(
+                                       ws.emb0_dev, noise_emb_dev_.as<__nv_bfloat16>(), ws.h_d, ws.pre_d,
+                                       ws.B, ws.D, ws.hc, stream_);
+                                   for (int m = 0; m < cfg_.num_nextn_predict_layers; ++m) {
+                                       dspark_run_mtp_attn_stage(m, cur_pos, true, ws);
+                                       dspark_run_mtp_ffn_stage(m, ws);
+                                   }
+                                   kernels::launch_hc_pre(ws.h_d, ws.pre_d, ws.x_col, ws.B, ws.D, ws.hc, stream_);
+                                   detail::launch_rmsnorm_tensor(ws.x_col, weights_->get(last_p + "norm.weight"),
+                                                                 ws.x_norm, ws.B, ws.D, cfg_.rms_norm_eps, stream_);
+                                   kernels::launch_linear_f32_out(ws.x_norm, head_w, logits_local_.as<float>(),
+                                                                  ws.B, ws.local_v, ws.D, false, stream_);
+                                   ws.can_graph = saved_cg;
+                               });
+    if (!ran_whole) {
+        for (int m = 0; m < cfg_.num_nextn_predict_layers; ++m) {
+            dspark_run_mtp_attn_stage(m, cur_pos, main_kv_already_seeded, ws);
+            dspark_run_mtp_ffn_stage(m, ws);
         }
-        kernels::launch_hc_pre(ws.h_d, ws.pre_d, ws.x_col, ws.B, ws.D, ws.hc, stream_);
-        detail::launch_rmsnorm_tensor(ws.x_col, weights_->get(last_p + "norm.weight"), ws.x_norm, ws.B, ws.D, cfg_.rms_norm_eps, stream_);
-        kernels::launch_linear_f32_out(ws.x_norm, head_w, logits_local_.as<float>(), ws.B, ws.local_v, ws.D, false, stream_);
-    };
-    if (ws.can_graph) {
-        detail::run_or_capture_graph(dspark_head_graph_, dspark_head_warmed_, stream_, head_body);
-    } else {
-        head_body();
+        auto head_body = [&]() {
+            if (ws.can_graph && cfg_.num_nextn_predict_layers > 0) {
+                if (use_bf16_rdma_ || comm_->world_size() == 1) {
+                    kernels::launch_hc_post_bf16_update(
+                        ws.sub_out, ws.h_next, ws.ffn_post, ws.ffn_comb, ws.h_d, ws.pre_d, ws.ffn_pre, ws.B, ws.D, ws.hc, stream_);
+                } else {
+                    kernels::launch_hc_post_f32_update(
+                        ws.y_acc_f32, ws.h_next, ws.ffn_post, ws.ffn_comb, ws.h_d, ws.pre_d, ws.ffn_pre, ws.B, ws.D, ws.hc, stream_);
+                }
+            }
+            kernels::launch_hc_pre(ws.h_d, ws.pre_d, ws.x_col, ws.B, ws.D, ws.hc, stream_);
+            detail::launch_rmsnorm_tensor(ws.x_col, weights_->get(last_p + "norm.weight"), ws.x_norm, ws.B, ws.D, cfg_.rms_norm_eps, stream_);
+            kernels::launch_linear_f32_out(ws.x_norm, head_w, logits_local_.as<float>(), ws.B, ws.local_v, ws.D, false, stream_);
+        };
+        if (ws.can_graph) {
+            detail::run_or_capture_graph(dspark_head_graph_, dspark_head_warmed_, stream_, head_body);
+        } else {
+            head_body();
+        }
     }
 
     const auto* mk_head = weights_->find(last_p + "markov_head.head.weight");

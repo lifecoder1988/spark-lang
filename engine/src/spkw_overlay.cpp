@@ -389,6 +389,55 @@ void WeightStore::apply_overlay(const std::string& spko_path,
     const auto* entries = reinterpret_cast<const SpkwTensorEntry*>(base + oh.table_offset);
     OverlayDestMemory mem{resident_bytes_, owned_cuda_buffers_, owned_host_buffers_};
 
+    // Pre-validate every matching entry read-only BEFORE mutating any resident tensor (strong exception safety).
+    for (uint32_t i = 0; i < oh.n_tensors; ++i) {
+        const SpkwTensorEntry& e = entries[i];
+        std::string name(e.name, strnlen(e.name, sizeof(e.name)));
+        auto it = tensors_.find(name);
+        if (it == tensors_.end()) continue;
+        const MappedTensor& dst = it->second;
+        bool need_col_slice = (e.ndims == 2 && dst.ndims == 2 &&
+                               e.shape[0] == dst.shape[0] && e.shape[1] > dst.shape[1]);
+        if (!need_col_slice) {
+            if (e.ndims != static_cast<uint32_t>(dst.ndims)) {
+                throw std::runtime_error("Overlay ndims mismatch for: " + name);
+            }
+            for (int d = 0; d < dst.ndims; ++d) {
+                if (e.shape[d] != dst.shape[d]) {
+                    throw std::runtime_error("Overlay shape mismatch for: " + name);
+                }
+            }
+            continue;
+        }
+        int64_t rows = e.shape[0], full_cols = e.shape[1];
+        if (rows <= 0 || full_cols <= 0 || full_cols > std::numeric_limits<int>::max()) {
+            throw std::runtime_error("Invalid overlay slice dimensions for: " + name);
+        }
+        int col_start = 0, col_count = 0;
+        resolve_overlay_col_shard(name, full_cols, config_, header_, col_start, col_count);
+        if (col_count != dst.shape[1]) {
+            throw std::runtime_error("Overlay column slice width mismatch for: " + name);
+        }
+        const auto dt = static_cast<TensorDType>(e.dtype);
+        size_t elem_bytes = dtype_elem_bytes_for_slice(dt, name);
+        uint64_t expected_full_bytes = checked_mul_u64(
+            checked_mul_u64(static_cast<uint64_t>(rows), static_cast<uint64_t>(full_cols), "overlay full elems"),
+            static_cast<uint64_t>(elem_bytes), "overlay full bytes");
+        if (e.data_bytes < expected_full_bytes) {
+            throw std::runtime_error("Overlay data_bytes too small for slice: " + name);
+        }
+        if (e.scale_bytes > 0 && dt == TensorDType::MXFP8_UE8M0) {
+            if ((col_start % 32) != 0) {
+                throw std::runtime_error("MXFP8 overlay col_start not divisible by 32 for: " + name);
+            }
+            uint64_t sb_rows = (static_cast<uint64_t>(rows) + 31ULL) / 32ULL;
+            uint64_t sb_full_cols = (static_cast<uint64_t>(full_cols) + 31ULL) / 32ULL;
+            if (e.scale_bytes < checked_mul_u64(sb_rows, sb_full_cols, "overlay scale full")) {
+                throw std::runtime_error("Overlay scale_bytes too small for MXFP8 slice: " + name);
+            }
+        }
+    }
+
     int applied = 0;
     for (uint32_t i = 0; i < oh.n_tensors; ++i) {
         const SpkwTensorEntry& e = entries[i];

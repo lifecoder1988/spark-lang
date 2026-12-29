@@ -121,6 +121,7 @@ void DeepSeekV41Model::generate_match_and_restore_radix(const std::vector<int32_
         }
     }
     if (ctx.matched_len > 0 && matched_snap) {
+        ctx.matched_snap = matched_snap;
         restore_kv_snapshot(*matched_snap, prompt_tokens);
         if (ctx.use_spec && !matched_snap->has_mtp_kv) {
             for (auto& mkv : mtp_window_kv_) mkv.zero(stream_);
@@ -168,11 +169,18 @@ bool DeepSeekV41Model::generate_run_prefill(const std::vector<int32_t>& prompt_t
                 ctx.topk_pairs.clear();
                 detail::ArgmaxCancelGuard cancel_guard((ctx.use_gpu_greedy || ctx.use_gpu_topk) &&
                                                        is_last_chunk && ctx.prefill_cancelled);
-                ctx.logits = forward_internal(chunk, prefill_pos, false, ctx.use_spec,
+                const bool need_seed = ctx.use_spec && ctx.mh_stride > 0 &&
+                                       (is_last_chunk || (ctx.use_radix && step_end == seg_end) ||
+                                        (prompt_aligned - step_end) < cfg_.sliding_window);
+                ctx.logits = forward_internal(chunk, prefill_pos, false, need_seed,
                                               (ctx.use_gpu_greedy && is_last_chunk) ? &ctx.greedy_ids : nullptr,
                                               ctx.has_images ? images : nullptr,
                                               (ctx.use_gpu_topk && is_last_chunk) ? ctx.eff_gpu_topk : 0,
-                                              (ctx.use_gpu_topk && is_last_chunk) ? &ctx.topk_pairs : nullptr);
+                                              (ctx.use_gpu_topk && is_last_chunk) ? &ctx.topk_pairs : nullptr,
+                                              is_last_chunk);
+                if (is_last_chunk && (ctx.use_gpu_greedy || ctx.use_gpu_topk) && detail::last_argmax_saw_cancel()) {
+                    ctx.prefill_cancelled = true;
+                }
             }
             const int cap_rows = std::min(c_len, std::max(1, cfg_.sliding_window + block_pad));
             const int mh_base_pos = prefill_pos + (c_len - cap_rows);
@@ -182,7 +190,10 @@ bool DeepSeekV41Model::generate_run_prefill(const std::vector<int32_t>& prompt_t
                 ctx.pending_radix_snap_len = prompt_aligned;
                 ctx.last_cap_rows = cap_rows;
             }
-            if (ctx.use_spec && ctx.mh_stride > 0) {
+            const bool need_seed_now = ctx.use_spec && ctx.mh_stride > 0 &&
+                                       (is_last_chunk || (ctx.use_radix && step_end == seg_end) ||
+                                        (prompt_aligned - step_end) < cfg_.sliding_window);
+            if (need_seed_now) {
                 const int diff = want_prompt_snap ? (ctx.prompt_len - prompt_aligned) : 0;
                 const int seed_rows = (diff > 0 && diff < cap_rows) ? (cap_rows - diff) : cap_rows;
                 run_dspark_prefill_seed_dev(main_hidden_dev_.as<__nv_bfloat16>(), mh_base_pos, seed_rows);
@@ -206,7 +217,8 @@ bool DeepSeekV41Model::generate_run_prefill(const std::vector<int32_t>& prompt_t
             }
             radix_cache_->insert_prefix(
                 prompt_tokens,
-                capture_kv_snapshot(prefill_pos, last_mh_snap.empty() ? nullptr : &last_mh_snap, ctx.use_spec));
+                capture_kv_snapshot(prefill_pos, last_mh_snap.empty() ? nullptr : &last_mh_snap,
+                                    ctx.use_spec, ctx.matched_snap.get()));
         }
     }
     return true;
@@ -231,7 +243,8 @@ void DeepSeekV41Model::generate_commit_prompt_radix(const std::vector<int32_t>& 
         }
         radix_cache_->insert_prefix(
             prompt_tokens,
-            capture_kv_snapshot(snap_len, mh_snap.empty() ? nullptr : &mh_snap, has_aligned_mtp));
+            capture_kv_snapshot(snap_len, mh_snap.empty() ? nullptr : &mh_snap,
+                                has_aligned_mtp, ctx.matched_snap.get()));
     }
     if (has_aligned_mtp && diff > 0 && !ctx.cancelled_any) {
         run_dspark_prefill_seed_dev(
@@ -248,11 +261,13 @@ int32_t DeepSeekV41Model::generate_select_next_token(std::vector<float>& step_lo
                                                      bool already_cancelled,
                                                      GenerateCtx& ctx,
                                                      bool& out_cancelled) {
-    out_cancelled = already_cancelled;
-    if (ctx.use_gpu_greedy && !g_ids.empty()) return g_ids[0];
+    out_cancelled = already_cancelled || (comm_->world_size() == 1 && should_stop && should_stop());
+    if (ctx.use_gpu_greedy && !g_ids.empty()) {
+        return out_cancelled ? cfg_.eos_token_id : g_ids[0];
+    }
     int32_t tok = cfg_.eos_token_id;
     if (comm_->rank() == 0) {
-        if (already_cancelled || (should_stop && should_stop())) {
+        if (out_cancelled || (should_stop && should_stop())) {
             out_cancelled = true;
             tok = cfg_.eos_token_id;
         } else if (ctx.use_gpu_topk && static_cast<int>(ctx.topk_pairs.size()) >= ctx.eff_gpu_topk) {
@@ -263,9 +278,13 @@ int32_t DeepSeekV41Model::generate_select_next_token(std::vector<float>& step_lo
         }
     }
     if (comm_->world_size() > 1) {
-        std::vector<int32_t> all_toks(static_cast<size_t>(comm_->world_size()), cfg_.eos_token_id);
-        comm_->all_gather_bytes_host(&tok, all_toks.data(), sizeof(int32_t));
-        tok = all_toks[0];
+        struct SyncTokCancel { int32_t tok; int32_t cancelled; };
+        SyncTokCancel local_tc{tok, out_cancelled ? 1 : 0};
+        std::vector<SyncTokCancel> all_tc(static_cast<size_t>(comm_->world_size()),
+                                          SyncTokCancel{cfg_.eos_token_id, 0});
+        comm_->all_gather_bytes_host(&local_tc, all_tc.data(), sizeof(SyncTokCancel));
+        tok = all_tc[0].tok;
+        out_cancelled = (all_tc[0].cancelled != 0);
     }
     return tok;
 }
@@ -333,12 +352,17 @@ void DeepSeekV41Model::generate_verify_and_commit_spec(
     ctx.topk_pairs.clear();
     bool verify_cancelled = (comm_->rank() == 0 && should_stop && should_stop());
     std::vector<float> all_l;
+    const auto t_ver0 = (comm_->rank() == 0) ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     {
         detail::ArgmaxCancelGuard cancel_guard((ctx.is_greedy || ctx.use_gpu_topk) && verify_cancelled);
         all_l = forward_internal(verify_in, ctx.cur_pos, true, ctx.use_spec,
                                  ctx.is_greedy ? &ctx.greedy_ids : nullptr, nullptr,
                                  ctx.use_gpu_topk ? ctx.eff_gpu_topk : 0,
                                  ctx.use_gpu_topk ? &ctx.topk_pairs : nullptr);
+    }
+    if (comm_->rank() == 0 && !verify_cancelled) {
+        update_dspark_timing_ema(static_cast<int>(verify_in.size()),
+                                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_ver0).count());
     }
 
     std::vector<int32_t> verify_toks;
@@ -411,10 +435,12 @@ void DeepSeekV41Model::generate_verify_and_commit_spec(
         run_dspark_prefill_seed_dev(main_hidden_dev_.as<__nv_bfloat16>(), old_cur_pos, advance);
     }
     if (ctx.use_spec && ctx.mh_stride > 0) {
-        SPARK_CUDA_CHECK(cudaMemcpyAsync(
-            last_mh_dev_.data(),
-            main_hidden_dev_.as<__nv_bfloat16>() + static_cast<size_t>(advance - 1) * ctx.mh_stride,
-            ctx.mh_stride * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream_));
+        if (ctx.use_radix && ((ctx.cur_pos + advance) % ctx.block_toks == 0)) {
+            SPARK_CUDA_CHECK(cudaMemcpyAsync(
+                last_mh_dev_.data(),
+                main_hidden_dev_.as<__nv_bfloat16>() + static_cast<size_t>(advance - 1) * ctx.mh_stride,
+                ctx.mh_stride * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream_));
+        }
         ctx.has_last_mh = true;
     }
     ctx.cur_pos += advance;
@@ -517,12 +543,16 @@ bool DeepSeekV41Model::generate_run_plain_step(const GenerationParams& params,
     ctx.greedy_ids.clear();
     ctx.topk_pairs.clear();
     const bool step_cancel = (comm_->rank() == 0 && should_stop && should_stop());
+    const auto t_pln0 = (comm_->rank() == 0) ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     {
         detail::ArgmaxCancelGuard cancel_guard((ctx.use_gpu_greedy || ctx.use_gpu_topk) && step_cancel);
         ctx.logits = forward_internal({ctx.next_tok}, ctx.cur_pos, false, ctx.use_spec,
                                       ctx.use_gpu_greedy ? &ctx.greedy_ids : nullptr, nullptr,
                                       ctx.use_gpu_topk ? ctx.eff_gpu_topk : 0,
                                       ctx.use_gpu_topk ? &ctx.topk_pairs : nullptr);
+    }
+    if (comm_->rank() == 0 && !step_cancel) {
+        update_dspark_timing_ema(1, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pln0).count());
     }
     ++ctx.cur_pos;
     bool tok_cancelled = false;
@@ -537,9 +567,11 @@ bool DeepSeekV41Model::generate_run_plain_step(const GenerationParams& params,
     if (on_token) on_token(ctx.next_tok);
     if (ctx.use_spec && ctx.mh_stride > 0) {
         run_dspark_prefill_seed_dev(main_hidden_dev_.as<__nv_bfloat16>(), ctx.cur_pos - 1, 1);
-        SPARK_CUDA_CHECK(cudaMemcpyAsync(
-            last_mh_dev_.data(), main_hidden_dev_.data(),
-            ctx.mh_stride * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream_));
+        if (ctx.use_radix && (ctx.cur_pos % ctx.block_toks == 0)) {
+            SPARK_CUDA_CHECK(cudaMemcpyAsync(
+                last_mh_dev_.data(), main_hidden_dev_.data(),
+                ctx.mh_stride * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream_));
+        }
         ctx.has_last_mh = true;
     }
     return true;
@@ -558,7 +590,8 @@ void DeepSeekV41Model::generate_commit_final_radix(const GenerateCtx& ctx) {
     }
     radix_cache_->insert_prefix(
         token_history_,
-        capture_kv_snapshot(ctx.cur_pos, last_mh_snap.empty() ? nullptr : &last_mh_snap, ctx.use_spec));
+        capture_kv_snapshot(ctx.cur_pos, last_mh_snap.empty() ? nullptr : &last_mh_snap,
+                            ctx.use_spec, ctx.matched_snap.get()));
 }
 
 std::vector<int32_t> DeepSeekV41Model::generate(

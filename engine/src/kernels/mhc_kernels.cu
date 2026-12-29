@@ -17,25 +17,24 @@ __global__ void hc_mixes_proj_warp_kernel(
     int mix_hc) {
     const int gw = blockIdx.x * 4 + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
-    const int total_warps = mix_hc * kHcSplitK;
+    const int total_warps = mix_hc * kHcWarpSplitK;
 
     pdl_wait_producer();
     if (gw < total_warps) {
         const int m = gw % mix_hc;
         const int ksplit = gw / mix_hc;
         const int n8 = hc_dim >> 3;
-        const int chunk = (n8 + kHcSplitK - 1) / kHcSplitK;
+        const int chunk = (n8 + kHcWarpSplitK - 1) / kHcWarpSplitK;
         const int i_beg = ksplit * chunk;
         const int i_end = min(n8, i_beg + chunk);
         const float4* f4 = reinterpret_cast<const float4*>(hc_fn + static_cast<size_t>(m) * hc_dim);
+        const uint4* x_base = reinterpret_cast<const uint4*>(x);
+        const size_t x_stride = static_cast<size_t>(hc_dim) >> 3;
 
-        const uint4* x8_ptrs[MAX_T];
         float acc[MAX_T];
         float sq[MAX_T];
         #pragma unroll
         for (int lt = 0; lt < MAX_T; ++lt) {
-            int tok = (EXACT_T || lt < n_tokens) ? lt : 0;
-            x8_ptrs[lt] = reinterpret_cast<const uint4*>(x + static_cast<size_t>(tok) * hc_dim);
             acc[lt] = 0.0f;
             sq[lt] = 0.0f;
         }
@@ -58,7 +57,7 @@ __global__ void hc_mixes_proj_warp_kernel(
             #pragma unroll
             for (int lt = 0; lt < MAX_T; ++lt) {
                 if (EXACT_T || lt < n_tokens) {
-                    uint4 xv = __ldg(x8_ptrs[lt] + i);
+                    uint4 xv = __ldg(x_base + static_cast<size_t>(lt) * x_stride + i);
                     const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
                     float2 a0 = __bfloat1622float2(x2[0]);
                     float2 a1 = __bfloat1622float2(x2[1]);
@@ -88,10 +87,10 @@ __global__ void hc_mixes_proj_warp_kernel(
         for (int lt = 0; lt < MAX_T; ++lt) {
             if (EXACT_T || lt < n_tokens) {
                 float s = hc_warp_reduce_sum(acc[lt]);
-                if (lane == 0) raw_mix_out[(static_cast<size_t>(lt) * 65 + m) * kHcSplitK + ksplit] = s;
+                if (lane == 0) raw_mix_out[(static_cast<size_t>(lt) * 65 + m) * kHcWarpSplitK + ksplit] = s;
                 if (m == 0) {
                     float q = hc_warp_reduce_sum(sq[lt]);
-                    if (lane == 0) raw_mix_out[(static_cast<size_t>(lt) * 65 + 64) * kHcSplitK + ksplit] = q;
+                    if (lane == 0) raw_mix_out[(static_cast<size_t>(lt) * 65 + 64) * kHcWarpSplitK + ksplit] = q;
                 }
             }
         }
@@ -176,7 +175,8 @@ __global__ void hc_mixes_proj_kernel(
     }
 }
 
-// Stage 2: Exact 20-iter Sinkhorn-Knopp doubly stochastic projection (Grid = n_tokens, Block = 32)
+// Stage 2: Exact 20-iter Sinkhorn-Knopp doubly stochastic projection (Grid = n_tokens, Block = 32, float4 sum!)
+template <int SPLIT_K>
 __global__ void hc_sinkhorn_finalize_kernel(
     const float* __restrict__ raw_mix,
     const float* __restrict__ hc_scale,
@@ -191,12 +191,21 @@ __global__ void hc_sinkhorn_finalize_kernel(
     float hc_eps) {
     pdl_wait_producer();
     const int tok = blockIdx.x;
-    const float* rm = raw_mix + static_cast<size_t>(tok) * 65 * kHcSplitK;
+    const float* rm = raw_mix + static_cast<size_t>(tok) * 65 * SPLIT_K;
     auto sum_k = [&](int idx) -> float {
-        const float* p = rm + idx * kHcSplitK;
+        const float* p = rm + idx * SPLIT_K;
         float s = 0.0f;
-        #pragma unroll
-        for (int k = 0; k < kHcSplitK; ++k) s += p[k];
+        if constexpr ((SPLIT_K & 3) == 0) {
+            const float4* p4 = reinterpret_cast<const float4*>(p);
+            #pragma unroll
+            for (int k4 = 0; k4 < SPLIT_K / 4; ++k4) {
+                const float4 v = p4[k4];
+                s += (v.x + v.y) + (v.z + v.w);
+            }
+        } else {
+            #pragma unroll
+            for (int k = 0; k < SPLIT_K; ++k) s += p[k];
+        }
         return s;
     };
 
@@ -327,7 +336,7 @@ struct HcScratch {
                         throw std::runtime_error("HcScratch: cannot allocate new stream slot during CUDA Graph capture");
                     }
                     float* sb = nullptr;
-                    SPARK_CUDA_CHECK(cudaMalloc(&sb, static_cast<size_t>(kSmallTokens) * 65 * kHcSplitK * sizeof(float)));
+                    SPARK_CUDA_CHECK(cudaMalloc(&sb, static_cast<size_t>(kSmallTokens) * 65 * kHcWarpSplitK * sizeof(float)));
                     slots[i].stream = stream;
                     slots[i].small_buf = sb;
                     slots[i].used = true;
@@ -714,10 +723,12 @@ void launch_hc_mixes_sinkhorn(
     float* raw_mix = g_hc_scratch.ensure(n_tokens, stream);
     const int hc_dim = hc_mult * dim;
     const bool aligned16 = (((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(hc_fn)) & 15u) == 0u);
+    bool used_warp_sk = false;
     if (n_tokens > 32 && hc_mult == 4 && (dim & 15) == 0 && aligned16) {
         detail::launch_hc_mixes_proj_multi(x, hc_fn, raw_mix, n_tokens, dim, hc_mult, mix_hc, aligned16, stream);
     } else if (n_tokens >= 1 && n_tokens <= 8 && (hc_dim & 7) == 0 && aligned16) {
-        dim3 pgrid((mix_hc * kHcSplitK + 3) / 4);
+        used_warp_sk = true;
+        dim3 pgrid((mix_hc * kHcWarpSplitK + 3) / 4);
         if (n_tokens == 1) {
             launch_pdl(hc_mixes_proj_warp_kernel<1, true>, pgrid, dim3(128), 0, stream, x, hc_fn, raw_mix, n_tokens, hc_dim, mix_hc);
         } else if (n_tokens == 5) {
@@ -736,9 +747,15 @@ void launch_hc_mixes_sinkhorn(
             x, hc_fn, raw_mix, dim, hc_mult, mix_hc);
         SPARK_KERNEL_CHECK();
     }
-    launch_pdl(hc_sinkhorn_finalize_kernel, dim3(n_tokens), dim3(32), 0, stream,
-        raw_mix, hc_scale, hc_base, pre_out, post_out, comb_out,
-        dim, hc_mult, sinkhorn_iters, norm_eps, hc_eps);
+    if (used_warp_sk) {
+        launch_pdl(hc_sinkhorn_finalize_kernel<kHcWarpSplitK>, dim3(n_tokens), dim3(32), 0, stream,
+            raw_mix, hc_scale, hc_base, pre_out, post_out, comb_out,
+            dim, hc_mult, sinkhorn_iters, norm_eps, hc_eps);
+    } else {
+        launch_pdl(hc_sinkhorn_finalize_kernel<kHcSplitK>, dim3(n_tokens), dim3(32), 0, stream,
+            raw_mix, hc_scale, hc_base, pre_out, post_out, comb_out,
+            dim, hc_mult, sinkhorn_iters, norm_eps, hc_eps);
+    }
 }
 
 void launch_hc_mean_capture(

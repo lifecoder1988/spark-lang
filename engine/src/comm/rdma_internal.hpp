@@ -49,7 +49,15 @@ constexpr int MAX_RDMA_RAILS = 4;                     // Up to 4 ConnectX-7 HCAs
 constexpr int MAX_PEER_RAILS = 2;                     // Up to 2 parallel rails per peer edge (400GbE)
 
 inline size_t dual_rail_threshold_bytes() {
-    return RuntimeConfig::global().rdma_dual_kb * 1024ULL;
+    return RuntimeConfig::rdma_dual_kb_fast() * 1024ULL;
+}
+
+inline void cpu_relax_spin() noexcept {
+#if defined(__aarch64__)
+    asm volatile("yield" ::: "memory");
+#elif defined(__x86_64__)
+    __builtin_ia32_pause();
+#endif
 }
 
 #pragma pack(push, 1)
@@ -156,6 +164,8 @@ struct PeerRailQp {
     bool recv_slot_has_ev[2] = {false, false};
     cudaEvent_t send_h2d_ev = nullptr;
     bool send_h2d_busy = false;
+    uint32_t pending_send_cq = 0;
+    uint32_t unsignaled_since_sig = 0;
 };
 
 struct PeerConn {
@@ -194,6 +204,13 @@ public:
     AsyncCommHandle all_reduce_sum_bf16_async(uint16_t* buf, size_t count, cudaStream_t compute_stream) override;
     void wait_all_reduce_async(AsyncCommHandle handle, cudaStream_t compute_stream) override;
     bool has_c2c_pipelined_allreduce() const noexcept override { return cluster_c2c_async_ok_; }
+    bool has_c2c_graph_capture() const noexcept override {
+        return cluster_c2c_async_ok_ && gpu_graph_base_seq_dev_ != nullptr;
+    }
+    uint64_t begin_c2c_graph_capture(cudaStream_t stream) override;
+    size_t end_c2c_graph_capture(uint64_t plan_id) override;
+    void prepare_c2c_graph_replay(uint64_t plan_id, cudaStream_t stream) override;
+    void destroy_c2c_graph_plan(uint64_t plan_id) noexcept override;
     void all_gather_f32(const float* sendbuf, float* recvbuf, size_t local_count, cudaStream_t stream) override;
     void all_gather_bytes_host(const void* sendbuf, void* recvbuf, size_t local_bytes) override;
     void broadcast_i32(int32_t* buf, size_t count, int root, cudaStream_t stream) override;
@@ -256,7 +273,7 @@ private:
 
     void init_overlap_worker();
     void stop_overlap_worker() noexcept;
-    void drain_overlap_worker();
+    void drain_overlap_worker(bool require_host_sync = true);
     void overlap_worker_loop();
     void all_reduce_bf16_on_stream(uint16_t* buf, size_t count, cudaStream_t stream);
 
@@ -264,12 +281,22 @@ private:
     void stop_c2c_async_proxy() noexcept;
     void drain_async_c2c(bool sync_gpu_stream = false);
     void c2c_proxy_worker_loop();
-    void c2c_proxy_exec_2node(uint64_t seq, size_t tx_off, size_t rx_off, size_t b0, size_t b1, bool dual_rail);
-    void c2c_proxy_exec_3node(uint64_t seq, size_t tx_off, size_t rx_off, size_t b0, size_t b1, bool dual_rail, bool share_lo);
+    void c2c_proxy_wait_tx_doorbell(uint64_t seq, const char* tag);
+    void c2c_proxy_reap_send_cqs(bool block_all);
+    void c2c_proxy_exec_2node(uint64_t seq, size_t tx_off, size_t rx_off, size_t b0, size_t b1, bool dual_rail, bool small_ring);
+    void c2c_proxy_exec_3node(uint64_t seq, size_t tx_off, size_t rx_off, size_t b0, size_t b1, bool dual_rail, bool share_lo, bool small_ring);
+    void c2c_proxy_exec_3node_rs(uint64_t seq, size_t tx_off, size_t rx_off, size_t b_lo0, size_t b_lo1,
+                                 size_t b_hi0, size_t b_hi1, size_t rx_b0, size_t rx_b1, bool dual_rail);
+    void c2c_proxy_exec_3node_ag(uint64_t seq, size_t tx_off, size_t rx_off, size_t tx_b0, size_t tx_b1,
+                                 size_t rx_lo0, size_t rx_lo1, size_t rx_hi0, size_t rx_hi1, bool dual_rail);
     void enqueue_c2c_stage(const void* buf, uint64_t seq, size_t tx_off, size_t rx_off,
-                           size_t b0, size_t b1, bool use_dual, cudaStream_t stream);
+                           size_t b0, size_t b1, bool use_dual, bool small_ring, cudaStream_t stream);
     void enqueue_c2c_wait_reduce(void* buf, uint64_t seq, size_t rx_off,
                                  size_t c0, size_t c1, bool use_dual, bool is_bf16, cudaStream_t stream);
+    void enqueue_c2c_wait_reduce_graph(void* buf, uint64_t rel_off, size_t rx_off,
+                                       size_t c0, size_t c1, bool use_dual, bool is_bf16, cudaStream_t stream);
+    bool try_capture_c2c_graph_op(void* buf, size_t count, size_t bytes, bool is_bf16, cudaStream_t stream);
+    bool try_all_reduce_3node_rsag_c2c(void* buf, size_t count, size_t bytes, bool is_bf16, cudaStream_t stream);
     bool try_all_reduce_c2c_async(void* buf, size_t count, size_t bytes, bool is_bf16, cudaStream_t stream);
 
     void retire_slots_for_stream(cudaStream_t stream) noexcept;
@@ -307,6 +334,8 @@ private:
     std::vector<float> stage_peer_;
     uint64_t* doorbell_host_ = nullptr;
     uint64_t* doorbell_dev_ = nullptr;
+    uint32_t* gpu_blk_cnt_dev_ = nullptr;         // 4 x uint32 + 1 x uint64 (32B) in GPU VRAM
+    uint64_t* gpu_graph_base_seq_dev_ = nullptr;  // +16B offset inside gpu_blk_cnt_dev_ for CUDA Graph C2C seq base
     uint64_t doorbell_seq_ = 0;
     bool doorbell_pinned_ = false;
     bool cluster_c2c_async_ok_ = false;

@@ -73,8 +73,18 @@ struct RuntimeConfig {
     static RuntimeConfig global();
     static void set_global(RuntimeConfig cfg);
     static void reload_from_env();
-    // Lock-free fast-path accessor for hot CUDA kernel launchers (updated atomically on set_global).
+    // Lock-free fast-path accessors for hot CUDA kernel/RDMA/model launchers (updated atomically on set_global).
     static bool pdl_enabled_fast();
+    static size_t rdma_dual_kb_fast();
+    static bool fp4_tc_prefill_fast();
+    static bool disable_pyramid_prefill_fast();
+    static bool prefill_chunk_explicit_fast();
+    static int exl3_tc_prefill_min_m_fast();
+    static int exl3_dequant_min_m_fast();
+    static bool optimal_stop_fast();
+    static bool copy_drafter_fast();
+    static bool suffix_decoding_fast();
+    static int batch_max_draft_fast();
 
     // Deterministic FNV-1a 64-bit fingerprint over all collective/numerical fields that must match across ranks.
     uint64_t cluster_consistency_hash() const;

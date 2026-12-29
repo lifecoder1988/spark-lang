@@ -1,4 +1,5 @@
 #include "spark/engram.hpp"
+#include "engram_uring.hpp"
 #include "spark/log.hpp"
 #include "spark/spkw_abi.hpp"
 
@@ -109,6 +110,70 @@ bool open_spke_fd_and_header(const std::string& spke_path, int& fd, bool& use_di
 
 }  // namespace
 
+void EngramTableNVMe::UringDeleter::operator()(EngramIoUring* p) const noexcept {
+    delete p;
+}
+
+static inline size_t ht_hash_u64(int64_t key, size_t mask) noexcept {
+    uint64_t x = static_cast<uint64_t>(key);
+    x ^= x >> 33;
+    x *= 0xff51afd7ed558ccdULL;
+    x ^= x >> 33;
+    return static_cast<size_t>(x) & mask;
+}
+
+void EngramTableNVMe::ht_init(size_t max_rows) {
+    if (max_rows == 0) {
+        ht_keys_.clear();
+        ht_vals_.clear();
+        ht_mask_ = 0;
+        return;
+    }
+    size_t cap = 16;
+    const size_t min_cap = max_rows * 2 + 1;
+    while (cap < min_cap) cap <<= 1;
+    ht_keys_.assign(cap, -1);
+    ht_vals_.assign(cap, 0u);
+    ht_mask_ = cap - 1;
+}
+
+bool EngramTableNVMe::ht_find(int64_t key, uint32_t& out_slot) const noexcept {
+    if (ht_keys_.empty() || key < 0) return false;
+    size_t i = ht_hash_u64(key, ht_mask_);
+    while (ht_keys_[i] >= 0) {
+        if (ht_keys_[i] == key) {
+            out_slot = ht_vals_[i];
+            return true;
+        }
+        i = (i + 1u) & ht_mask_;
+    }
+    return false;
+}
+
+void EngramTableNVMe::ht_insert(int64_t key, uint32_t slot) noexcept {
+    if (ht_keys_.empty() || key < 0) return;
+    size_t i = ht_hash_u64(key, ht_mask_);
+    while (ht_keys_[i] >= 0 && ht_keys_[i] != key) i = (i + 1u) & ht_mask_;
+    ht_keys_[i] = key;
+    ht_vals_[i] = slot;
+}
+
+void EngramTableNVMe::ht_erase(int64_t key) noexcept {
+    if (ht_keys_.empty() || key < 0) return;
+    size_t i = ht_hash_u64(key, ht_mask_);
+    while (ht_keys_[i] >= 0 && ht_keys_[i] != key) i = (i + 1u) & ht_mask_;
+    if (ht_keys_[i] < 0) return;
+    for (size_t j = (i + 1u) & ht_mask_; ht_keys_[j] >= 0; j = (j + 1u) & ht_mask_) {
+        const size_t h = ht_hash_u64(ht_keys_[j], ht_mask_);
+        if (((j - h) & ht_mask_) >= ((j - i) & ht_mask_)) {
+            ht_keys_[i] = ht_keys_[j];
+            ht_vals_[i] = ht_vals_[j];
+            i = j;
+        }
+    }
+    ht_keys_[i] = -1;
+}
+
 EngramTableNVMe::~EngramTableNVMe() {
     close();
 }
@@ -186,11 +251,14 @@ void EngramTableNVMe::open(const std::string& spke_path, size_t max_cache_rows) 
     {
         std::lock_guard<std::mutex> lk(cache_mu_);
         ring_cursor_ = 0;
-        cache_index_.clear();
-        cache_index_.reserve(std::min<size_t>(max_cache_rows_, 65536));
+        ht_init(max_cache_rows_);
         cache_slab_.assign(max_cache_rows_ * row_stride_, 0);
         cache_keys_.assign(max_cache_rows_, -1);
         cache_ref_.assign(max_cache_rows_, 0);
+    }
+    auto ur = std::unique_ptr<EngramIoUring, UringDeleter>(new EngramIoUring());
+    if (ur->open(fd_, use_direct_, direct_limit_, data_offset_, row_stride_, num_embeddings_, 128u)) {
+        uring_ = std::move(ur);
     }
     start_pool((num_embeddings_ > 4096) ? kFullPoolWorkers : kFastPoolWorkers);
 }
@@ -301,6 +369,10 @@ void EngramTableNVMe::stop_pool() {
 
 void EngramTableNVMe::close() {
     stop_pool();
+    {
+        std::lock_guard<std::mutex> dlk(dispatch_mu_);
+        uring_.reset();
+    }
     if (fd_ >= 0) {
 #if defined(POSIX_FADV_DONTNEED)
         if (!use_direct_) ::posix_fadvise(fd_, 0, 0, POSIX_FADV_DONTNEED);
@@ -319,7 +391,7 @@ void EngramTableNVMe::close() {
     direct_limit_ = 0;
     std::lock_guard<std::mutex> lk(cache_mu_);
     max_cache_rows_ = 0;
-    cache_index_.clear();
+    ht_init(0);
     cache_slab_.clear();
     cache_keys_.clear();
     cache_ref_.clear();
@@ -405,15 +477,20 @@ void EngramTableNVMe::fetch_misses_parallel(const std::vector<int64_t>& miss_ids
     bool use_serial = (n < 2);
     if (!use_serial) {
         std::lock_guard<std::mutex> dlk(dispatch_mu_);
+        std::vector<uint32_t> order;
+        if (n > 256 && !already_sorted) {
+            order.resize(n);
+            for (size_t i = 0; i < n; ++i) order[i] = static_cast<uint32_t>(i);
+            std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return miss_ids[a] < miss_ids[b]; });
+        }
+        if (uring_ && uring_->is_open() &&
+            uring_->fetch_batch(miss_ids.data(), order.empty() ? nullptr : order.data(),
+                                n, miss_raw.data(), ok_mask.data())) {
+            return;
+        }
         if (workers_.empty()) {
             use_serial = true;
         } else {
-            std::vector<uint32_t> order;
-            if (n > 256 && !already_sorted) {
-                order.resize(n);
-                for (size_t i = 0; i < n; ++i) order[i] = static_cast<uint32_t>(i);
-                std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return miss_ids[a] < miss_ids[b]; });
-            }
             const bool use_big = (n > 96 && workers_.size() > kFastPoolWorkers);
             std::unique_lock<std::mutex> lk(pool_mu_);
             if (pool_stop_ || workers_.empty()) {
@@ -462,9 +539,8 @@ void EngramTableNVMe::lookup_raw_batch(const int64_t* indices, size_t n_rows, st
             std::lock_guard<std::mutex> lk(cache_mu_);
             for (size_t r = 0; r < n_rows; ++r) {
                 const int64_t key = indices[r];
-                auto it = cache_index_.find(key);
-                if (it != cache_index_.end()) {
-                    const uint32_t slot = it->second;
+                uint32_t slot = 0;
+                if (ht_find(key, slot)) {
                     if (slot < cache_ref_.size()) cache_ref_[slot] = 1;
                     std::memcpy(out_raw.data() + r * row_stride_,
                                 cache_slab_.data() + static_cast<size_t>(slot) * row_stride_, row_stride_);
@@ -496,9 +572,8 @@ void EngramTableNVMe::lookup_raw_batch(const int64_t* indices, size_t n_rows, st
         std::lock_guard<std::mutex> lk(cache_mu_);
         for (size_t r = 0; r < n_rows; ++r) {
             int64_t key = indices[r];
-            auto it = cache_index_.find(key);
-            if (it != cache_index_.end()) {
-                uint32_t slot = it->second;
+            uint32_t slot = 0;
+            if (ht_find(key, slot)) {
                 if (slot < cache_ref_.size()) cache_ref_[slot] = 1;
                 std::memcpy(out_raw.data() + r * row_stride_,
                             cache_slab_.data() + static_cast<size_t>(slot) * row_stride_, row_stride_);
@@ -525,7 +600,8 @@ void EngramTableNVMe::lookup_raw_batch(const int64_t* indices, size_t n_rows, st
             if (!ok_mask[i]) continue;  // Never poison cache with failed/short/out-of-range reads!
             int64_t key = uniq_miss_ids[i];
             if (key < 0 || static_cast<uint64_t>(key) >= num_embeddings_) continue;
-            if (cache_index_.find(key) == cache_index_.end()) {
+            uint32_t existing_slot = 0;
+            if (!ht_find(key, existing_slot)) {
                 // Clock (Second-Chance LRU): skip hot entries once before evicting.
                 while (cache_keys_[ring_cursor_] >= 0 && cache_ref_[ring_cursor_] != 0) {
                     cache_ref_[ring_cursor_] = 0;
@@ -533,12 +609,12 @@ void EngramTableNVMe::lookup_raw_batch(const int64_t* indices, size_t n_rows, st
                 }
                 uint32_t slot = static_cast<uint32_t>(ring_cursor_);
                 int64_t old_key = cache_keys_[slot];
-                if (old_key >= 0) cache_index_.erase(old_key);
+                if (old_key >= 0) ht_erase(old_key);
                 cache_keys_[slot] = key;
                 cache_ref_[slot] = 1;
                 std::memcpy(cache_slab_.data() + static_cast<size_t>(slot) * row_stride_,
                             miss_raw.data() + i * row_stride_, row_stride_);
-                cache_index_.emplace(key, slot);
+                ht_insert(key, slot);
                 ring_cursor_ = (ring_cursor_ + 1) % max_cache_rows_;
             }
         }
@@ -612,184 +688,15 @@ void EngramTableNVMe::lookup_bf16(const int64_t* indices, size_t n_rows, uint16_
     dequant_raw_to_bf16_batch(raw.data(), n_rows, out_bf16);
 }
 
-bool EngramHasher::is_prime(int64_t n) {
-    if (n < 2) return false;
-    if (n % 2 == 0) return n == 2;
-    if (n % 3 == 0) return n == 3;
-    for (int64_t i = 5; i * i <= n; i += 6) {
-        if (n % i == 0 || n % (i + 2) == 0) return false;
-    }
-    return true;
-}
-
-int64_t EngramHasher::next_prime(int64_t start, const std::unordered_map<int64_t, bool>& seen) {
-    int64_t c = start + 1;
-    while (!is_prime(c) || seen.find(c) != seen.end()) ++c;
-    return c;
-}
-
-void EngramHasher::init(const ModelConfig& cfg,
-                        std::vector<int32_t> compressed_token_map,
-                        std::vector<std::vector<int64_t>> multipliers) {
-    max_ngram_size_ = cfg.engram_max_ngram_size;
-    n_heads_ = cfg.engram_n_heads;
-    layer_ids_ = cfg.engram_layer_ids;
-    token_map_ = std::move(compressed_token_map);
-    pad_id_ = (cfg.engram_pad_token_id >= 0 &&
-               cfg.engram_pad_token_id < static_cast<int>(token_map_.size()))
-                  ? token_map_[cfg.engram_pad_token_id]
-                  : cfg.engram_pad_token_id;
-    multipliers_ = std::move(multipliers);
-
-    // Exact prime sequence matching official inference/engram.py EngramLayout.from_args
-    primes_.clear();
-    offsets_.clear();
-    std::unordered_map<int64_t, bool> seen;
-    for (size_t li = 0; li < layer_ids_.size(); ++li) {
-        std::vector<std::vector<int64_t>> per_ngram;
-        std::vector<int64_t> flat_primes;
-        for (int ng = 0; ng < max_ngram_size_ - 1; ++ng) {
-            std::vector<int64_t> sizes;
-            int64_t cur = cfg.engram_vocab_size - 1;
-            for (int h = 0; h < n_heads_; ++h) {
-                cur = next_prime(cur, seen);
-                seen[cur] = true;
-                sizes.push_back(cur);
-                flat_primes.push_back(cur);
-            }
-            per_ngram.push_back(std::move(sizes));
-        }
-        primes_.push_back(std::move(per_ngram));
-
-        std::vector<int64_t> offs(flat_primes.size(), 0);
-        int64_t acc = 0;
-        for (size_t c = 0; c < flat_primes.size(); ++c) {
-            offs[c] = acc;
-            acc += flat_primes[c];
-        }
-        offsets_.push_back(std::move(offs));
-    }
-}
-
-bool EngramHasher::load_meta_bin(const ModelConfig& cfg, const std::string& path) {
-    int fd = ::open(path.c_str(), O_RDONLY);
-    if (fd < 0) return false;
-    auto read_all = [&](void* dst, size_t n) -> bool {
-        uint8_t* p = static_cast<uint8_t*>(dst);
-        size_t done = 0;
-        while (done < n) {
-            ssize_t r = ::read(fd, p + done, n - done);
-            if (r < 0) {
-                if (errno == EINTR) continue;
-                return false;
-            }
-            if (r == 0) return false;
-            done += static_cast<size_t>(r);
-        }
-        return true;
-    };
-#pragma pack(push, 1)
-    struct MetaHdr { char magic[8]; uint32_t vocab_size; uint32_t n_layers; uint32_t max_ngram; uint32_t comp_vocab; } hdr{};
-#pragma pack(pop)
-    static_assert(sizeof(MetaHdr) == 24, "SPKM0001 header must be 24 bytes");
-    bool ok = read_all(&hdr, sizeof(hdr)) &&
-              std::memcmp(hdr.magic, "SPKM0001", 8) == 0 &&
-              hdr.vocab_size == static_cast<uint32_t>(cfg.vocab_size) &&
-              hdr.n_layers == static_cast<uint32_t>(cfg.engram_layer_ids.size()) &&
-              hdr.max_ngram == static_cast<uint32_t>(cfg.engram_max_ngram_size) &&
-              (cfg.engram_compressed_vocab_size <= 0 ||
-               hdr.comp_vocab == static_cast<uint32_t>(cfg.engram_compressed_vocab_size));
-    std::vector<int32_t> tmap;
-    std::vector<int64_t> mflat;
-    if (ok) {
-        tmap.resize(hdr.vocab_size);
-        mflat.resize(static_cast<size_t>(hdr.n_layers) * hdr.max_ngram);
-        ok = read_all(tmap.data(), tmap.size() * sizeof(int32_t)) &&
-             read_all(mflat.data(), mflat.size() * sizeof(int64_t));
-    }
-    ::close(fd);
-    if (!ok) return false;
-    std::vector<std::vector<int64_t>> mults(hdr.n_layers, std::vector<int64_t>(hdr.max_ngram));
-    for (uint32_t l = 0; l < hdr.n_layers; ++l) {
-        for (uint32_t j = 0; j < hdr.max_ngram; ++j) {
-            mults[l][j] = mflat[static_cast<size_t>(l) * hdr.max_ngram + j];
-        }
-    }
-    init(cfg, std::move(tmap), std::move(mults));
-    return true;
-}
-
-void EngramHasher::init_default(const ModelConfig& cfg) {
-    std::vector<int32_t> tmap(cfg.vocab_size);
-    for (int i = 0; i < cfg.vocab_size; ++i) {
-        tmap[i] = (cfg.engram_compressed_vocab_size > 0) ? (i % cfg.engram_compressed_vocab_size) : i;
-    }
-    std::vector<std::vector<int64_t>> mults;
-    for (int lid : cfg.engram_layer_ids) {
-        std::vector<int64_t> row(cfg.engram_max_ngram_size);
-        uint64_t state = 10007ULL * static_cast<uint64_t>(lid) + 1ULL;
-        for (int j = 0; j < cfg.engram_max_ngram_size; ++j) {
-            state = state * 6364136223846793005ULL + 1442695040888963407ULL;
-            int64_t bound = std::max<int64_t>(1, (INT64_MAX / std::max(1, cfg.engram_compressed_vocab_size)) / 2);
-            row[j] = static_cast<int64_t>(state % static_cast<uint64_t>(bound)) * 2 + 1;
-        }
-        mults.push_back(std::move(row));
-    }
-    init(cfg, std::move(tmap), std::move(mults));
-}
-
-void EngramHasher::compute_hashes(int engram_layer_idx,
-                                  const std::vector<int32_t>& token_history,
-                                  int start_pos,
-                                  int seqlen,
-                                  std::vector<int64_t>& out_hash_ids,
-                                  const std::vector<uint8_t>* image_mask_history) const {
-    if (engram_layer_idx < 0 || engram_layer_idx >= static_cast<int>(multipliers_.size())) {
-        throw std::out_of_range("EngramHasher::compute_hashes invalid engram_layer_idx");
-    }
-    const int ncols = n_hash_cols();
-    out_hash_ids.resize(static_cast<size_t>(seqlen) * ncols);
-    const auto& mult = multipliers_[engram_layer_idx];
-    const auto& layer_primes = primes_[engram_layer_idx];
-    const auto& layer_offs = offsets_[engram_layer_idx];
-
-    for (int s = 0; s < seqlen; ++s) {
-        int pos = start_pos + s;
-        int64_t rolling = 0;
-        int col = 0;
-        bool blocked = false;
-        for (int shift = 0; shift < max_ngram_size_; ++shift) {
-            int32_t tok = pad_id_;
-            if (!blocked && pos >= shift && (pos - shift) < static_cast<int>(token_history.size())) {
-                int p_idx = pos - shift;
-                bool is_img = (image_mask_history != nullptr &&
-                               p_idx < static_cast<int>(image_mask_history->size()) &&
-                               (*image_mask_history)[p_idx] != 0);
-                int32_t raw_id = token_history[p_idx];
-                if (is_img || raw_id < 0 || raw_id >= static_cast<int32_t>(token_map_.size())) {
-                    blocked = true;
-                } else {
-                    tok = token_map_[raw_id];
-                }
-            } else {
-                blocked = true;
-            }
-            uint64_t prod_u = static_cast<uint64_t>(static_cast<int64_t>(tok)) *
-                              static_cast<uint64_t>(mult[shift]);
-            int64_t prod = static_cast<int64_t>(prod_u);
-            if (shift == 0) {
-                rolling = prod;
-            } else {
-                rolling ^= prod;
-                for (int h = 0; h < n_heads_; ++h) {
-                    int64_t p = layer_primes[shift - 1][h];
-                    int64_t rem = rolling % p;
-                    if (rem < 0) rem += p;  // Python % semantics for negative int64 XOR results
-                    out_hash_ids[static_cast<size_t>(s) * ncols + col] = rem + layer_offs[col];
-                    ++col;
-                }
-            }
-        }
+void EngramTableNVMe::lookup_raw_mxfp8(const int64_t* indices, size_t n_rows, uint8_t* out_fp8, uint8_t* out_sc) {
+    if (n_rows == 0) return;
+    std::vector<uint8_t> raw;
+    lookup_raw_batch(indices, n_rows, raw);
+    const size_t sc_bytes = static_cast<size_t>(head_dim_ / block_size_);
+    for (size_t r = 0; r < n_rows; ++r) {
+        const uint8_t* src = raw.data() + r * row_stride_;
+        std::memcpy(out_fp8 + r * head_dim_, src, head_dim_);
+        std::memcpy(out_sc + r * sc_bytes, src + head_dim_, sc_bytes);
     }
 }
 

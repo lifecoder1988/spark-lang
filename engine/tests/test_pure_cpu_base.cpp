@@ -462,6 +462,65 @@ void test_suffix_corpus_cache_and_sota_hash() {
     CHECK_TRUE(rc0.cluster_consistency_hash() != rc3.cluster_consistency_hash(), "rdma_async_doorbell in cluster hash");
 }
 
+void test_wave9_radix_blocks_and_engram_sharded() {
+    // 1. Block-paged CompKVBlock deduplication & unique ref-counted byte tracking in RadixPrefixCache
+    RadixPrefixCache cache(4, 32768);
+    auto make_paged_snap = [](int plen, int n_full_blocks, uint8_t tag) {
+        RadixKVSnapshot s;
+        s.prefix_len = plen;
+        LayerKVSnapshot l;
+        l.window_kv_bytes.assign(256, tag);
+        l.comp_len = n_full_blocks * CompKVBlock::kBlockRows;
+        for (int b = 0; b < n_full_blocks; ++b) {
+            auto blk = std::make_shared<CompKVBlock>();
+            blk->n_rows = CompKVBlock::kBlockRows;
+            blk->comp_kv_fp4.assign(2048, static_cast<uint8_t>(tag + b));
+            blk->comp_kv_scale.assign(256, 127);
+            blk->index_k.assign(512, tag);
+            l.comp_blocks.push_back(std::move(blk));
+        }
+        s.layers.push_back(std::move(l));
+        return s;
+    };
+    std::vector<int32_t> p1 = {1, 2, 3, 4, 5, 6, 7, 8};
+    std::vector<int32_t> p2 = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+    cache.insert_prefix(p1, make_paged_snap(8, 2, 0x11));
+    const size_t bytes_after_p1 = cache.stats().current_bytes;
+    cache.insert_prefix(p2, make_paged_snap(12, 3, 0x22));
+    const size_t bytes_after_p2 = cache.stats().current_bytes;
+    // p2 shares 2 full CompKVBlocks with p1, so delta must equal 1 new block (2816 B) + 1 new window (256 B) = 3072 B!
+    CHECK_TRUE(bytes_after_p2 - bytes_after_p1 == (2048 + 256 + 512 + 256),
+               "RadixPrefixCache CompKVBlock deduplication must count shared pages once");
+    auto [mlen, snap2] = cache.match_prefix({1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 99});
+    CHECK_TRUE(mlen == 12 && snap2 && snap2->layers[0].comp_blocks.size() == 3, "paged snapshot hit");
+
+    // 2. Barrett 128-bit modulo & sharded EngramHasher parity against full compute_hashes
+    ModelConfig cfg;
+    cfg.vocab_size = 1024;
+    cfg.engram_layer_ids = {1};
+    cfg.engram_max_ngram_size = 4;
+    cfg.engram_n_heads = 8;
+    cfg.engram_vocab_size = 10007;
+    cfg.engram_compressed_vocab_size = 512;
+    EngramHasher hasher;
+    hasher.init_default(cfg);
+    std::vector<int32_t> hist = {17, 42, 99, 511, 3, 888, 12, 77};
+    std::vector<int64_t> full_ids, part0, part1, part2;
+    hasher.compute_hashes(0, hist, 2, 6, full_ids);
+    const int ncols = hasher.n_hash_cols();
+    CHECK_TRUE(ncols == 24, "expected 24 engram hash cols");
+    hasher.compute_hashes_sharded(0, hist, 2, 6, 0, 8, part0);
+    hasher.compute_hashes_sharded(0, hist, 2, 6, 8, 8, part1);
+    hasher.compute_hashes_sharded(0, hist, 2, 6, 16, 8, part2);
+    for (int s = 0; s < 6; ++s) {
+        for (int c = 0; c < 8; ++c) {
+            CHECK_TRUE(part0[s * 8 + c] == full_ids[s * 24 + c], "sharded engram col 0..7 parity");
+            CHECK_TRUE(part1[s * 8 + c] == full_ids[s * 24 + 8 + c], "sharded engram col 8..15 parity");
+            CHECK_TRUE(part2[s * 8 + c] == full_ids[s * 24 + 16 + c], "sharded engram col 16..23 parity");
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -481,6 +540,7 @@ int main() {
     test_http_rfc9112_smuggling_guards();
     test_engram_hasher_and_spke_nvme();
     test_suffix_corpus_cache_and_sota_hash();
+    test_wave9_radix_blocks_and_engram_sharded();
 
     std::cout << "[PASS] test_pure_cpu_base (ABI, RuntimeConfig, BPE/UTF-8, DSML 1-byte, "
                  "JSON Schema PDA, RadixCache, SuffixCorpusCache, RFC 9112 HTTP, Engram NVMe)\n";

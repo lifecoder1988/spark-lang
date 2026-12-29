@@ -50,8 +50,7 @@ void DeepSeekV41Model::moe_prepare_and_prelaunch_shared(const __nv_bfloat16* x_n
     ctx.is_exl3_layer = (!ctx.is_pure_mxfp4 && first_e && first_e->dtype == TensorDType::EXL3_TRELLIS);
     ctx.is_uniform_exl3 = (!ctx.is_pure_mxfp4 && (ctx.ubpw_chk == 250 || ctx.ubpw_chk == 275 || ctx.ubpw_chk == 300));
 
-    const auto& rcfg = RuntimeConfig::global();
-    ctx.use_tc_prefill = (!ctx.is_mtp && ctx.seqlen >= rcfg.exl3_tc_prefill_min_m && ctx.is_exl3_layer &&
+    ctx.use_tc_prefill = (!ctx.is_mtp && ctx.seqlen >= RuntimeConfig::exl3_tc_prefill_min_m_fast() && ctx.is_exl3_layer &&
                           ctx.desc_buf->bytes() > 0 && ctx.exp_count <= 1024 &&
                           (cfg_.hidden_size % 32 == 0) && (ctx.local_inter % 32 == 0));
     ctx.use_mxfp4_tc_prefill = (!ctx.is_mtp && ctx.seqlen >= 96 && ctx.is_pure_mxfp4 &&
@@ -59,7 +58,7 @@ void DeepSeekV41Model::moe_prepare_and_prelaunch_shared(const __nv_bfloat16* x_n
                                 (cfg_.hidden_size % 32 == 0) && (ctx.local_inter % 32 == 0));
     const bool any_tc_prefill = (ctx.use_tc_prefill || ctx.use_mxfp4_tc_prefill);
     const size_t fused_act_bytes = static_cast<size_t>(ctx.seqlen) * ctx.topk * ctx.local_inter * sizeof(__nv_bfloat16);
-    ctx.use_l2_dequant_prefill = (!any_tc_prefill && ctx.seqlen >= rcfg.exl3_dequant_min_m &&
+    ctx.use_l2_dequant_prefill = (!any_tc_prefill && ctx.seqlen >= RuntimeConfig::exl3_dequant_min_m_fast() &&
                                   ctx.is_uniform_exl3 &&
                                   (cfg_.hidden_size % 32 == 0) && (ctx.local_inter % 32 == 0));
     ctx.use_fused_moe = (!any_tc_prefill && !ctx.use_l2_dequant_prefill &&
@@ -106,18 +105,35 @@ void DeepSeekV41Model::moe_prepare_and_prelaunch_shared(const __nv_bfloat16* x_n
                                        ctx.seqlen, cfg_.hidden_size, ctx.sh_inter, false, shared_stream_);
         SPARK_CUDA_CHECK(cudaEventRecord(ev_shared_done_, shared_stream_));
     } else if (any_tc_prefill && ctx.sh_inter < cfg_.moe_intermediate_size && comm_->world_size() > 1) {
-        auto* sh_a = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(ctx.seqlen) * ctx.sh_inter);
-        if (!(ctx.prequant_x_fp8 &&
-              kernels::launch_shared_w13_swiglu_mxfp8_prequant_tc(
-                  ctx.prequant_x_fp8, ctx.prequant_x_sc, sh_w1, sh_w3, sh_a,
-                  ctx.seqlen, ctx.sh_inter, cfg_.hidden_size, cfg_.swiglu_limit, stream_))) {
-            auto* sh_g = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(ctx.seqlen) * ctx.sh_inter);
-            auto* sh_u = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(ctx.seqlen) * ctx.sh_inter);
-            kernels::launch_linear(x_norm, sh_w1, sh_g, ctx.seqlen, ctx.sh_inter, cfg_.hidden_size, false, stream_);
-            kernels::launch_linear(x_norm, sh_w3, sh_u, ctx.seqlen, ctx.sh_inter, cfg_.hidden_size, false, stream_);
-            kernels::launch_swiglu_clamped(sh_g, sh_u, nullptr, sh_a, ctx.seqlen, ctx.sh_inter, cfg_.swiglu_limit, stream_);
+        bool shared_done = false;
+        if (ctx.prequant_x_fp8 && sh_w2.dtype == TensorDType::MXFP8_UE8M0 && (ctx.sh_inter % 64 == 0)) {
+            const size_t sh_elems = static_cast<size_t>(ctx.seqlen) * ctx.sh_inter;
+            auto* sh_fp8 = scratch_.alloc<uint8_t>(sh_elems);
+            auto* sh_sc  = scratch_.alloc<uint8_t>((sh_elems + 31) / 32);
+            if (kernels::launch_shared_w13_swiglu_mxfp8_out_tc(
+                    ctx.prequant_x_fp8, ctx.prequant_x_sc, sh_w1, sh_w3, sh_fp8, sh_sc,
+                    ctx.seqlen, ctx.sh_inter, cfg_.hidden_size, cfg_.swiglu_limit, stream_) &&
+                kernels::launch_linear_mxfp8_prequant_f32_out(
+                    sh_fp8, sh_sc, sh_w2, ctx.y_acc_f32, ctx.seqlen, cfg_.hidden_size, ctx.sh_inter, false, stream_)) {
+                shared_done = true;
+            } else {
+                scratch_.restore(ctx.moe_tmp_mark);
+            }
         }
-        kernels::launch_linear_f32_out(sh_a, sh_w2, ctx.y_acc_f32, ctx.seqlen, cfg_.hidden_size, ctx.sh_inter, false, stream_);
+        if (!shared_done) {
+            auto* sh_a = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(ctx.seqlen) * ctx.sh_inter);
+            if (!(ctx.prequant_x_fp8 &&
+                  kernels::launch_shared_w13_swiglu_mxfp8_prequant_tc(
+                      ctx.prequant_x_fp8, ctx.prequant_x_sc, sh_w1, sh_w3, sh_a,
+                      ctx.seqlen, ctx.sh_inter, cfg_.hidden_size, cfg_.swiglu_limit, stream_))) {
+                auto* sh_g = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(ctx.seqlen) * ctx.sh_inter);
+                auto* sh_u = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(ctx.seqlen) * ctx.sh_inter);
+                kernels::launch_linear(x_norm, sh_w1, sh_g, ctx.seqlen, ctx.sh_inter, cfg_.hidden_size, false, stream_);
+                kernels::launch_linear(x_norm, sh_w3, sh_u, ctx.seqlen, ctx.sh_inter, cfg_.hidden_size, false, stream_);
+                kernels::launch_swiglu_clamped(sh_g, sh_u, nullptr, sh_a, ctx.seqlen, ctx.sh_inter, cfg_.swiglu_limit, stream_);
+            }
+            kernels::launch_linear_f32_out(sh_a, sh_w2, ctx.y_acc_f32, ctx.seqlen, cfg_.hidden_size, ctx.sh_inter, false, stream_);
+        }
         scratch_.restore(ctx.moe_tmp_mark);
         detail::record_profile_span(ctx.prof_active, stream_, prof_.moe_shared_rdma_ms, ctx.tpm);
         ctx.tc_shared_pre_done = true;
@@ -380,16 +396,18 @@ void DeepSeekV41Model::run_moe(int layer_id, const __nv_bfloat16* x_norm, __nv_b
     bool tc_prefill_done = false;
     if (ctx.use_mxfp4_tc_prefill) {
         const size_t x2_elems = static_cast<size_t>(seqlen) * ctx.topk * ctx.local_inter;
-        const bool want_fp4_tc = (RuntimeConfig::global().fp4_tc_prefill &&
+        const bool want_fp4_tc = (RuntimeConfig::fp4_tc_prefill_fast() &&
                                   (cfg_.hidden_size % 64 == 0) && (ctx.local_inter % 64 == 0));
         auto* tc_x2_buf = scratch_.alloc<uint8_t>(want_fp4_tc ? ((x2_elems + 1) / 2) : x2_elems);
         auto* tc_x2_sc  = scratch_.alloc<uint8_t>((x2_elems + 31) / 32);
+        __nv_bfloat16* lm_bf16_out = (ctx.tc_shared_pre_done && use_bf16_rdma_) ? moe_out : nullptr;
+        bool lm_wrote_bf16 = false;
         if (want_fp4_tc) {
             tc_prefill_done = kernels::launch_moe_prefill_mxf4_tc(
                 x_norm, ctx.desc_buf->as<kernels::ExpertWeightDesc>(),
                 ctx.topk_i, ctx.topk_w, tc_x2_buf, tc_x2_sc, ctx.y_acc_f32,
                 ctx.exp_start, ctx.exp_count, ctx.topk, cfg_.hidden_size, ctx.local_inter,
-                cfg_.swiglu_limit, seqlen, stream_);
+                cfg_.swiglu_limit, seqlen, stream_, ctx.n_experts, lm_bf16_out, &lm_wrote_bf16);
         }
         if (!tc_prefill_done) {
             if (want_fp4_tc) tc_x2_buf = scratch_.alloc<uint8_t>(x2_elems);
@@ -397,8 +415,10 @@ void DeepSeekV41Model::run_moe(int layer_id, const __nv_bfloat16* x_norm, __nv_b
                 x_norm, ctx.desc_buf->as<kernels::ExpertWeightDesc>(),
                 ctx.topk_i, ctx.topk_w, tc_x2_buf, tc_x2_sc, ctx.y_acc_f32,
                 ctx.exp_start, ctx.exp_count, ctx.topk, cfg_.hidden_size, ctx.local_inter,
-                cfg_.swiglu_limit, seqlen, stream_, ctx.prequant_x_fp8, ctx.prequant_x_sc);
+                cfg_.swiglu_limit, seqlen, stream_, ctx.prequant_x_fp8, ctx.prequant_x_sc, ctx.n_experts,
+                lm_bf16_out, &lm_wrote_bf16);
         }
+        if (lm_wrote_bf16) ctx.eager_fused_shared_done = true;
         scratch_.restore(ctx.moe_tmp_mark);
     } else if (ctx.use_tc_prefill) {
         const size_t tc_elems = static_cast<size_t>(seqlen) * ctx.topk * ctx.local_inter;
@@ -408,7 +428,7 @@ void DeepSeekV41Model::run_moe(int layer_id, const __nv_bfloat16* x_norm, __nv_b
             x_norm, ctx.desc_buf->as<kernels::ExpertWeightDesc>(),
             ctx.topk_i, ctx.topk_w, tc_g, tc_u, nullptr, ctx.y_acc_f32,
             ctx.exp_start, ctx.exp_count, ctx.topk, cfg_.hidden_size, ctx.local_inter,
-            cfg_.swiglu_limit, seqlen, ctx.ubpw_chk, stream_);
+            cfg_.swiglu_limit, seqlen, ctx.ubpw_chk, stream_, ctx.n_experts);
         scratch_.restore(ctx.moe_tmp_mark);
     }
     if (!tc_prefill_done && ctx.use_fused_moe) {

@@ -84,9 +84,9 @@ void DeepSeekV41Model::attn_update_sliding_window(LayerKVCache& kc, const __nv_b
         out_sw_hist_len = 0;
         return;
     }
-    if (seqlen == 1) {
-        SPARK_CUDA_CHECK(cudaMemcpyAsync(kc.window_kv.as<__nv_bfloat16>() + static_cast<size_t>(start_pos % win_cap) * cfg_.head_dim,
-                                         kv_norm, row_bytes, cudaMemcpyDeviceToDevice, stream_));
+    if (seqlen <= std::min(kMaxGraphM, std::max(1, win_cap - win + 1))) {
+        kernels::launch_write_sw_kv_ring(kv_norm, kc.window_kv.as<__nv_bfloat16>(),
+                                         pos_dev_.as<int32_t>(), seqlen, win_cap, cfg_.head_dim, stream_);
         out_sw_kv = kc.window_kv.as<__nv_bfloat16>();
         out_sw_len = win_cap;
         out_sw_hist_len = -1;
@@ -237,9 +237,13 @@ void DeepSeekV41Model::attn_update_kv_source_compressor(int layer_id, const __nv
 
     if (idx_wk) {
         auto* idx_k_raw = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(new_groups) * cfg_.index_head_dim);
-        auto* idx_k_dst = kc.index_k.as<__nv_bfloat16>() + static_cast<size_t>(base_g) * cfg_.index_head_dim;
+        uint8_t* idx_k_dst = kc.index_k.as<uint8_t>() + static_cast<size_t>(base_g) * detail::index_k_row_bytes(cfg_);
+        __nv_bfloat16* idx_k_norm = detail::use_mxf4_index_k(cfg_)
+            ? scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(new_groups) * cfg_.index_head_dim)
+            : reinterpret_cast<__nv_bfloat16*>(idx_k_dst);
         detail::project_indexer_k(cfg_, *idx_wk, weights_->get(pfx + "indexer.k_norm.weight"), lat_norm,
-                                  gpos_dev, cos_tbl, sin_tbl, idx_k_raw, idx_k_dst, new_groups, rope_len_, stream_);
+                                  gpos_dev, cos_tbl, sin_tbl, idx_k_raw, idx_k_norm, idx_k_dst,
+                                  new_groups, rope_len_, stream_);
     }
     kernels::launch_apply_rope_tail(lat_norm, cos_tbl, sin_tbl, gpos_dev, new_groups, 1,
                                     cfg_.head_dim, cfg_.qk_rope_head_dim, false, stream_, rope_len_);
@@ -275,11 +279,12 @@ bool DeepSeekV41Model::attn_select_sparse_candidates(
     const bool need_cand = (comp_len > cand_cap && cfg_.candidate_block_size > 0 && cfg_.candidate_topk_blocks > 0);
     if (cfg_.is_index_source(layer_id) && idx_wqb && idx_wp && (comp_len > cfg_.index_topk || need_cand)) {
         const int n_idx_local_h = static_cast<int>(idx_wp->shape[0]);
+        const bool use_mxf4_idx = detail::use_mxf4_index_k(cfg_);
         auto* idx_q = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(seqlen) * n_idx_local_h * cfg_.index_head_dim);
         auto* idx_w = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(seqlen) * n_idx_local_h);
         detail::project_indexer_qw(cfg_, *idx_wqb, *idx_wp, x_norm, qr_norm, cos_tbl, sin_tbl, pos_dev,
                                    idx_q, idx_w, seqlen, n_idx_local_h, rope_len_, stream_,
-                                   active_qr_fp8_, active_qr_sc_);
+                                   active_qr_fp8_, active_qr_sc_, /*skip_fp4_inplace=*/use_mxf4_idx);
 
         int eff_idx_h = n_idx_local_h;
         bool need_sc_ar = (tp_attn_ && n_idx_local_h < cfg_.index_n_heads);
@@ -288,6 +293,11 @@ bool DeepSeekV41Model::attn_select_sparse_candidates(
             allreduce_tp2_indexer_qw(*comm_, scratch_, cfg_, seqlen, n_idx_local_h, idx_q, idx_w, stream_);
             eff_idx_h = cfg_.index_n_heads;
             need_sc_ar = false;
+        }
+        uint8_t* idx_q80 = nullptr;
+        if (use_mxf4_idx) {
+            idx_q80 = scratch_.alloc<uint8_t>(static_cast<size_t>(seqlen) * eff_idx_h * kernels::kIndexMxf4RowBytes);
+            kernels::launch_pack_mxfp4_index_128(idx_q, idx_q80, seqlen * eff_idx_h, stream_);
         }
 
         const bool build_cand = (need_cand && layer_id == cfg_.candidate_source_layer_id);
@@ -318,30 +328,32 @@ bool DeepSeekV41Model::attn_select_sparse_candidates(
         const int total_topk = sw_topk + comp_topk;
         for (int s0 = 0; s0 < seqlen; s0 += strip_rows) {
             const int cs = std::min(strip_rows, seqlen - s0);
-            kernels::launch_csa2_indexer_scores(
-                idx_q + static_cast<size_t>(s0) * eff_idx_h * cfg_.index_head_dim,
-                src_kc.index_k.as<__nv_bfloat16>(), idx_w + static_cast<size_t>(s0) * eff_idx_h,
-                idx_sc, cs, comp_len, eff_idx_h, cfg_.index_head_dim, hw_scale, stream_,
-                need_sc_ar ? -1 : (start_pos + s0), ratio);
-            if (need_sc_ar) {
-                comm_->all_reduce_sum_f32(idx_sc, static_cast<size_t>(cs) * comp_len, stream_);
-            }
             uint8_t* strip_cm = base_cand_mask ? (base_cand_mask + static_cast<size_t>(s0) * cm_row_bytes) : nullptr;
+            const uint8_t* skip_cm = (!build_cand && strip_cm != nullptr) ? strip_cm : nullptr;
+            if (use_mxf4_idx) {
+                kernels::launch_csa2_indexer_scores_mxf4(
+                    idx_q80 + static_cast<size_t>(s0) * eff_idx_h * kernels::kIndexMxf4RowBytes,
+                    src_kc.index_k.as<uint8_t>(), idx_w + static_cast<size_t>(s0) * eff_idx_h, idx_sc, cs, comp_len,
+                    eff_idx_h, hw_scale, stream_, need_sc_ar ? -1 : (start_pos + s0), ratio,
+                    skip_cm, skip_cm ? cfg_.candidate_block_size : 0, skip_cm ? cm_row_bytes : 0, need_sc_ar);
+            } else {
+                kernels::launch_csa2_indexer_scores(
+                    idx_q + static_cast<size_t>(s0) * eff_idx_h * cfg_.index_head_dim,
+                    src_kc.index_k.as<__nv_bfloat16>(), idx_w + static_cast<size_t>(s0) * eff_idx_h, idx_sc, cs, comp_len,
+                    eff_idx_h, cfg_.index_head_dim, hw_scale, stream_, need_sc_ar ? -1 : (start_pos + s0), ratio);
+            }
+            if (need_sc_ar) comm_->all_reduce_sum_f32(idx_sc, static_cast<size_t>(cs) * comp_len, stream_);
             if (build_cand) {
                 kernels::launch_csa2_gpu_cand_blocks(idx_sc, strip_cm, cs, comp_len, start_pos + s0, ratio,
                                                      cfg_.candidate_block_size, cfg_.candidate_topk_blocks, stream_);
             }
-            kernels::launch_csa2_gpu_topk_merge(
-                idx_sc, strip_cm, topk_out + static_cast<size_t>(s0) * total_topk,
-                cs, start_pos + s0, cfg_.sliding_window, sw_len, sw_topk, comp_len, comp_topk,
-                ratio, /*mode=*/0, stream_, (sw_hist_len >= 0) ? (sw_hist_len + s0) : -1, 0,
-                cfg_.candidate_block_size);
+            kernels::launch_csa2_gpu_topk_merge(idx_sc, strip_cm, topk_out + static_cast<size_t>(s0) * total_topk,
+                cs, start_pos + s0, cfg_.sliding_window, sw_len, sw_topk, comp_len, comp_topk, ratio, 0, stream_,
+                (sw_hist_len >= 0) ? (sw_hist_len + s0) : -1, 0, cfg_.candidate_block_size);
         }
         merge_mode = 0;
-        shared_topk_seqlen_ = full_end;
-        shared_topk_sw_k_ = sw_topk;
-        shared_topk_comp_k_ = comp_topk;
-        shared_topk_sw_len_ = sw_len;
+        shared_topk_seqlen_ = full_end; shared_topk_sw_k_ = sw_topk;
+        shared_topk_comp_k_ = comp_topk; shared_topk_sw_len_ = sw_len;
         return true;
     }
 
@@ -351,10 +363,8 @@ bool DeepSeekV41Model::attn_select_sparse_candidates(
         shared_topk_sw_len_ = sw_len;
     } else {
         merge_mode = 2;
-        shared_topk_seqlen_ = full_end;
-        shared_topk_sw_k_ = sw_topk;
-        shared_topk_comp_k_ = comp_topk;
-        shared_topk_sw_len_ = sw_len;
+        shared_topk_seqlen_ = full_end; shared_topk_sw_k_ = sw_topk;
+        shared_topk_comp_k_ = comp_topk; shared_topk_sw_len_ = sw_len;
     }
     return false;
 }
@@ -431,9 +441,8 @@ void DeepSeekV41Model::run_seg_attn_post_and_allreduce(
     auto* wo_mid = seg_wo_mid_.as<__nv_bfloat16>();
 
     detail::run_or_capture_graph(seg_attn_post_graphs_[gidx], seg_attn_post_warmed_[gidx], stream_, [&]() {
-        kernels::launch_apply_rope_tail(attn_o, cos_tbl, sin_tbl, pos_dev, seqlen, n_local_heads,
-                                        cfg_.head_dim, cfg_.qk_rope_head_dim, true, stream_, rope_len_);
-        kernels::launch_act_quant_fp8_inplace(attn_o, seqlen * n_local_heads, cfg_.head_dim, stream_);
+        kernels::launch_rope_inv_fp8_inplace(attn_o, cos_tbl, sin_tbl, pos_dev, seqlen, n_local_heads,
+                                             cfg_.head_dim, cfg_.qk_rope_head_dim, true, stream_, rope_len_);
         kernels::launch_grouped_wo_a_tensor(attn_o, wo_a, wo_mid, seqlen, n_local_groups, cfg_.o_lora_rank, group_in_dim, stream_);
         if (out_tp_partial_bf16) {
             kernels::launch_linear(wo_mid, wo_b, out_tp_partial_bf16, seqlen, cfg_.hidden_size, n_local_groups * cfg_.o_lora_rank, false, stream_);
@@ -552,9 +561,10 @@ void DeepSeekV41Model::run_attention(int layer_id, const __nv_bfloat16* x_norm, 
         }
         kernels::launch_apply_rope_tail(q, cos_tbl, sin_tbl, pos_dev, seqlen, n_local_heads_, cfg_.head_dim, cfg_.qk_rope_head_dim, false, stream_, rope_len_);
 
-        detail::launch_rmsnorm_tensor(kv, weights_->get(pfx + "kv_norm.weight"), kv_norm, seqlen, cfg_.head_dim, cfg_.rms_norm_eps, stream_);
-        kernels::launch_apply_rope_tail(kv_norm, cos_tbl, sin_tbl, pos_dev, seqlen, 1, cfg_.head_dim, cfg_.qk_rope_head_dim, false, stream_, rope_len_);
-        kernels::launch_act_quant_fp8_inplace(kv_norm, seqlen, cfg_.head_dim, stream_);
+        detail::launch_rmsnorm_rope_fp8_tensor(kv, weights_->get(pfx + "kv_norm.weight"),
+                                               cos_tbl, sin_tbl, pos_dev, kv_norm, seqlen,
+                                               cfg_.head_dim, cfg_.qk_rope_head_dim, cfg_.rms_norm_eps,
+                                               true, stream_, rope_len_);
     }
     detail::record_profile_span(profile_enabled_, stream_, prof_.attn_qkv_ms, tp);
 
@@ -569,9 +579,14 @@ void DeepSeekV41Model::run_attention(int layer_id, const __nv_bfloat16* x_norm, 
                                         n_local_heads_, n_local_groups_, out_tp_partial_f32, out_tp_partial_bf16);
         return;
     }
-    kernels::launch_apply_rope_tail(attn_o, cos_tbl, sin_tbl, pos_dev, seqlen, n_local_heads_,
-                                    cfg_.head_dim, cfg_.qk_rope_head_dim, true, stream_, rope_len_);
-    kernels::launch_act_quant_fp8_inplace(attn_o, seqlen * n_local_heads_, cfg_.head_dim, stream_);
+    const auto& wo_a_chk = weights_->get(pfx + "wo_a.weight");
+    const int group_in_dim_chk = (n_local_heads_ * cfg_.head_dim) / n_local_groups_;
+    const bool wo_a_will_mxfp8_tc =
+        (seqlen > 8 && wo_a_chk.dtype == TensorDType::MXFP8_UE8M0 &&
+         (cfg_.o_lora_rank % 64 == 0) && (group_in_dim_chk % 32 == 0) &&
+         (((reinterpret_cast<uintptr_t>(attn_o) | reinterpret_cast<uintptr_t>(wo_a_chk.data)) & 15u) == 0u));
+    kernels::launch_rope_inv_fp8_inplace(attn_o, cos_tbl, sin_tbl, pos_dev, seqlen, n_local_heads_,
+                                         cfg_.head_dim, cfg_.qk_rope_head_dim, !wo_a_will_mxfp8_tc, stream_, rope_len_);
     detail::record_profile_span(profile_enabled_, stream_, prof_.attn_csa2_ms, tp);
     attn_project_wo(pfx, attn_o, attn_out, seqlen, out_tp_partial_f32, out_tp_partial_bf16, overlap_wo_mid_out, tp);
 }

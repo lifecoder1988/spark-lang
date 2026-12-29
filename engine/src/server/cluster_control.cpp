@@ -24,7 +24,8 @@ CtrlHeader pack_req_hdr(const std::vector<int32_t>& pids,
               (gp.enable_copy_drafter ? 4u : 0u) |
               (gp.enable_radix_cache ? 8u : 0u) |
               (gp.force_rank0_sampling ? 16u : 0u) |
-              (img_payload_bytes > 0 ? 32u : 0u);
+              (img_payload_bytes > 0 ? 32u : 0u) |
+              (gp.enable_tree_dspark ? 64u : 0u);
     h.dspark_conf_threshold = gp.dspark_conf_threshold;
     h.expert_topp = gp.expert_topp;
     h.prefix_hint_len = gp.prefix_hint_len;
@@ -44,11 +45,31 @@ GenerationParams unpack_req_hdr(const CtrlHeader& h) {
     gp.enable_copy_drafter = (h.flags & 4u) != 0;
     gp.enable_radix_cache = (h.flags & 8u) != 0;
     gp.force_rank0_sampling = (h.flags & 16u) != 0;
+    gp.enable_tree_dspark = (h.flags & 64u) != 0;
     gp.dspark_conf_threshold = h.dspark_conf_threshold;
     gp.expert_topp = h.expert_topp;
     gp.prefix_hint_len = h.prefix_hint_len;
     gp.seed = h.seed;
     return gp;
+}
+
+void broadcast_batch_requests(Communicator& comm,
+                              uint32_t magic,
+                              const std::vector<BatchRequest>& reqs,
+                              int max_batch,
+                              uint32_t flags) {
+    CtrlHeader bhdr{};
+    bhdr.magic = magic;
+    bhdr.count = static_cast<int32_t>(reqs.size());
+    bhdr.max_new_or_batch = max_batch;
+    bhdr.flags = flags;
+    comm.broadcast_ctrl_bytes_host(&bhdr, sizeof(bhdr), 0);
+    for (const auto& r : reqs) {
+        CtrlHeader rh = pack_req_hdr(r.prompt_tokens, r.params);
+        comm.broadcast_ctrl_bytes_host(&rh, sizeof(rh), 0);
+        comm.broadcast_ctrl_bytes_host(
+            const_cast<int32_t*>(r.prompt_tokens.data()), r.prompt_tokens.size() * sizeof(int32_t), 0);
+    }
 }
 
 void run_cluster_worker_loop(DeepSeekV41Model& model, Communicator& comm) {
@@ -88,7 +109,28 @@ void run_cluster_worker_loop(DeepSeekV41Model& model, Communicator& comm) {
                 comm.broadcast_ctrl_bytes_host(pids.data(), pids.size() * sizeof(int32_t), 0);
                 breqs.push_back(BatchRequest{std::move(pids), unpack_req_hdr(rh)});
             }
-            model.generate_batch(breqs, max_batch, nullptr);
+            std::function<int(int, std::vector<BatchRequest>&)> poll_admit;
+            if ((hdr.flags & 1u) != 0u) {
+                poll_admit = [&comm, max_seq_len](int, std::vector<BatchRequest>& out) -> int {
+                    CtrlHeader ah{};
+                    comm.broadcast_ctrl_bytes_host(&ah, sizeof(ah), 0);
+                    if (ah.magic != kSparkAdmitMagic || ah.count < 0 || ah.count > 64) {
+                        throw std::runtime_error("Worker received malformed continuous-admit header");
+                    }
+                    for (int i = 0; i < ah.count; ++i) {
+                        CtrlHeader rh{};
+                        comm.broadcast_ctrl_bytes_host(&rh, sizeof(rh), 0);
+                        if (rh.magic != kSparkReqMagic || rh.count <= 0 || rh.count > max_seq_len) {
+                            throw std::runtime_error("Worker received malformed admitted item header");
+                        }
+                        std::vector<int32_t> pids(static_cast<size_t>(rh.count), 0);
+                        comm.broadcast_ctrl_bytes_host(pids.data(), pids.size() * sizeof(int32_t), 0);
+                        out.push_back(BatchRequest{std::move(pids), unpack_req_hdr(rh)});
+                    }
+                    return ah.count;
+                };
+            }
+            model.generate_batch(breqs, max_batch, nullptr, nullptr, nullptr, nullptr, poll_admit);
             continue;
         }
         if (hdr.magic != kSparkReqMagic) {

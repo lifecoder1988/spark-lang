@@ -48,6 +48,70 @@ static __device__ __forceinline__ uint8_t f32_to_e2m1_nibble(float v) {
     return sign | mag;
 }
 
+// Quantize a pair of floats in [-6, 6] to packed E2M1x2 byte (hardware cvt.rn.satfinite.e2m1x2.f32 on sm_121a).
+static __device__ __forceinline__ uint8_t csa2_hw_f32x2_to_e2m1x2(float a, float b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    uint16_t out16;
+    asm("{\n\t"
+        ".reg .b8 b0;\n\t"
+        "cvt.rn.satfinite.e2m1x2.f32 b0, %1, %2;\n\t"
+        "cvt.u16.u8 %0, b0;\n\t"
+        "}" : "=h"(out16) : "f"(b), "f"(a));
+    return static_cast<uint8_t>(out16);
+#else
+    return static_cast<uint8_t>(f32_to_e2m1_nibble(a) | (f32_to_e2m1_nibble(b) << 4));
+#endif
+}
+
+// Vectorized 16-BF16 -> 8B E2M1 + 1B E4M3 scale packer (single 128-bit load x 2 + 64-bit store).
+static __device__ __forceinline__ void csa2_pack_fp4_block16(
+    const __nv_bfloat16* __restrict__ src,
+    uint8_t* __restrict__ dst_fp4_8b,
+    uint8_t& dst_scale) {
+    float2 f[8];
+    float amax = 6.0f * (1.0f / 512.0f);
+    if ((reinterpret_cast<uintptr_t>(src) & 15u) == 0u) {
+        const uint4 v0 = __ldg(reinterpret_cast<const uint4*>(src));
+        const uint4 v1 = __ldg(reinterpret_cast<const uint4*>(src) + 1);
+        const __nv_bfloat162* b0 = reinterpret_cast<const __nv_bfloat162*>(&v0);
+        const __nv_bfloat162* b1 = reinterpret_cast<const __nv_bfloat162*>(&v1);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            f[i] = __bfloat1622float2(b0[i]);
+            f[i + 4] = __bfloat1622float2(b1[i]);
+            amax = fmaxf(amax, fmaxf(fabsf(f[i].x), fabsf(f[i].y)));
+            amax = fmaxf(amax, fmaxf(fabsf(f[i + 4].x), fabsf(f[i + 4].y)));
+        }
+    } else {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            f[i] = make_float2(__bfloat162float(src[2 * i]), __bfloat162float(src[2 * i + 1]));
+            amax = fmaxf(amax, fmaxf(fabsf(f[i].x), fabsf(f[i].y)));
+        }
+    }
+    const uint8_t sc_raw = f32_to_fp8_e4m3(amax * (1.0f / 6.0f));
+    const float sc = fp8_e4m3_to_f32(sc_raw);
+    const float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+    dst_scale = sc_raw;
+    uint32_t lo32 = 0u, hi32 = 0u;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const uint8_t q_lo = csa2_hw_f32x2_to_e2m1x2(f[i].x * inv, f[i].y * inv);
+        const uint8_t q_hi = csa2_hw_f32x2_to_e2m1x2(f[i + 4].x * inv, f[i + 4].y * inv);
+        lo32 |= static_cast<uint32_t>(q_lo) << (i * 8);
+        hi32 |= static_cast<uint32_t>(q_hi) << (i * 8);
+    }
+    if ((reinterpret_cast<uintptr_t>(dst_fp4_8b) & 7u) == 0u) {
+        *reinterpret_cast<uint2*>(dst_fp4_8b) = make_uint2(lo32, hi32);
+    } else {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            dst_fp4_8b[i] = static_cast<uint8_t>((lo32 >> (i * 8)) & 0xFFu);
+            dst_fp4_8b[i + 4] = static_cast<uint8_t>((hi32 >> (i * 8)) & 0xFFu);
+        }
+    }
+}
+
 static __device__ __forceinline__ float fast_pow2_ceil(float x) {
     uint32_t bits = __float_as_uint(x);
     int exp = static_cast<int>((bits >> 23) & 0xFFu);

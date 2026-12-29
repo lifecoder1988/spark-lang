@@ -333,6 +333,7 @@ void release_stream_scratch(cudaStream_t stream) {
     detail::release_hc_scratch(stream);
     detail::release_gemv_splitk_scratch(stream);
     detail::release_mxfp8_act_scratch(stream);
+    detail::release_mxfp8_tma_scratch(stream);
     detail::release_csa2_splitk_scratch(stream);
     detail::release_moe_group_scratch(stream);
 }

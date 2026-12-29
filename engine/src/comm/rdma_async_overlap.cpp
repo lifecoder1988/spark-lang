@@ -92,7 +92,10 @@ void RdmaCommunicator::init_overlap_worker() {
         }
     }
     overlap_ = std::move(st);
-    overlap_->worker = std::thread([this]() { overlap_worker_loop(); });
+    // When NVLink-C2C async proxy is active, GPU streams enqueue directly onto comm_stream without an extra OS worker thread!
+    if (!cluster_c2c_async_ok_) {
+        overlap_->worker = std::thread([this]() { overlap_worker_loop(); });
+    }
 }
 
 void RdmaCommunicator::stop_overlap_worker() noexcept {
@@ -119,31 +122,33 @@ void RdmaCommunicator::stop_overlap_worker() noexcept {
     overlap_.reset();
 }
 
-void RdmaCommunicator::drain_overlap_worker() {
+void RdmaCommunicator::drain_overlap_worker(bool require_host_sync) {
     if (!overlap_) return;
-    if (std::this_thread::get_id() == overlap_->worker.get_id()) return;
+    if (overlap_->worker.joinable() && std::this_thread::get_id() == overlap_->worker.get_id()) return;
 
     const uint64_t target = overlap_->submitted_seq.load(std::memory_order_acquire);
-    uint32_t spins = 0;
-    while (overlap_->completed_seq.load(std::memory_order_acquire) < target) {
-        if (overlap_->has_error.load(std::memory_order_acquire)) break;
-        if (++spins < 16384u) {
-            relax_spin();
-            continue;
+    if (overlap_->worker.joinable()) {
+        uint32_t spins = 0;
+        while (overlap_->completed_seq.load(std::memory_order_acquire) < target) {
+            if (overlap_->has_error.load(std::memory_order_acquire)) break;
+            if (++spins < 16384u) {
+                relax_spin();
+                continue;
+            }
+            std::unique_lock<std::mutex> lk(overlap_->mu);
+            overlap_->cv_done.wait(lk, [this, target]() {
+                return overlap_->has_error.load(std::memory_order_acquire) ||
+                       overlap_->completed_seq.load(std::memory_order_acquire) >= target;
+            });
         }
-        std::unique_lock<std::mutex> lk(overlap_->mu);
-        overlap_->cv_done.wait(lk, [this, target]() {
-            return overlap_->has_error.load(std::memory_order_acquire) ||
-                   overlap_->completed_seq.load(std::memory_order_acquire) >= target;
-        });
+        if (overlap_->has_error.load(std::memory_order_acquire)) {
+            std::lock_guard<std::mutex> lk(overlap_->mu);
+            throw std::runtime_error(overlap_->error_msg.empty()
+                                         ? "Async overlapped RDMA AllReduce failed"
+                                         : overlap_->error_msg);
+        }
     }
-    if (overlap_->has_error.load(std::memory_order_acquire)) {
-        std::lock_guard<std::mutex> lk(overlap_->mu);
-        throw std::runtime_error(overlap_->error_msg.empty()
-                                     ? "Async overlapped RDMA AllReduce failed"
-                                     : overlap_->error_msg);
-    }
-    if (target > overlap_->synced_seq) {
+    if (require_host_sync && target > overlap_->synced_seq) {
         const size_t slot = static_cast<size_t>(target & (RdmaOverlapState::kRingCap - 1));
         SPARK_CUDA_CHECK(cudaEventSynchronize(overlap_->done_ev[slot]));
         overlap_->synced_seq = target;
@@ -202,18 +207,29 @@ Communicator::AsyncCommHandle RdmaCommunicator::all_reduce_sum_bf16_async(uint16
                                                                           cudaStream_t compute_stream) {
     if (count == 0) return 0;
     const size_t bytes = count * sizeof(uint16_t);
+    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+    const bool capturing = (cudaStreamIsCapturing(compute_stream, &cap_st) == cudaSuccess &&
+                            cap_st != cudaStreamCaptureStatusNone);
+    if (cluster_c2c_async_ok_ && c2c_proxy_ && overlap_ && !capturing && bytes >= (256ULL * 1024ULL)) {
+        // Zero-CPU-sync GPU-stream overlapped C2C RDMA: hand off compute_stream -> comm_stream via cudaEvent!
+        const uint64_t next_s = ++overlap_->next_submit_seq;
+        const size_t slot = static_cast<size_t>(next_s & (RdmaOverlapState::kRingCap - 1));
+        SPARK_CUDA_CHECK(cudaEventRecord(overlap_->ready_ev[slot], compute_stream));
+        SPARK_CUDA_CHECK(cudaStreamWaitEvent(overlap_->comm_stream, overlap_->ready_ev[slot], 0));
+        if (try_all_reduce_c2c_async(buf, count, bytes, /*is_bf16=*/true, overlap_->comm_stream)) {
+            SPARK_CUDA_CHECK(cudaEventRecord(overlap_->done_ev[slot], overlap_->comm_stream));
+            overlap_->submitted_seq.store(next_s, std::memory_order_release);
+            overlap_->completed_seq.store(next_s, std::memory_order_release);
+            return next_s;
+        }
+    }
     if (cluster_c2c_async_ok_ && c2c_proxy_) {
         drain_overlap_worker();
         if (try_all_reduce_c2c_async(buf, count, bytes, /*is_bf16=*/true, compute_stream)) {
             return 0;
         }
     }
-    if (!overlap_ || world_size_ < 2 || bytes < (1024ULL * 1024ULL)) {
-        all_reduce_sum_bf16(buf, count, compute_stream);
-        return 0;
-    }
-    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
-    if (cudaStreamIsCapturing(compute_stream, &cap_st) == cudaSuccess && cap_st != cudaStreamCaptureStatusNone) {
+    if (!overlap_ || world_size_ < 2 || bytes < (1024ULL * 1024ULL) || capturing) {
         all_reduce_sum_bf16(buf, count, compute_stream);
         return 0;
     }
@@ -252,24 +268,26 @@ Communicator::AsyncCommHandle RdmaCommunicator::all_reduce_sum_bf16_async(uint16
 
 void RdmaCommunicator::wait_all_reduce_async(AsyncCommHandle handle, cudaStream_t compute_stream) {
     if (handle == 0 || !overlap_) return;
-    uint32_t spins = 0;
-    while (overlap_->completed_seq.load(std::memory_order_acquire) < handle) {
-        if (overlap_->has_error.load(std::memory_order_acquire)) break;
-        if (++spins < 16384u) {
-            relax_spin();
-            continue;
+    if (overlap_->worker.joinable()) {
+        uint32_t spins = 0;
+        while (overlap_->completed_seq.load(std::memory_order_acquire) < handle) {
+            if (overlap_->has_error.load(std::memory_order_acquire)) break;
+            if (++spins < 16384u) {
+                relax_spin();
+                continue;
+            }
+            std::unique_lock<std::mutex> lk(overlap_->mu);
+            overlap_->cv_done.wait(lk, [this, handle]() {
+                return overlap_->has_error.load(std::memory_order_acquire) ||
+                       overlap_->completed_seq.load(std::memory_order_acquire) >= handle;
+            });
         }
-        std::unique_lock<std::mutex> lk(overlap_->mu);
-        overlap_->cv_done.wait(lk, [this, handle]() {
-            return overlap_->has_error.load(std::memory_order_acquire) ||
-                   overlap_->completed_seq.load(std::memory_order_acquire) >= handle;
-        });
-    }
-    if (overlap_->has_error.load(std::memory_order_acquire)) {
-        std::lock_guard<std::mutex> lk(overlap_->mu);
-        throw std::runtime_error(overlap_->error_msg.empty()
-                                     ? "Async overlapped RDMA AllReduce failed"
-                                     : overlap_->error_msg);
+        if (overlap_->has_error.load(std::memory_order_acquire)) {
+            std::lock_guard<std::mutex> lk(overlap_->mu);
+            throw std::runtime_error(overlap_->error_msg.empty()
+                                         ? "Async overlapped RDMA AllReduce failed"
+                                         : overlap_->error_msg);
+        }
     }
     const size_t slot = static_cast<size_t>(handle & (RdmaOverlapState::kRingCap - 1));
     SPARK_CUDA_CHECK(cudaStreamWaitEvent(compute_stream, overlap_->done_ev[slot], 0));

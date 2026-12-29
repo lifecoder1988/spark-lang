@@ -16,6 +16,7 @@ namespace kernels {
 namespace detail {
 
 inline constexpr int kHcSplitK = 8;
+inline constexpr int kHcWarpSplitK = 40;  // 24 x 40 = 960 warps = 240 CTAs = 5.0 x 48 GB10 SMs for M<=8 decode!
 
 static __device__ __forceinline__ float hc_warp_reduce_sum(float v) {
     for (int offset = 16; offset > 0; offset >>= 1) {
@@ -67,8 +68,9 @@ static __device__ __forceinline__ void hc_mma_m16n8k16_bf16(
 #endif
 }
 
-static __device__ __forceinline__ void hc_rmsnorm_apply_reg4_vec8(
-    const uint4 (&q_reg)[4],
+template <int STEPS = 4, int BLOCK_T = 256>
+static __device__ __forceinline__ void hc_rmsnorm_apply_reg_vec8(
+    const uint4 (&q_reg)[STEPS],
     const __nv_bfloat16* __restrict__ w_bf16,
     const float* __restrict__ w_f32,
     uint4* __restrict__ yn8,
@@ -78,8 +80,8 @@ static __device__ __forceinline__ void hc_rmsnorm_apply_reg4_vec8(
     if (w_f32 == nullptr && w_bf16 != nullptr) {
         const uint4* w8 = reinterpret_cast<const uint4*>(w_bf16);
         #pragma unroll
-        for (int step = 0; step < 4; ++step) {
-            const int i = tid + step * 256;
+        for (int step = 0; step < STEPS; ++step) {
+            const int i = tid + step * BLOCK_T;
             if (i < d8) {
                 uint4 qv = q_reg[step];
                 uint4 wv = __ldg(w8 + i);
@@ -99,8 +101,8 @@ static __device__ __forceinline__ void hc_rmsnorm_apply_reg4_vec8(
     } else {
         const float4* wf4 = reinterpret_cast<const float4*>(w_f32);
         #pragma unroll
-        for (int step = 0; step < 4; ++step) {
-            const int i = tid + step * 256;
+        for (int step = 0; step < STEPS; ++step) {
+            const int i = tid + step * BLOCK_T;
             if (i < d8) {
                 uint4 qv = q_reg[step];
                 float4 wa = __ldg(wf4 + i * 2);
@@ -116,6 +118,17 @@ static __device__ __forceinline__ void hc_rmsnorm_apply_reg4_vec8(
             }
         }
     }
+}
+
+static __device__ __forceinline__ void hc_rmsnorm_apply_reg4_vec8(
+    const uint4 (&q_reg)[4],
+    const __nv_bfloat16* __restrict__ w_bf16,
+    const float* __restrict__ w_f32,
+    uint4* __restrict__ yn8,
+    int tid,
+    int d8,
+    float rstd) {
+    hc_rmsnorm_apply_reg_vec8<4, 256>(q_reg, w_bf16, w_f32, yn8, tid, d8, rstd);
 }
 
 static __device__ __forceinline__ void hc_rmsnorm_apply_gmem_vec8(

@@ -14,6 +14,7 @@ constexpr uint32_t kSparkReqMagic       = 0x53504B31u;
 constexpr uint32_t kSparkBatchMagic     = 0x53504B32u;
 constexpr uint32_t kSparkKeepaliveMagic = 0x53504B33u;
 constexpr uint32_t kSparkShutdownMagic  = 0x53504B34u;
+constexpr uint32_t kSparkAdmitMagic     = 0x53504B35u;
 
 struct CtrlHeader {
     uint32_t magic = 0;
@@ -36,6 +37,12 @@ CtrlHeader pack_req_hdr(const std::vector<int32_t>& pids,
                         uint32_t img_payload_bytes = 0);
 
 GenerationParams unpack_req_hdr(const CtrlHeader& h);
+
+void broadcast_batch_requests(Communicator& comm,
+                              uint32_t magic,
+                              const std::vector<BatchRequest>& reqs,
+                              int max_batch = 0,
+                              uint32_t flags = 0);
 
 // Blocking worker loop on rank > 0 receiving broadcast generation requests from rank 0.
 void run_cluster_worker_loop(DeepSeekV41Model& model, Communicator& comm);

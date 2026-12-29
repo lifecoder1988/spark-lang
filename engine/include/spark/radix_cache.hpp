@@ -9,6 +9,19 @@
 
 namespace spark {
 
+// Immutable ref-counted page of CSA2 compressed KV + index_k rows (shared across Radix tree snapshots!).
+struct CompKVBlock {
+    static constexpr int kBlockRows = 64;
+    int n_rows = 0;
+    std::vector<uint8_t> comp_kv_fp4;
+    std::vector<uint8_t> comp_kv_scale;
+    std::vector<uint8_t> index_k;
+
+    size_t approx_bytes() const noexcept {
+        return comp_kv_fp4.size() + comp_kv_scale.size() + index_k.size();
+    }
+};
+
 // Compact host-side snapshot of DeepSeek-V4.1-Flash-1214 CSA2 KV state at a
 // block-aligned prefix boundary (multiple of lcm(compress_ratios), so all
 // partial compressor buffers are guaranteed empty -> 100% bit-exact restore!).
@@ -18,14 +31,24 @@ struct LayerKVSnapshot {
     std::vector<uint8_t> window_kv_bytes;
     int window_rows = 0;
 
-    // Only populated on kv_source layers (4 of 40 layers on 1214 -> ~288 B/group + 256 B index_k!).
+    // Only populated on kv_source layers (4 of 40 layers on 1214 -> ~288 B/group + 80 B index_k!).
+    // Prefer block-paged shared `comp_blocks`; flat vectors kept for backwards-compatible callers/tests.
     int comp_len = 0;
+    std::vector<std::shared_ptr<const CompKVBlock>> comp_blocks;
     std::vector<uint8_t> comp_kv_fp4;
     std::vector<uint8_t> comp_kv_scale;
     std::vector<uint8_t> index_k;
 
-    size_t approx_bytes() const {
+    size_t non_block_bytes() const noexcept {
         return window_kv_bytes.size() + comp_kv_fp4.size() + comp_kv_scale.size() + index_k.size();
+    }
+
+    size_t approx_bytes() const {
+        size_t b = non_block_bytes();
+        for (const auto& blk : comp_blocks) {
+            if (blk) b += blk->approx_bytes();
+        }
+        return b;
     }
 };
 
@@ -38,6 +61,13 @@ struct RadixKVSnapshot {
     std::vector<std::vector<uint8_t>> mtp_window_kv_bytes;
     // Optional last-token main_hidden BF16 for immediate DSpark seeding on exact match
     std::vector<uint16_t> last_main_hidden_bf16;
+
+    size_t non_block_bytes() const {
+        size_t total = last_main_hidden_bf16.size() * sizeof(uint16_t);
+        for (const auto& l : layers) total += l.non_block_bytes();
+        for (const auto& m : mtp_window_kv_bytes) total += m.size();
+        return total;
+    }
 
     size_t approx_bytes() const {
         size_t total = last_main_hidden_bf16.size() * sizeof(uint16_t);
@@ -95,6 +125,8 @@ private:
     void evict_if_needed(Node* protected_node = nullptr);
     void collect_lru_candidates(Node* node, Node* protected_node, std::vector<Node*>& out);
     void prune_empty_ancestors(Node* node);
+    void acquire_snapshot_bytes(const RadixKVSnapshot& snap);
+    void release_snapshot_bytes(const RadixKVSnapshot& snap);
 
     mutable std::mutex mu_;
     int block_tokens_ = 4;
@@ -105,6 +137,7 @@ private:
     uint64_t hits_ = 0;
     uint64_t misses_ = 0;
     uint64_t cached_tokens_served_ = 0;
+    std::unordered_map<const CompKVBlock*, size_t> block_refs_;
     std::unique_ptr<Node> root_;
 };
 

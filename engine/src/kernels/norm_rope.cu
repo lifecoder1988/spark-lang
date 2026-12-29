@@ -47,48 +47,87 @@ __global__ void rmsnorm_kernel(
     __shared__ float smem[32];
     __shared__ float s_rstd;
 
-    int row = blockIdx.x;
+    pdl_wait_producer();
+    const int row = blockIdx.x;
     const __nv_bfloat16* xr = x + static_cast<size_t>(row) * dim;
     __nv_bfloat16* yr = out + static_cast<size_t>(row) * dim;
 
     float sum_sq = 0.0f;
+    const uintptr_t w_ptr = w_f32 ? reinterpret_cast<uintptr_t>(w_f32) : reinterpret_cast<uintptr_t>(w_bf16);
     const bool aligned16 = (((reinterpret_cast<uintptr_t>(xr) |
-                              reinterpret_cast<uintptr_t>(yr) |
-                              reinterpret_cast<uintptr_t>(w_bf16)) & 15u) == 0u);
-    if ((dim & 7) == 0 && w_f32 == nullptr && w_bf16 != nullptr && aligned16) {
-        int d8 = dim >> 3;
+                              reinterpret_cast<uintptr_t>(yr) | w_ptr) & 15u) == 0u);
+    if ((dim & 7) == 0 && aligned16) {
+        const int d8 = dim >> 3;
         const uint4* x8 = reinterpret_cast<const uint4*>(xr);
-        const uint4* w8 = reinterpret_cast<const uint4*>(w_bf16);
         uint4* y8 = reinterpret_cast<uint4*>(yr);
-        for (int i = threadIdx.x; i < d8; i += blockDim.x) {
-            uint4 xv = x8[i];
-            const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
+        const bool reg_cache = (d8 <= 2 * static_cast<int>(blockDim.x));
+        uint4 x_reg[2];
+        if (reg_cache) {
             #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                float2 xf = __bfloat1622float2(x2[j]);
-                sum_sq = fmaf(xf.x, xf.x, sum_sq);
-                sum_sq = fmaf(xf.y, xf.y, sum_sq);
+            for (int step = 0; step < 2; ++step) {
+                const int i = threadIdx.x + step * blockDim.x;
+                if (i < d8) {
+                    const uint4 xv = x8[i];
+                    x_reg[step] = xv;
+                    const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const float2 xf = __bfloat1622float2(x2[j]);
+                        sum_sq = fmaf(xf.x, xf.x, sum_sq);
+                        sum_sq = fmaf(xf.y, xf.y, sum_sq);
+                    }
+                }
+            }
+        } else {
+            for (int i = threadIdx.x; i < d8; i += blockDim.x) {
+                const uint4 xv = x8[i];
+                const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float2 xf = __bfloat1622float2(x2[j]);
+                    sum_sq = fmaf(xf.x, xf.x, sum_sq);
+                    sum_sq = fmaf(xf.y, xf.y, sum_sq);
+                }
             }
         }
         sum_sq = block_reduce_sum(sum_sq, smem);
         if (threadIdx.x == 0) s_rstd = rsqrtf(sum_sq / static_cast<float>(dim) + eps);
         __syncthreads();
-        float rstd = s_rstd;
-        for (int i = threadIdx.x; i < d8; i += blockDim.x) {
-            uint4 xv = x8[i];
-            uint4 wv = __ldg(w8 + i);
+        const float rstd = s_rstd;
+        auto write_vec8 = [&](int i, const uint4& xv) {
             uint4 yv;
             const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
-            const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&wv);
             __nv_bfloat162* y2 = reinterpret_cast<__nv_bfloat162*>(&yv);
-            #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                float2 xf = __bfloat1622float2(x2[j]);
-                float2 wf = __bfloat1622float2(w2[j]);
-                y2[j] = __floats2bfloat162_rn((xf.x * rstd) * wf.x, (xf.y * rstd) * wf.y);
+            if (w_f32 == nullptr) {
+                const uint4 wv = __ldg(reinterpret_cast<const uint4*>(w_bf16) + i);
+                const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&wv);
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float2 xf = __bfloat1622float2(x2[j]);
+                    const float2 wf = __bfloat1622float2(w2[j]);
+                    y2[j] = __floats2bfloat162_rn((xf.x * rstd) * wf.x, (xf.y * rstd) * wf.y);
+                }
+            } else {
+                const float4* wf4 = reinterpret_cast<const float4*>(w_f32);
+                const float4 wa = __ldg(wf4 + i * 2);
+                const float4 wb = __ldg(wf4 + i * 2 + 1);
+                const float2 x0 = __bfloat1622float2(x2[0]); y2[0] = __floats2bfloat162_rn((x0.x * rstd) * wa.x, (x0.y * rstd) * wa.y);
+                const float2 x1 = __bfloat1622float2(x2[1]); y2[1] = __floats2bfloat162_rn((x1.x * rstd) * wa.z, (x1.y * rstd) * wa.w);
+                const float2 x2f = __bfloat1622float2(x2[2]); y2[2] = __floats2bfloat162_rn((x2f.x * rstd) * wb.x, (x2f.y * rstd) * wb.y);
+                const float2 x3 = __bfloat1622float2(x2[3]); y2[3] = __floats2bfloat162_rn((x3.x * rstd) * wb.z, (x3.y * rstd) * wb.w);
             }
             y8[i] = yv;
+        };
+        if (reg_cache) {
+            #pragma unroll
+            for (int step = 0; step < 2; ++step) {
+                const int i = threadIdx.x + step * blockDim.x;
+                if (i < d8) write_vec8(i, x_reg[step]);
+            }
+        } else {
+            for (int i = threadIdx.x; i < d8; i += blockDim.x) write_vec8(i, x8[i]);
         }
+        pdl_trigger_next();
         return;
     }
 
@@ -97,17 +136,15 @@ __global__ void rmsnorm_kernel(
         sum_sq += v * v;
     }
     sum_sq = block_reduce_sum(sum_sq, smem);
-    if (threadIdx.x == 0) {
-        s_rstd = rsqrtf(sum_sq / static_cast<float>(dim) + eps);
-    }
+    if (threadIdx.x == 0) s_rstd = rsqrtf(sum_sq / static_cast<float>(dim) + eps);
     __syncthreads();
-
-    float rstd = s_rstd;
+    const float rstd = s_rstd;
     for (int i = threadIdx.x; i < dim; i += blockDim.x) {
-        float v = __bfloat162float(xr[i]) * rstd;
-        float w = w_f32 ? w_f32[i] : __bfloat162float(w_bf16[i]);
+        const float v = __bfloat162float(xr[i]) * rstd;
+        const float w = w_f32 ? w_f32[i] : __bfloat162float(w_bf16[i]);
         yr[i] = __float2bfloat16(v * w);
     }
+    pdl_trigger_next();
 }
 
 __global__ void precompute_rope_kernel(
@@ -147,7 +184,7 @@ __global__ void precompute_rope_kernel(
 }
 
 // Interleaved complex pair rotation on the last `rope_dim` elements of each head!
-// Matches torch.view_as_complex(x.unflatten(-1, (-1, 2))) * freqs_cis (or .conj() if inverse).
+// 2D-grid (zero div/mod) + vectorized __nv_bfloat162 load/store + PDL.
 __global__ void apply_rope_tail_kernel(
     __nv_bfloat16* __restrict__ x,
     const float* __restrict__ cos_table,
@@ -159,28 +196,34 @@ __global__ void apply_rope_tail_kernel(
     int rope_dim,
     bool inverse,
     int max_rope_pos) {
-    int half = rope_dim / 2;
-    size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    size_t total = static_cast<size_t>(n_tokens) * n_heads * half;
-    if (tid >= total) return;
-
-    int pair_idx = static_cast<int>(tid % static_cast<size_t>(half));
-    size_t tmp = tid / static_cast<size_t>(half);
-    int h = static_cast<int>(tmp % static_cast<size_t>(n_heads));
-    size_t t = tmp / static_cast<size_t>(n_heads);
-
-    int pos = positions[t];
-    if (pos < 0 || pos >= max_rope_pos) return;
-    float c = cos_table[static_cast<size_t>(pos) * half + pair_idx];
-    float s = sin_table[static_cast<size_t>(pos) * half + pair_idx];
-    if (inverse) s = -s;
-
-    size_t base_offset = (t * static_cast<size_t>(n_heads) + static_cast<size_t>(h)) * static_cast<size_t>(head_dim)
-                         + static_cast<size_t>(head_dim - rope_dim + pair_idx * 2);
-    float x0 = __bfloat162float(x[base_offset]);
-    float x1 = __bfloat162float(x[base_offset + 1]);
-    x[base_offset]     = __float2bfloat16(x0 * c - x1 * s);
-    x[base_offset + 1] = __float2bfloat16(x0 * s + x1 * c);
+    pdl_wait_producer();
+    const int half = rope_dim >> 1;
+    const int h = blockIdx.x;
+    const int tail_off = head_dim - rope_dim;
+    const bool vec2_ok = (((reinterpret_cast<uintptr_t>(x) & 3u) == 0u) && ((head_dim & 1) == 0) && ((tail_off & 1) == 0));
+    for (int t = blockIdx.y; t < n_tokens; t += gridDim.y) {
+        const int pos = positions[t];
+        if (pos < 0 || pos >= max_rope_pos) continue;
+        const size_t pos_off = static_cast<size_t>(pos) * static_cast<size_t>(half);
+        __nv_bfloat16* row = x + (static_cast<size_t>(t) * static_cast<size_t>(n_heads) + static_cast<size_t>(h))
+                                   * static_cast<size_t>(head_dim) + static_cast<size_t>(tail_off);
+        for (int pair_idx = threadIdx.x; pair_idx < half; pair_idx += blockDim.x) {
+            const float c = __ldg(cos_table + pos_off + pair_idx);
+            float s = __ldg(sin_table + pos_off + pair_idx);
+            if (inverse) s = -s;
+            if (vec2_ok) {
+                __nv_bfloat162* p2 = reinterpret_cast<__nv_bfloat162*>(row) + pair_idx;
+                const float2 xf = __bfloat1622float2(*p2);
+                *p2 = __floats2bfloat162_rn(xf.x * c - xf.y * s, xf.x * s + xf.y * c);
+            } else {
+                const float x0 = __bfloat162float(row[pair_idx * 2]);
+                const float x1 = __bfloat162float(row[pair_idx * 2 + 1]);
+                row[pair_idx * 2]     = __float2bfloat16(x0 * c - x1 * s);
+                row[pair_idx * 2 + 1] = __float2bfloat16(x0 * s + x1 * c);
+            }
+        }
+    }
+    pdl_trigger_next();
 }
 
 __global__ void parallel_embedding_kernel(
@@ -329,7 +372,7 @@ __device__ __forceinline__ void scan_row_argmax_f32(
     } else {
         for (int i = threadIdx.x; i < local_vocab; i += blockDim.x) {
             const float v = row_p[i];
-            if (v > best_v) {
+            if (v > best_v || (v == best_v && i < best_i)) {
                 best_v = v;
                 best_i = i;
             }
@@ -338,11 +381,11 @@ __device__ __forceinline__ void scan_row_argmax_f32(
 }
 
 __device__ __forceinline__ void release_u64_sys(uint64_t* ptr, uint64_t seq) {
-    __threadfence_system();
     const unsigned long long seq_ull = static_cast<unsigned long long>(seq);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
     asm volatile("st.release.sys.global.u64 [%0], %1;\n" :: "l"(ptr), "l"(seq_ull) : "memory");
 #else
+    __threadfence_system();
     atomicExch_system(reinterpret_cast<unsigned long long*>(ptr), seq_ull);
 #endif
 }
@@ -468,9 +511,8 @@ void launch_rmsnorm(
     if (!weight && !weight_f32) {
         throw std::invalid_argument("launch_rmsnorm: both weight and weight_f32 are null");
     }
-    int threads = 256;
-    rmsnorm_kernel<<<rows, threads, 0, stream>>>(x, weight, weight_f32, out, dim, eps);
-    SPARK_KERNEL_CHECK();
+    const int threads = (dim >= 2048) ? 512 : 256;
+    launch_pdl(rmsnorm_kernel, dim3(rows), dim3(threads), 0, stream, x, weight, weight_f32, out, dim, eps);
 }
 
 void launch_precompute_rope(
@@ -510,12 +552,11 @@ void launch_apply_rope_tail(
     if ((rope_dim % 2) != 0 || rope_dim > head_dim) {
         throw std::invalid_argument("launch_apply_rope_tail: rope_dim must be even and <= head_dim");
     }
-    size_t total = static_cast<size_t>(n_tokens) * static_cast<size_t>(n_heads) * static_cast<size_t>(rope_dim / 2);
-    int threads = 256;
-    int blocks = static_cast<int>((total + threads - 1) / threads);
-    apply_rope_tail_kernel<<<blocks, threads, 0, stream>>>(
+    const int half = rope_dim >> 1;
+    const int threads = std::min(256, std::max(32, ((half + 31) / 32) * 32));
+    const dim3 grid(static_cast<unsigned int>(n_heads), static_cast<unsigned int>(std::min(n_tokens, 65535)));
+    launch_pdl(apply_rope_tail_kernel, grid, dim3(threads), 0, stream,
         x, cos_table, sin_table, positions, n_tokens, n_heads, head_dim, rope_dim, inverse, max_rope_pos);
-    SPARK_KERNEL_CHECK();
 }
 
 __global__ void copy_f32_to_bf16_kernel(__nv_bfloat16* __restrict__ dst, const float* __restrict__ src, size_t n) {

@@ -153,7 +153,7 @@ void DeepSeekV41Model::attn_batch_scatter_comp_groups(
             h_sdesc[g_cur++] = kernels::BatchCompGroupScatterDesc{
                 kc.comp_kv_fp4.as<uint8_t>() + static_cast<size_t>(dst_g) * (cfg_.head_dim / 2),
                 kc.comp_kv_scale.as<uint8_t>() + static_cast<size_t>(dst_g) * (cfg_.head_dim / 16),
-                idx_wk ? (kc.index_k.as<__nv_bfloat16>() + static_cast<size_t>(dst_g) * cfg_.index_head_dim) : nullptr, 0ULL};
+                idx_wk ? static_cast<void*>(kc.index_k.as<uint8_t>() + static_cast<size_t>(dst_g) * detail::index_k_row_bytes(cfg_)) : nullptr, 0ULL};
         }
         kc.comp_len += ng;
     }
@@ -163,17 +163,23 @@ void DeepSeekV41Model::attn_batch_scatter_comp_groups(
     detail::launch_rmsnorm_tensor(comp_lat_all, weights_->get(pfx + "compressor.norm.weight"),
                                   lat_norm, total_new_groups, cfg_.head_dim, cfg_.rms_norm_eps, stream_);
 
-    __nv_bfloat16* idx_k_norm = nullptr;
+    const bool use_mxf4_idx = detail::use_mxf4_index_k(cfg_);
+    const void* idx_k_packed = nullptr;
     if (idx_wk) {
         auto* idx_k_raw = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(total_new_groups) * cfg_.index_head_dim);
-        idx_k_norm = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(total_new_groups) * cfg_.index_head_dim);
+        auto* idx_k_norm = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(total_new_groups) * cfg_.index_head_dim);
+        void* idx_k_out = use_mxf4_idx
+            ? static_cast<void*>(scratch_.alloc<uint8_t>(static_cast<size_t>(total_new_groups) * kernels::kIndexMxf4RowBytes))
+            : static_cast<void*>(idx_k_norm);
         detail::project_indexer_k(cfg_, *idx_wk, weights_->get(pfx + "indexer.k_norm.weight"), lat_norm,
-                                  d_gpos, cos_tbl, sin_tbl, idx_k_raw, idx_k_norm, total_new_groups, rope_len_, stream_);
+                                  d_gpos, cos_tbl, sin_tbl, idx_k_raw, idx_k_norm, idx_k_out,
+                                  total_new_groups, rope_len_, stream_);
+        idx_k_packed = idx_k_out;
     }
     kernels::launch_apply_rope_tail(lat_norm, cos_tbl, sin_tbl, d_gpos, total_new_groups, 1,
                                     cfg_.head_dim, cfg_.qk_rope_head_dim, false, stream_, rope_len_);
     kernels::launch_csa2_batched_pack_scatter_kv(
-        lat_norm, idx_k_norm, d_sdesc, total_new_groups, cfg_.head_dim, cfg_.index_head_dim, stream_);
+        lat_norm, idx_k_packed, d_sdesc, total_new_groups, cfg_.head_dim, cfg_.index_head_dim, stream_, use_mxf4_idx);
 }
 
 float* DeepSeekV41Model::attn_batch_compute_indexer_scores(
@@ -202,11 +208,18 @@ float* DeepSeekV41Model::attn_batch_compute_indexer_scores(
     if (total_idx_sc_elems == 0) return nullptr;
 
     const int n_idx_local_h = static_cast<int>(idx_wp->shape[0]);
+    const bool use_mxf4_idx = detail::use_mxf4_index_k(cfg_);
     auto* idx_q_all = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(total_tokens) * n_idx_local_h * cfg_.index_head_dim);
     auto* idx_w_all = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(total_tokens) * n_idx_local_h);
     auto* idx_sc_cat = scratch_.alloc<float>(total_idx_sc_elems);
     detail::project_indexer_qw(cfg_, *idx_wqb, *idx_wp, x_norm, qr_norm, cos_tbl, sin_tbl, pos_dev,
-                               idx_q_all, idx_w_all, total_tokens, n_idx_local_h, rope_len_, stream_);
+                               idx_q_all, idx_w_all, total_tokens, n_idx_local_h, rope_len_, stream_,
+                               nullptr, nullptr, /*skip_fp4_inplace=*/use_mxf4_idx);
+    uint8_t* idx_q80_all = nullptr;
+    if (use_mxf4_idx) {
+        idx_q80_all = scratch_.alloc<uint8_t>(static_cast<size_t>(total_tokens) * n_idx_local_h * kernels::kIndexMxf4RowBytes);
+        kernels::launch_pack_mxfp4_index_128(idx_q_all, idx_q80_all, total_tokens * n_idx_local_h, stream_);
+    }
     const float hw_scale = 1.0f / (std::sqrt(static_cast<float>(cfg_.index_head_dim)) *
                                    std::sqrt(static_cast<float>(cfg_.index_n_heads)));
     size_t sc_off = 0;
@@ -217,10 +230,17 @@ float* DeepSeekV41Model::attn_batch_compute_indexer_scores(
         auto& src_kc = batch_slots_[sl.slot_idx].kv_caches[batch_slots_[sl.slot_idx].active_kv_source_layer];
         const int cl = src_kc.comp_len;
         if (cl > cfg_.index_topk || cl > cand_cap) {
-            kernels::launch_csa2_indexer_scores(
-                idx_q_all + static_cast<size_t>(offsets[si]) * n_idx_local_h * cfg_.index_head_dim,
-                src_kc.index_k.as<__nv_bfloat16>(), idx_w_all + static_cast<size_t>(offsets[si]) * n_idx_local_h,
-                idx_sc_cat + sc_off, len, cl, n_idx_local_h, cfg_.index_head_dim, hw_scale, stream_);
+            if (use_mxf4_idx) {
+                kernels::launch_csa2_indexer_scores_mxf4(
+                    idx_q80_all + static_cast<size_t>(offsets[si]) * n_idx_local_h * kernels::kIndexMxf4RowBytes,
+                    src_kc.index_k.as<uint8_t>(), idx_w_all + static_cast<size_t>(offsets[si]) * n_idx_local_h,
+                    idx_sc_cat + sc_off, len, cl, n_idx_local_h, hw_scale, stream_);
+            } else {
+                kernels::launch_csa2_indexer_scores(
+                    idx_q_all + static_cast<size_t>(offsets[si]) * n_idx_local_h * cfg_.index_head_dim,
+                    src_kc.index_k.as<__nv_bfloat16>(), idx_w_all + static_cast<size_t>(offsets[si]) * n_idx_local_h,
+                    idx_sc_cat + sc_off, len, cl, n_idx_local_h, cfg_.index_head_dim, hw_scale, stream_);
+            }
             sc_off += static_cast<size_t>(len) * cl;
         }
     }

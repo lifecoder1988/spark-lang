@@ -70,8 +70,34 @@ struct GlobalRuntimeConfigState {
     std::mutex mu;
     bool initialized = false;
     RuntimeConfig cfg;
+    std::atomic<bool> fast_ready{false};
     std::atomic<int> pdl_state{-1};  // -1=uninit, 0=disabled, 1=enabled
+    std::atomic<size_t> rdma_dual_kb{32};
+    std::atomic<bool> fp4_tc_prefill{false};
+    std::atomic<bool> disable_pyramid_prefill{false};
+    std::atomic<bool> prefill_chunk_explicit{false};
+    std::atomic<int> exl3_tc_prefill_min_m{192};
+    std::atomic<int> exl3_dequant_min_m{4096};
+    std::atomic<bool> optimal_stop{false};
+    std::atomic<bool> copy_drafter{false};
+    std::atomic<bool> suffix_decoding{false};
+    std::atomic<int> batch_max_draft{-1};
 };
+
+void sync_fast_atomics(GlobalRuntimeConfigState& st) {
+    st.pdl_state.store(st.cfg.disable_pdl ? 0 : 1, std::memory_order_relaxed);
+    st.rdma_dual_kb.store(st.cfg.rdma_dual_kb, std::memory_order_relaxed);
+    st.fp4_tc_prefill.store(st.cfg.fp4_tc_prefill, std::memory_order_relaxed);
+    st.disable_pyramid_prefill.store(st.cfg.disable_pyramid_prefill, std::memory_order_relaxed);
+    st.prefill_chunk_explicit.store(st.cfg.prefill_chunk_explicit, std::memory_order_relaxed);
+    st.exl3_tc_prefill_min_m.store(st.cfg.exl3_tc_prefill_min_m, std::memory_order_relaxed);
+    st.exl3_dequant_min_m.store(st.cfg.exl3_dequant_min_m, std::memory_order_relaxed);
+    st.optimal_stop.store(st.cfg.optimal_stop, std::memory_order_relaxed);
+    st.copy_drafter.store(st.cfg.copy_drafter, std::memory_order_relaxed);
+    st.suffix_decoding.store(st.cfg.suffix_decoding, std::memory_order_relaxed);
+    st.batch_max_draft.store(st.cfg.batch_max_draft, std::memory_order_relaxed);
+    st.fast_ready.store(true, std::memory_order_release);
+}
 
 GlobalRuntimeConfigState& global_state() {
     static GlobalRuntimeConfigState st;
@@ -151,7 +177,7 @@ RuntimeConfig RuntimeConfig::global() {
     if (!st.initialized) {
         st.cfg = RuntimeConfig::from_env();
         set_log_level(st.cfg.log_level);
-        st.pdl_state.store(st.cfg.disable_pdl ? 0 : 1, std::memory_order_release);
+        sync_fast_atomics(st);
         st.initialized = true;
     }
     return st.cfg;
@@ -162,7 +188,7 @@ void RuntimeConfig::set_global(RuntimeConfig cfg) {
     std::lock_guard<std::mutex> lk(st.mu);
     st.cfg = std::move(cfg);
     set_log_level(st.cfg.log_level);
-    st.pdl_state.store(st.cfg.disable_pdl ? 0 : 1, std::memory_order_release);
+    sync_fast_atomics(st);
     st.initialized = true;
 }
 
@@ -175,6 +201,66 @@ bool RuntimeConfig::pdl_enabled_fast() {
     int v = st.pdl_state.load(std::memory_order_acquire);
     if (v >= 0) return v != 0;
     return !global().disable_pdl;
+}
+
+size_t RuntimeConfig::rdma_dual_kb_fast() {
+    auto& st = global_state();
+    if (!st.fast_ready.load(std::memory_order_acquire)) (void)global();
+    return st.rdma_dual_kb.load(std::memory_order_relaxed);
+}
+
+bool RuntimeConfig::fp4_tc_prefill_fast() {
+    auto& st = global_state();
+    if (!st.fast_ready.load(std::memory_order_acquire)) (void)global();
+    return st.fp4_tc_prefill.load(std::memory_order_relaxed);
+}
+
+bool RuntimeConfig::disable_pyramid_prefill_fast() {
+    auto& st = global_state();
+    if (!st.fast_ready.load(std::memory_order_acquire)) (void)global();
+    return st.disable_pyramid_prefill.load(std::memory_order_relaxed);
+}
+
+bool RuntimeConfig::prefill_chunk_explicit_fast() {
+    auto& st = global_state();
+    if (!st.fast_ready.load(std::memory_order_acquire)) (void)global();
+    return st.prefill_chunk_explicit.load(std::memory_order_relaxed);
+}
+
+int RuntimeConfig::exl3_tc_prefill_min_m_fast() {
+    auto& st = global_state();
+    if (!st.fast_ready.load(std::memory_order_acquire)) (void)global();
+    return st.exl3_tc_prefill_min_m.load(std::memory_order_relaxed);
+}
+
+int RuntimeConfig::exl3_dequant_min_m_fast() {
+    auto& st = global_state();
+    if (!st.fast_ready.load(std::memory_order_acquire)) (void)global();
+    return st.exl3_dequant_min_m.load(std::memory_order_relaxed);
+}
+
+bool RuntimeConfig::optimal_stop_fast() {
+    auto& st = global_state();
+    if (!st.fast_ready.load(std::memory_order_acquire)) (void)global();
+    return st.optimal_stop.load(std::memory_order_relaxed);
+}
+
+bool RuntimeConfig::copy_drafter_fast() {
+    auto& st = global_state();
+    if (!st.fast_ready.load(std::memory_order_acquire)) (void)global();
+    return st.copy_drafter.load(std::memory_order_relaxed);
+}
+
+bool RuntimeConfig::suffix_decoding_fast() {
+    auto& st = global_state();
+    if (!st.fast_ready.load(std::memory_order_acquire)) (void)global();
+    return st.suffix_decoding.load(std::memory_order_relaxed);
+}
+
+int RuntimeConfig::batch_max_draft_fast() {
+    auto& st = global_state();
+    if (!st.fast_ready.load(std::memory_order_acquire)) (void)global();
+    return st.batch_max_draft.load(std::memory_order_relaxed);
 }
 
 uint64_t RuntimeConfig::cluster_consistency_hash() const {

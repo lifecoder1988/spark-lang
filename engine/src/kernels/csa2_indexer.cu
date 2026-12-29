@@ -73,27 +73,13 @@ __global__ void pack_fp4_kv_kernel(
     for (int64_t blk = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
          blk < total_blks;
          blk += stride) {
-        int64_t t = blk / n_blks;
-        int64_t b = blk % n_blks;
+        const int64_t t = blk / n_blks;
+        const int64_t b = blk % n_blks;
         const __nv_bfloat16* src = kv_in + static_cast<size_t>(t) * static_cast<size_t>(head_dim)
                                          + static_cast<size_t>(b) * 16;
-
-        float amax = 6.0f * (1.0f / 512.0f);
-        for (int i = 0; i < 16; ++i) {
-            amax = fmaxf(amax, fabsf(__bfloat162float(src[i])));
-        }
-        uint8_t sc_raw = f32_to_fp8_e4m3(amax / 6.0f);
-        float sc = fp8_e4m3_to_f32(sc_raw);
-        float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
-
-        kv_scale_out[static_cast<size_t>(t) * static_cast<size_t>(n_blks) + static_cast<size_t>(b)] = sc_raw;
         uint8_t* dst = kv_fp4_out + static_cast<size_t>(t) * static_cast<size_t>(head_dim / 2)
                                   + static_cast<size_t>(b) * 8;
-        for (int i = 0; i < 8; ++i) {
-            uint8_t lo = f32_to_e2m1_nibble(fminf(fmaxf(__bfloat162float(src[2 * i]) * inv, -6.0f), 6.0f));
-            uint8_t hi = f32_to_e2m1_nibble(fminf(fmaxf(__bfloat162float(src[2 * i + 1]) * inv, -6.0f), 6.0f));
-            dst[i] = static_cast<uint8_t>(lo | (hi << 4));
-        }
+        csa2_pack_fp4_block16(src, dst, kv_scale_out[static_cast<size_t>(t) * static_cast<size_t>(n_blks) + static_cast<size_t>(b)]);
     }
 }
 
@@ -291,7 +277,6 @@ __global__ void __launch_bounds__(256, 1) csa2_indexer_scores_tc_kernel(
     };
 
     if (n_local_heads > 0) load_q_head(0, 0);
-    if (n_local_heads > 1) load_q_head(1, 1);
 
     float tot[4][4] = {};
     const int gs0 = sb + wm + grp;
@@ -299,11 +284,9 @@ __global__ void __launch_bounds__(256, 1) csa2_indexer_scores_tc_kernel(
 
     for (int h = 0; h < n_local_heads; ++h) {
         const int cur = h % ST;
-        if (h + 2 < n_local_heads) {
-            load_q_head(h + 2, (h + 2) % ST);
+        if (h + 1 < n_local_heads) {
+            load_q_head(h + 1, (h + 1) % ST);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-            asm volatile("cp.async.wait_group 2;\n" ::: "memory");
-        } else if (h + 1 < n_local_heads) {
             asm volatile("cp.async.wait_group 1;\n" ::: "memory");
         } else {
             asm volatile("cp.async.wait_group 0;\n" ::: "memory");
@@ -588,6 +571,110 @@ static __device__ __forceinline__ void csa2_topk_merge_body(
     };
 
     __shared__ int s_hist[256];
+    __shared__ uint32_t s_cand_k[2048];
+    __shared__ int32_t s_cand_t[2048];
+    __shared__ int s_n_cand;
+    __shared__ int s_out_pos;
+    __shared__ int s_tie_used;
+    __shared__ int s_w_tie[8];
+    __shared__ int s_w_sel[8];
+
+    // Single-pass SMEM compaction when cand_mask is active (at most 256*8=2048 candidates -> 0 extra GMEM reads!).
+    bool use_smem_cand = false;
+    if (cm_row != nullptr && cand_block_size > 0 && reach > 0) {
+        if (tid == 0) s_n_cand = 0;
+        __syncthreads();
+        const int n_blks_reach = (reach + cand_block_size - 1) / cand_block_size;
+        const int n_words = (n_blks_reach + 31) >> 5;
+        for (int w = 0; w < n_words; ++w) {
+            const uint32_t word = __ldg(cm_u32 + w);
+            if (word == 0u) continue;
+            const int b_base = w << 5;
+            const int b_end = min(b_base + 32, n_blks_reach);
+            const int t_start = b_base * cand_block_size;
+            const int t_end = min(b_end * cand_block_size, reach);
+            for (int t0 = t_start; t0 < t_end; t0 += 256) {
+                const int t = t0 + tid;
+                bool ok = false;
+                if (t < t_end) {
+                    const int blk = (cand_block_size == 8) ? (t >> 3) : (t / cand_block_size);
+                    ok = ((word >> (blk & 31)) & 1u) != 0u;
+                }
+                const uint32_t bm = __ballot_sync(0xFFFFFFFFu, ok);
+                if (lane == 0) s_w_sel[wid] = __popc(bm);
+                __syncthreads();
+                int base = 0, tot = 0;
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const int c = s_w_sel[j];
+                    if (j < wid) base += c;
+                    tot += c;
+                }
+                const int cur_n = s_n_cand;
+                if (cur_n + tot <= 2048) {
+                    if (ok) {
+                        const int pos = cur_n + base + __popc(bm & lane_mask);
+                        const float sv = __ldg(sc_row + t);
+                        s_cand_t[pos] = t;
+                        s_cand_k[pos] = float_to_ordered_u32(isnan(sv) ? -INFINITY : sv);
+                    }
+                    if (tid == 0) s_n_cand = cur_n + tot;
+                } else if (tid == 0) {
+                    s_n_cand = 2049;
+                }
+                __syncthreads();
+                if (s_n_cand > 2048) break;
+            }
+            if (s_n_cand > 2048) break;
+        }
+        use_smem_cand = (s_n_cand <= 2048);
+    }
+
+    if (use_smem_cand) {
+        const int n_cand = s_n_cand;
+        if (n_cand <= comp_topk) {
+            for (int j = tid; j < comp_topk; j += 256) cdst[j] = (j < n_cand) ? (sw_len + s_cand_t[j]) : -1;
+            return;
+        }
+        uint32_t thresh = 0u;
+        int rem_ties = 0;
+        csa2_radix_select_kth_u32(
+            n_cand, comp_topk, tid, s_hist,
+            [](int) { return true; },
+            [&](int idx) { return s_cand_k[idx]; },
+            thresh, rem_ties);
+        if (tid == 0) { s_out_pos = 0; s_tie_used = 0; }
+        __syncthreads();
+        for (int i0 = 0; i0 < n_cand; i0 += 256) {
+            const int i = i0 + tid;
+            const bool valid = (i < n_cand);
+            const uint32_t u = valid ? s_cand_k[i] : 0u;
+            const bool is_gt = valid && (u > thresh);
+            const bool is_tie = valid && (u == thresh);
+            const uint32_t tie_b = __ballot_sync(0xFFFFFFFFu, is_tie);
+            if (lane == 0) s_w_tie[wid] = __popc(tie_b);
+            __syncthreads();
+            int tb = 0, tt = 0;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) { if (w < wid) tb += s_w_tie[w]; tt += s_w_tie[w]; }
+            const bool sel = is_gt || (is_tie && (s_tie_used + tb + __popc(tie_b & lane_mask) < rem_ties));
+            const uint32_t sel_b = __ballot_sync(0xFFFFFFFFu, sel);
+            if (lane == 0) s_w_sel[wid] = __popc(sel_b);
+            __syncthreads();
+            int sb = 0, st = 0;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) { if (w < wid) sb += s_w_sel[w]; st += s_w_sel[w]; }
+            if (sel) {
+                const int out_i = s_out_pos + sb + __popc(sel_b & lane_mask);
+                if (out_i < comp_topk) cdst[out_i] = sw_len + s_cand_t[i];
+            }
+            if (tid == 0) { s_out_pos += st; s_tie_used += tt; }
+            __syncthreads();
+        }
+        for (int j = s_out_pos + tid; j < comp_topk; j += 256) cdst[j] = -1;
+        return;
+    }
+
     uint32_t thresh = 0u;
     int rem_ties = 0;
     if (reach > 0) {
@@ -601,10 +688,6 @@ static __device__ __forceinline__ void csa2_topk_merge_body(
             thresh, rem_ties);
     }
 
-    __shared__ int s_out_pos;
-    __shared__ int s_tie_used;
-    __shared__ int s_w_tie[8];
-    __shared__ int s_w_sel[8];
     if (tid == 0) {
         s_out_pos = 0;
         s_tie_used = 0;
@@ -695,93 +778,6 @@ __global__ void csa2_batched_topk_merge_kernel(
     csa2_topk_merge_body(d.idx_scores, d.cand_mask, d.topk_idxs,
                          d.local_s, d.start_pos, win, d.sw_len, d.sw_topk,
                          d.comp_len, d.comp_topk, ratio, d.merge_mode, d.sw_hist_len, 0, cand_block_size);
-}
-
-__global__ void compressor_pool_r2_kernel(
-    const float* __restrict__ raw_kv,
-    const float* __restrict__ raw_sc,
-    float* __restrict__ ring_kv,
-    float* __restrict__ ring_sc,
-    __nv_bfloat16* __restrict__ pooled_out,
-    int seqlen,
-    int start_pos,
-    int head_dim) {
-    int d = blockIdx.x * blockDim.x + threadIdx.x;
-    if (d >= head_dim) return;
-    int out_g = 0;
-    for (int s = 0; s < seqlen; ++s) {
-        int gpos = start_pos + s;
-        int cur_slot = gpos & 31;
-        float kv_v = raw_kv[static_cast<size_t>(s) * head_dim + d];
-        float sc_v = raw_sc[static_cast<size_t>(s) * head_dim + d];
-        ring_kv[cur_slot * head_dim + d] = kv_v;
-        ring_sc[cur_slot * head_dim + d] = sc_v;
-        if ((gpos & 1) == 1) {
-            int prev_slot = (gpos - 1) & 31;
-            float kv0 = ring_kv[prev_slot * head_dim + d];
-            float sc0 = ring_sc[prev_slot * head_dim + d];
-            float mx = fmaxf(sc0, sc_v);
-            float e0 = expf(sc0 - mx);
-            float e1 = expf(sc_v - mx);
-            float denom = fmaxf(e0 + e1, 1e-30f);
-            pooled_out[static_cast<size_t>(out_g) * head_dim + d] =
-                __float2bfloat16((e0 * kv0 + e1 * kv_v) / denom);
-            ++out_g;
-        }
-    }
-}
-
-__global__ void compressor_pool_r2_prefill_kernel(
-    const float* __restrict__ raw_kv,
-    const float* __restrict__ raw_sc,
-    const float* __restrict__ ring_kv,
-    const float* __restrict__ ring_sc,
-    __nv_bfloat16* __restrict__ pooled_out,
-    int seqlen,
-    int start_pos,
-    int head_dim,
-    int new_groups) {
-    (void)seqlen;
-    int d = blockIdx.x * blockDim.x + threadIdx.x;
-    if (d >= head_dim) return;
-    for (int g = blockIdx.y; g < new_groups; g += gridDim.y) {
-        int s1 = ((start_pos & 1) == 1) ? (2 * g) : (2 * g + 1);
-        float kv1 = raw_kv[static_cast<size_t>(s1) * head_dim + d];
-        float sc1 = raw_sc[static_cast<size_t>(s1) * head_dim + d];
-        float kv0, sc0;
-        if (s1 > 0) {
-            kv0 = raw_kv[static_cast<size_t>(s1 - 1) * head_dim + d];
-            sc0 = raw_sc[static_cast<size_t>(s1 - 1) * head_dim + d];
-        } else {
-            int prev_slot = (start_pos - 1) & 31;
-            kv0 = ring_kv[prev_slot * head_dim + d];
-            sc0 = ring_sc[prev_slot * head_dim + d];
-        }
-        float mx = fmaxf(sc0, sc1);
-        float e0 = expf(sc0 - mx);
-        float e1 = expf(sc1 - mx);
-        float denom = fmaxf(e0 + e1, 1e-30f);
-        pooled_out[static_cast<size_t>(g) * head_dim + d] =
-            __float2bfloat16((e0 * kv0 + e1 * kv1) / denom);
-    }
-}
-
-__global__ void compressor_pool_r2_ring_tail_kernel(
-    const float* __restrict__ raw_kv,
-    const float* __restrict__ raw_sc,
-    float* __restrict__ ring_kv,
-    float* __restrict__ ring_sc,
-    int seqlen,
-    int start_pos,
-    int head_dim) {
-    int d = blockIdx.x * blockDim.x + threadIdx.x;
-    if (d >= head_dim) return;
-    int s_start = (seqlen > 32) ? (seqlen - 32) : 0;
-    for (int s = s_start; s < seqlen; ++s) {
-        int slot = (start_pos + s) & 31;
-        ring_kv[slot * head_dim + d] = raw_kv[static_cast<size_t>(s) * head_dim + d];
-        ring_sc[slot * head_dim + d] = raw_sc[static_cast<size_t>(s) * head_dim + d];
-    }
 }
 
 }  // namespace
@@ -952,35 +948,6 @@ void launch_csa2_batched_topk_merge(
     int cand_block_size) {
     if (total_tokens <= 0) return;
     csa2_batched_topk_merge_kernel<<<total_tokens, 256, 0, stream>>>(descs, win, ratio, cand_block_size);
-    SPARK_KERNEL_CHECK();
-}
-
-void launch_compressor_pool_r2(
-    const float* raw_kv,
-    const float* raw_sc,
-    float* ring_kv,
-    float* ring_sc,
-    __nv_bfloat16* pooled_out,
-    int seqlen,
-    int start_pos,
-    int head_dim,
-    cudaStream_t stream) {
-    if (seqlen <= 0 || head_dim <= 0) return;
-    int threads = 256;
-    int blocks_x = (head_dim + threads - 1) / threads;
-    int new_groups = ((start_pos + seqlen) / 2) - (start_pos / 2);
-    if (seqlen > 31 && new_groups > 0) {
-        dim3 grid(blocks_x, std::min(new_groups, 65535));
-        compressor_pool_r2_prefill_kernel<<<grid, threads, 0, stream>>>(
-            raw_kv, raw_sc, ring_kv, ring_sc, pooled_out, seqlen, start_pos, head_dim, new_groups);
-        SPARK_KERNEL_CHECK();
-        compressor_pool_r2_ring_tail_kernel<<<blocks_x, threads, 0, stream>>>(
-            raw_kv, raw_sc, ring_kv, ring_sc, seqlen, start_pos, head_dim);
-        SPARK_KERNEL_CHECK();
-        return;
-    }
-    compressor_pool_r2_kernel<<<blocks_x, threads, 0, stream>>>(
-        raw_kv, raw_sc, ring_kv, ring_sc, pooled_out, seqlen, start_pos, head_dim);
     SPARK_KERNEL_CHECK();
 }
 

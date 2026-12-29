@@ -1,11 +1,18 @@
 #pragma once
 
 #include "spark/spkw_format.hpp"
+#include "spark/memory.hpp"
 
+#include <cuda_fp8.h>
+#include <cuda_runtime.h>
+#include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <thread>
+#include <vector>
 
 namespace spark::spkw_detail {
 
@@ -176,6 +183,132 @@ inline void validate_tensor_entry(const SpkwTensorEntry& e,
                 std::to_string(expected_hidden_size) + ")");
         }
     }
+}
+
+// Double-buffered pinned staging + dedicated copy stream to overlap NVMe pread with async H2D copy.
+struct AsyncPinnedStager {
+    static constexpr size_t kChunkBytes = 16ULL * 1024 * 1024;
+    uint8_t* bufs[2] = {nullptr, nullptr};
+    cudaEvent_t evs[2] = {nullptr, nullptr};
+    cudaStream_t stream = nullptr;
+    int slot = 0;
+    bool active = false;
+
+    explicit AsyncPinnedStager(bool enable) {
+        if (!enable) return;
+        if (cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess) {
+            cudaGetLastError();
+            stream = nullptr;
+            return;
+        }
+        for (int i = 0; i < 2; ++i) {
+            if (cudaMallocHost(reinterpret_cast<void**>(&bufs[i]), kChunkBytes) != cudaSuccess ||
+                cudaEventCreateWithFlags(&evs[i], cudaEventDisableTiming) != cudaSuccess) {
+                cudaGetLastError();
+                cleanup();
+                return;
+            }
+        }
+        active = true;
+    }
+
+    ~AsyncPinnedStager() { cleanup(); }
+
+    AsyncPinnedStager(const AsyncPinnedStager&) = delete;
+    AsyncPinnedStager& operator=(const AsyncPinnedStager&) = delete;
+
+    uint8_t* acquire_buffer(int& out_slot) {
+        out_slot = slot;
+        slot ^= 1;
+        SPARK_CUDA_CHECK(cudaEventSynchronize(evs[out_slot]));
+        return bufs[out_slot];
+    }
+
+    void submit_h2d(uint8_t* dst_dev, int buf_slot, size_t bytes) {
+        SPARK_CUDA_CHECK(cudaMemcpyAsync(dst_dev, bufs[buf_slot], bytes, cudaMemcpyHostToDevice, stream));
+        SPARK_CUDA_CHECK(cudaEventRecord(evs[buf_slot], stream));
+    }
+
+    void flush() {
+        if (active && stream) SPARK_CUDA_CHECK(cudaStreamSynchronize(stream));
+    }
+
+private:
+    void cleanup() {
+        if (stream) cudaStreamSynchronize(stream);
+        for (int i = 0; i < 2; ++i) {
+            if (evs[i]) { cudaEventDestroy(evs[i]); evs[i] = nullptr; }
+            if (bufs[i]) { cudaFreeHost(bufs[i]); bufs[i] = nullptr; }
+        }
+        if (stream) { cudaStreamDestroy(stream); stream = nullptr; }
+        active = false;
+    }
+};
+
+// Parallel multi-threaded CPU BF16 -> MXFP8 (32x32 UE8M0) quantization for head.weight startup acceleration.
+inline void quantize_bf16_strip_to_mxfp8(const uint16_t* bf_strip,
+                                         uint8_t* q_strip,
+                                         uint8_t* s_host,
+                                         uint64_t rb0,
+                                         uint64_t cur_rb,
+                                         uint64_t cur_rows,
+                                         uint64_t cols,
+                                         uint64_t cblk) {
+    auto work = [&](uint64_t lr_beg, uint64_t lr_end) {
+        for (uint64_t lr = lr_beg; lr < lr_end; ++lr) {
+            const uint64_t dr_lim = std::min<uint64_t>(32, cur_rows - lr * 32);
+            for (uint64_t cb = 0; cb < cblk; ++cb) {
+                float amax = 0.0f;
+                for (uint64_t dr = 0; dr < dr_lim; ++dr) {
+                    const uint16_t* rp = bf_strip + (lr * 32 + dr) * cols + cb * 32;
+                    for (uint64_t dc = 0; dc < 32; ++dc) {
+                        uint32_t u = static_cast<uint32_t>(rp[dc]) << 16;
+                        float v; std::memcpy(&v, &u, 4);
+                        float av = std::fabs(v);
+                        if (av > amax) amax = av;
+                    }
+                }
+                uint8_t sc_u8 = 255;
+                float inv_sc = 0.0f;
+                if (std::isfinite(amax) && amax > 0.0f) {
+                    float raw_sc = amax / 448.0f;
+                    int exp_i = std::max(1, std::min(254, static_cast<int>(std::ceil(std::log2(std::max(raw_sc, 1e-37f)))) + 127));
+                    sc_u8 = static_cast<uint8_t>(exp_i);
+                    uint32_t su = static_cast<uint32_t>(sc_u8) << 23;
+                    float sc_f; std::memcpy(&sc_f, &su, 4);
+                    inv_sc = 1.0f / sc_f;
+                }
+                s_host[(rb0 + lr) * cblk + cb] = sc_u8;
+                for (uint64_t dr = 0; dr < dr_lim; ++dr) {
+                    const uint16_t* rp = bf_strip + (lr * 32 + dr) * cols + cb * 32;
+                    uint8_t* qp = q_strip + (lr * 32 + dr) * cols + cb * 32;
+                    for (uint64_t dc = 0; dc < 32; ++dc) {
+                        uint32_t u = static_cast<uint32_t>(rp[dc]) << 16;
+                        float v; std::memcpy(&v, &u, 4);
+                        __nv_fp8_e4m3 fq(std::max(-448.0f, std::min(448.0f, v * inv_sc)));
+                        qp[dc] = fq.__x;
+                    }
+                }
+            }
+        }
+    };
+    const unsigned n_threads = std::min<unsigned>(
+        static_cast<unsigned>(cur_rb),
+        std::min<unsigned>(16u, std::max<unsigned>(1u, std::thread::hardware_concurrency())));
+    if (n_threads <= 1u || cur_rb < 4) {
+        work(0, cur_rb);
+        return;
+    }
+    std::vector<std::thread> threads;
+    threads.reserve(n_threads - 1u);
+    const uint64_t chunk = (cur_rb + n_threads - 1u) / n_threads;
+    for (unsigned t = 1; t < n_threads; ++t) {
+        const uint64_t b = t * chunk;
+        const uint64_t e = std::min(cur_rb, b + chunk);
+        if (b < e) threads.emplace_back(work, b, e);
+    }
+    work(0, std::min(cur_rb, chunk));
+    for (auto& th : threads) th.join();
 }
 
 }  // namespace spark::spkw_detail

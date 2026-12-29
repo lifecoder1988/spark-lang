@@ -7,10 +7,11 @@ using namespace detail;
 namespace {
 
 template <int RB_CONST>
-__device__ __forceinline__ float exl3_dot_row16_s1(
+__device__ __forceinline__ float exl3_dot_row16_s1_shfl(
     uint32_t lo,
     uint32_t hi,
-    const float* __restrict__ xr,
+    float xrot_lane,
+    int hw_base,
     const float* __restrict__ s_lut) {
     uint32_t state = kExl3InitState;
     float dot = 0.0f;
@@ -25,13 +26,14 @@ __device__ __forceinline__ float exl3_dot_row16_s1(
                                         : (__funnelshift_r(lo, hi, prev_b) & mask));
         state = ((state << kbits) | bits) & 0xFFFFu;
         uint32_t idx = (state * 2654435761u) >> 24;
-        dot = fmaf(s_lut[idx], xr[c], dot);
+        const float xc = __shfl_sync(0xFFFFFFFFu, xrot_lane, hw_base + c);
+        dot = fmaf(s_lut[idx], xc, dot);
     }
     return dot;
 }
 
-// 256-thread Double-Buffered 128-bit uint4 Coalesced EXL3 Evaluator (Singleton cnt=1)
-// Verified 232.4 GB/s on cold GB10 DRAM (92.0% of peak, ld.global.cs streaming evict, 32-bit funnelshift!).
+// 256-thread Double-Buffered 128-bit uint4 Coalesced EXL3 Evaluator (Singleton cnt=1, zero s_xrot SMEM!)
+// Verified 232.4+ GB/s on cold GB10 DRAM (ld.global.cs streaming evict, 32-bit funnelshift, __shfl_sync xrot!).
 template <int ROW_BITS, bool HAS_K_TAIL>
 __device__ __forceinline__ float block_exl3_u4_dbuf_s1(
     const __nv_bfloat16* __restrict__ x,
@@ -49,7 +51,6 @@ __device__ __forceinline__ float block_exl3_u4_dbuf_s1(
     int hw,
     int hw_id,
     const float* __restrict__ s_lut,
-    float s_xrot[16][16],
     uint32_t s_tiles[2][16 * ((ROW_BITS > 0) ? ((16 * ROW_BITS) >> 5) : 32)],
     float s_sc[2][16],
     float s_red[8][16]) {
@@ -68,6 +69,7 @@ __device__ __forceinline__ float block_exl3_u4_dbuf_s1(
 
     const int n_tiles_k = K >> 4;
     const size_t row_tile_base = static_cast<size_t>(nt) * n_tiles_k;
+    const int hw_base = hw << 4;
     float y_rot = 0.0f;
 
     {
@@ -101,40 +103,50 @@ __device__ __forceinline__ float block_exl3_u4_dbuf_s1(
 
         const int crem = n_tiles_k - kt0;
         const bool active_hw = (!HAS_K_TAIL || hw_id < crem);
+        float xrot_lane = 0.0f;
         if (active_hw) {
             int kt = kt0 + hw_id;
             float xv = __bfloat162float(__ldg(x + kt * 16 + lane16));
             if (sv) xv *= static_cast<float>(__ldg(sv + kt * 16 + lane16));
-            s_xrot[hw_id][lane16] = moe_fwht16(xv, lane16);
+            xrot_lane = moe_fwht16(xv, lane16);
         }
-        __syncwarp();
 
+        // All 32 lanes participate in __shfl_sync (safe even when upper half-warp is inactive on tail!).
+        uint32_t lo = 0u, hi = 0u;
+        float sc = 0.0f;
         if (active_hw) {
             const uint32_t* st = s_tiles[cur] + hw_id * n_words;
-            float sc = s_sc[cur][hw_id];
-            uint32_t lo, hi;
+            sc = s_sc[cur][hw_id];
             moe_extract_smem_u32x2(st, n_words, lane16 * row_bits, lo, hi);
-            const float* xr = s_xrot[hw_id];
-            float dot = 0.0f;
-            if constexpr (ROW_BITS > 0) {
-                dot = exl3_dot_row16_s1<ROW_BITS>(lo, hi, xr, s_lut);
-            } else {
-                uint32_t state = kExl3InitState;
-                int prev_b = 0;
-                #pragma unroll
-                for (int c = 0; c < 16; ++c) {
-                    const int next_b = exl3_col_bit_offset(c + 1, row_bits);
-                    const int kbits = next_b - prev_b;
-                    const uint32_t mask = (1u << kbits) - 1u;
-                    uint32_t bits = (next_b <= 32) ? ((lo >> prev_b) & mask)
-                                  : ((prev_b >= 32) ? ((hi >> (prev_b - 32)) & mask)
-                                                    : (__funnelshift_r(lo, hi, prev_b) & mask));
-                    prev_b = next_b;
-                    state = ((state << kbits) | bits) & 0xFFFFu;
-                    uint32_t idx = (state * 2654435761u) >> 24;
-                    dot = fmaf(s_lut[idx], xr[c], dot);
-                }
+        }
+        float dot = 0.0f;
+        if constexpr (ROW_BITS > 0) {
+            dot = exl3_dot_row16_s1_shfl<ROW_BITS>(lo, hi, xrot_lane, hw_base, s_lut);
+        } else if (row_bits == 40) {
+            dot = exl3_dot_row16_s1_shfl<40>(lo, hi, xrot_lane, hw_base, s_lut);
+        } else if (row_bits == 44) {
+            dot = exl3_dot_row16_s1_shfl<44>(lo, hi, xrot_lane, hw_base, s_lut);
+        } else if (row_bits == 48) {
+            dot = exl3_dot_row16_s1_shfl<48>(lo, hi, xrot_lane, hw_base, s_lut);
+        } else {
+            uint32_t state = kExl3InitState;
+            int prev_b = 0;
+            #pragma unroll
+            for (int c = 0; c < 16; ++c) {
+                const int next_b = exl3_col_bit_offset(c + 1, row_bits);
+                const int kbits = next_b - prev_b;
+                const uint32_t mask = (1u << kbits) - 1u;
+                uint32_t bits = (next_b <= 32) ? ((lo >> prev_b) & mask)
+                              : ((prev_b >= 32) ? ((hi >> (prev_b - 32)) & mask)
+                                                : (__funnelshift_r(lo, hi, prev_b) & mask));
+                prev_b = next_b;
+                state = ((state << kbits) | bits) & 0xFFFFu;
+                uint32_t idx = (state * 2654435761u) >> 24;
+                const float xc = __shfl_sync(0xFFFFFFFFu, xrot_lane, hw_base + c);
+                dot = fmaf(s_lut[idx], xc, dot);
             }
+        }
+        if (active_hw) {
             y_rot = fmaf(dot, sc, y_rot);
         }
 
@@ -184,26 +196,24 @@ __global__ void __launch_bounds__(256, (ROW_BITS > 0 ? 4 : 3)) moe_u4_w13_exl3_s
     int inter_dim,
     float swiglu_limit,
     int uniform_bpw_x100) {
-    pdl_wait_producer();
     int nt = blockIdx.x;
+    int tid = threadIdx.x;
+    constexpr int MAX_WORDS = (ROW_BITS > 0) ? ((16 * ROW_BITS) >> 5) : 32;
+    __shared__ float s_lut[256];
+    __shared__ uint32_t s_tiles[2][16 * MAX_WORDS];
+    __shared__ float s_sc[2][16];
+    __shared__ float s_red[8][16];
+    s_lut[tid] = __ldg(&kExl3GaussLut[tid]);
+    pdl_wait_producer();
     if (nt * 16 >= inter_dim) {
         pdl_trigger_next();
         return;
     }
-    int tid = threadIdx.x;
     int warp_id = tid >> 5;
     int lane = tid & 31;
     int lane16 = lane & 15;
     int hw = lane >> 4;
     int hw_id = warp_id * 2 + hw;
-
-    constexpr int MAX_WORDS = (ROW_BITS > 0) ? ((16 * ROW_BITS) >> 5) : 32;
-    __shared__ float s_lut[256];
-    __shared__ float s_xrot[16][16];
-    __shared__ uint32_t s_tiles[2][16 * MAX_WORDS];
-    __shared__ float s_sc[2][16];
-    __shared__ float s_red[8][16];
-    s_lut[tid] = __ldg(&kExl3GaussLut[tid]);
 
     const int y_lim = FROM_LIST ? d_n_s1[0] : n_slots;
     for (int by = blockIdx.y; by < y_lim; by += gridDim.y) {
@@ -244,8 +254,8 @@ __global__ void __launch_bounds__(256, (ROW_BITS > 0 ? 4 : 3)) moe_u4_w13_exl3_s
         }
         const int eff_bpw = (ROW_BITS > 0) ? 0 : ((uniform_bpw_x100 > 0) ? uniform_bpw_x100 : static_cast<int>(ed.bpw_x100));
         const int row_bits_rt = (ROW_BITS > 0) ? ROW_BITS : ((16 * eff_bpw) / 100);
-        float g = block_exl3_u4_dbuf_s1<ROW_BITS, HAS_K_TAIL>(x_tok, ed.w1_data, ed.w1_scale, ed.w1_aux, ed.flags, row_bits_rt, nt, inter_dim, hidden_size, tid, warp_id, lane16, hw, hw_id, s_lut, s_xrot, s_tiles, s_sc, s_red);
-        float u = block_exl3_u4_dbuf_s1<ROW_BITS, HAS_K_TAIL>(x_tok, ed.w3_data, ed.w3_scale, ed.w3_aux, ed.flags, row_bits_rt, nt, inter_dim, hidden_size, tid, warp_id, lane16, hw, hw_id, s_lut, s_xrot, s_tiles, s_sc, s_red);
+        float g = block_exl3_u4_dbuf_s1<ROW_BITS, HAS_K_TAIL>(x_tok, ed.w1_data, ed.w1_scale, ed.w1_aux, ed.flags, row_bits_rt, nt, inter_dim, hidden_size, tid, warp_id, lane16, hw, hw_id, s_lut, s_tiles, s_sc, s_red);
+        float u = block_exl3_u4_dbuf_s1<ROW_BITS, HAS_K_TAIL>(x_tok, ed.w3_data, ed.w3_scale, ed.w3_aux, ed.flags, row_bits_rt, nt, inter_dim, hidden_size, tid, warp_id, lane16, hw, hw_id, s_lut, s_tiles, s_sc, s_red);
         if (warp_id == 0 && hw == 0) {
             int out_i = nt * 16 + lane16;
             if (out_i < inter_dim) {
@@ -274,26 +284,24 @@ __global__ void __launch_bounds__(256, 3) moe_u4_w2_exl3_s1_kernel(
     int hidden_size,
     int inter_dim,
     int uniform_bpw_x100) {
-    pdl_wait_producer();
     int nt = blockIdx.x;
+    int tid = threadIdx.x;
+    constexpr int MAX_WORDS = (ROW_BITS > 0) ? ((16 * ROW_BITS) >> 5) : 32;
+    __shared__ float s_lut[256];
+    __shared__ uint32_t s_tiles[2][16 * MAX_WORDS];
+    __shared__ float s_sc[2][16];
+    __shared__ float s_red[8][16];
+    s_lut[tid] = __ldg(&kExl3GaussLut[tid]);
+    pdl_wait_producer();
     if (nt * 16 >= hidden_size) {
         pdl_trigger_next();
         return;
     }
-    int tid = threadIdx.x;
     int warp_id = tid >> 5;
     int lane = tid & 31;
     int lane16 = lane & 15;
     int hw = lane >> 4;
     int hw_id = warp_id * 2 + hw;
-
-    constexpr int MAX_WORDS = (ROW_BITS > 0) ? ((16 * ROW_BITS) >> 5) : 32;
-    __shared__ float s_lut[256];
-    __shared__ float s_xrot[16][16];
-    __shared__ uint32_t s_tiles[2][16 * MAX_WORDS];
-    __shared__ float s_sc[2][16];
-    __shared__ float s_red[8][16];
-    s_lut[tid] = __ldg(&kExl3GaussLut[tid]);
 
     const int y_lim = FROM_LIST ? d_n_s1[0] : n_slots;
     for (int by = blockIdx.y; by < y_lim; by += gridDim.y) {
@@ -333,7 +341,7 @@ __global__ void __launch_bounds__(256, 3) moe_u4_w2_exl3_s1_kernel(
         }
         const int eff_bpw = (ROW_BITS > 0) ? 0 : ((uniform_bpw_x100 > 0) ? uniform_bpw_x100 : static_cast<int>(ed.bpw_x100));
         const int row_bits_rt = (ROW_BITS > 0) ? ROW_BITS : ((16 * eff_bpw) / 100);
-        float yv = block_exl3_u4_dbuf_s1<ROW_BITS, HAS_K_TAIL>(act_slot, ed.w2_data, ed.w2_scale, ed.w2_aux, ed.flags, row_bits_rt, nt, hidden_size, inter_dim, tid, warp_id, lane16, hw, hw_id, s_lut, s_xrot, s_tiles, s_sc, s_red);
+        float yv = block_exl3_u4_dbuf_s1<ROW_BITS, HAS_K_TAIL>(act_slot, ed.w2_data, ed.w2_scale, ed.w2_aux, ed.flags, row_bits_rt, nt, hidden_size, inter_dim, tid, warp_id, lane16, hw, hw_id, s_lut, s_tiles, s_sc, s_red);
         if (warp_id == 0 && hw == 0) {
             int out_d = nt * 16 + lane16;
             if (out_d < hidden_size) {

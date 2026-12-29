@@ -166,11 +166,10 @@ void DeepSeekV41Model::launch_seg_attn_pre_body(int layer_id,
                                     seqlen, n_local_heads_, cfg_.head_dim, cfg_.qk_rope_head_dim, false, stream_, rope_len_);
     kernels::launch_linear(x_norm, weights_->get(ap + "wkv.weight"), seg_kv_.as<__nv_bfloat16>(),
                            seqlen, cfg_.head_dim, D, false, stream_);
-    detail::launch_rmsnorm_tensor(seg_kv_.as<__nv_bfloat16>(), weights_->get(ap + "kv_norm.weight"),
-                                  seg_kv_norm_.as<__nv_bfloat16>(), seqlen, cfg_.head_dim, cfg_.rms_norm_eps, stream_);
-    kernels::launch_apply_rope_tail(seg_kv_norm_.as<__nv_bfloat16>(), cos_tbl, sin_tbl, pos_dev,
-                                    seqlen, 1, cfg_.head_dim, cfg_.qk_rope_head_dim, false, stream_, rope_len_);
-    kernels::launch_act_quant_fp8_inplace(seg_kv_norm_.as<__nv_bfloat16>(), seqlen, cfg_.head_dim, stream_);
+    detail::launch_rmsnorm_rope_fp8_tensor(seg_kv_.as<__nv_bfloat16>(), weights_->get(ap + "kv_norm.weight"),
+                                           cos_tbl, sin_tbl, pos_dev, seg_kv_norm_.as<__nv_bfloat16>(),
+                                           seqlen, cfg_.head_dim, cfg_.qk_rope_head_dim, cfg_.rms_norm_eps,
+                                           true, stream_, rope_len_);
 }
 
 void DeepSeekV41Model::launch_seg_ffn_pre_and_gate(int layer_id,
@@ -206,9 +205,8 @@ void DeepSeekV41Model::launch_seg_ffn_pre_and_gate(int layer_id,
     if (!tp_attn_) {
         const int group_in_dim = (n_local_heads_ * cfg_.head_dim) / n_local_groups_;
         auto* wo_mid = seg_wo_mid_.as<__nv_bfloat16>();
-        kernels::launch_apply_rope_tail(attn_o, cos_tbl, sin_tbl, pos_dev, seqlen, n_local_heads_,
-                                        cfg_.head_dim, cfg_.qk_rope_head_dim, true, stream_, rope_len_);
-        kernels::launch_act_quant_fp8_inplace(attn_o, seqlen * n_local_heads_, cfg_.head_dim, stream_);
+        kernels::launch_rope_inv_fp8_inplace(attn_o, cos_tbl, sin_tbl, pos_dev, seqlen, n_local_heads_,
+                                             cfg_.head_dim, cfg_.qk_rope_head_dim, true, stream_, rope_len_);
         kernels::launch_grouped_wo_a_tensor(attn_o, weights_->get(ap + "wo_a.weight"),
                                             wo_mid, seqlen, n_local_groups_, cfg_.o_lora_rank, group_in_dim, stream_);
         kernels::launch_linear(wo_mid, weights_->get(ap + "wo_b.weight"), sub_out,
@@ -446,7 +444,7 @@ void DeepSeekV41Model::run_layer_engram(int layer_id,
                                         int start_pos,
                                         __nv_bfloat16* h_stream,
                                         const std::vector<int32_t>& token_history,
-                                        std::vector<std::future<std::vector<uint16_t>>>* engram_prefetch,
+                                        std::vector<std::future<EngramPrefetchResult>>* engram_prefetch,
                                         const uint8_t* image_mask_dev,
                                         bool restore_to_mark,
                                         size_t scratch_base_mark) {
@@ -461,50 +459,48 @@ void DeepSeekV41Model::run_layer_engram(int layer_id,
     const bool wkv_sharded = (eng_idx < static_cast<int>(engram_wkv_sharded_.size()) && engram_wkv_sharded_[eng_idx] != 0);
     const int local_cols = wkv_sharded ? (ncols / comm_->world_size()) : ncols;
     const int col_start = wkv_sharded ? (comm_->rank() * local_cols) : 0;
-
-    std::vector<uint16_t> rows_bf16;
-    if (engram_prefetch && eng_idx < static_cast<int>(engram_prefetch->size()) && (*engram_prefetch)[eng_idx].valid()) {
-        rows_bf16 = (*engram_prefetch)[eng_idx].get();
-    } else {
-        std::vector<int64_t> hash_ids;
-        compute_active_engram_hashes(eng_idx, token_history, start_pos, seqlen,
-                                     image_mask_history_.empty() ? nullptr : &image_mask_history_, hash_ids);
-        if (wkv_sharded) {
-            std::vector<int64_t> local_ids(static_cast<size_t>(seqlen) * local_cols);
-            for (int s = 0; s < seqlen; ++s) {
-                for (int c = 0; c < local_cols; ++c) {
-                    local_ids[static_cast<size_t>(s) * local_cols + c] =
-                        hash_ids[static_cast<size_t>(s) * ncols + col_start + c];
-                }
-            }
-            rows_bf16.resize(local_ids.size() * cfg_.engram_head_dim);
-            engram_tables_[eng_idx]->lookup_bf16(local_ids.data(), local_ids.size(), rows_bf16.data());
-        } else {
-            rows_bf16.resize(hash_ids.size() * cfg_.engram_head_dim);
-            engram_tables_[eng_idx]->lookup_bf16(hash_ids.data(), hash_ids.size(), rows_bf16.data());
-        }
-    }
-
     const auto& wkv_t = weights_->get(lp + "engram.wkv.weight");
     const auto* q_w = static_cast<const __nv_bfloat16*>(weights_->get(lp + "engram.q_weight").data);
     const auto* k_w = static_cast<const __nv_bfloat16*>(weights_->get(lp + "engram.k_weight").data);
     const int out_dim = (hc + 1) * D;
     const int in_dim = local_cols * cfg_.engram_head_dim;
-    auto* eng_in = scratch_.alloc<__nv_bfloat16>(rows_bf16.size());
+
+    EngramPrefetchResult res = fetch_layer_engram_rows(
+        eng_idx, seqlen, start_pos, token_history, engram_prefetch,
+        wkv_sharded, ncols, col_start, local_cols, wkv_t, out_dim, in_dim);
+
     auto* eng_kv = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(seqlen) * out_dim);
-    if (wkv_sharded && comm_->world_size() > 1 && use_bf16_rdma_ &&
-        !comm_->has_c2c_pipelined_allreduce() && seqlen >= 1024 && !profile_enabled_) {
+    auto run_eng_gemm_slice = [&](int s0, int cs, __nv_bfloat16* dst_kv) {
+        if (res.is_mxfp8) {
+            const size_t in_off = static_cast<size_t>(s0) * in_dim;
+            const size_t sc_off = static_cast<size_t>(s0) * (in_dim / 32);
+            auto* d_fp8 = scratch_.alloc<uint8_t>(static_cast<size_t>(cs) * in_dim);
+            auto* d_sc  = scratch_.alloc<uint8_t>(static_cast<size_t>(cs) * (in_dim / 32));
+            SPARK_CUDA_CHECK(cudaMemcpyAsync(d_fp8, res.fp8.data() + in_off, static_cast<size_t>(cs) * in_dim,
+                                             cudaMemcpyHostToDevice, stream_));
+            SPARK_CUDA_CHECK(cudaMemcpyAsync(d_sc, res.sc.data() + sc_off, static_cast<size_t>(cs) * (in_dim / 32),
+                                             cudaMemcpyHostToDevice, stream_));
+            if (!kernels::launch_linear_mxfp8_prequant(d_fp8, d_sc, wkv_t, dst_kv, cs, out_dim, in_dim, false, stream_)) {
+                throw std::runtime_error("run_layer_engram: launch_linear_mxfp8_prequant failed");
+            }
+            return;
+        }
+        const size_t in_off = static_cast<size_t>(s0) * in_dim;
+        auto* eng_in = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(cs) * in_dim);
+        SPARK_CUDA_CHECK(cudaMemcpyAsync(eng_in, res.bf16.data() + in_off,
+                                         static_cast<size_t>(cs) * in_dim * sizeof(uint16_t),
+                                         cudaMemcpyHostToDevice, stream_));
+        kernels::launch_linear(eng_in, wkv_t, dst_kv, cs, out_dim, in_dim, false, stream_);
+    };
+
+    if (wkv_sharded && comm_->world_size() > 1 && use_bf16_rdma_ && seqlen >= 1024 && !profile_enabled_) {
         const int strip_rows = std::max(128, (((seqlen + 3) / 4) + 127) & ~127);
         std::vector<Communicator::AsyncCommHandle> handles;
         handles.reserve(4);
         for (int s0 = 0; s0 < seqlen; s0 += strip_rows) {
             const int cs = std::min(strip_rows, seqlen - s0);
-            const size_t in_off = static_cast<size_t>(s0) * in_dim;
             const size_t kv_off = static_cast<size_t>(s0) * out_dim;
-            SPARK_CUDA_CHECK(cudaMemcpyAsync(eng_in + in_off, rows_bf16.data() + in_off,
-                                             static_cast<size_t>(cs) * in_dim * sizeof(uint16_t),
-                                             cudaMemcpyHostToDevice, stream_));
-            kernels::launch_linear(eng_in + in_off, wkv_t, eng_kv + kv_off, cs, out_dim, in_dim, false, stream_);
+            run_eng_gemm_slice(s0, cs, eng_kv + kv_off);
             handles.push_back(comm_->all_reduce_sum_bf16_async(
                 reinterpret_cast<uint16_t*>(eng_kv + kv_off), static_cast<size_t>(cs) * out_dim, stream_));
         }
@@ -517,26 +513,70 @@ void DeepSeekV41Model::run_layer_engram(int layer_id,
                 q_w, k_w, cs, hc, D, cfg_.rms_norm_eps, stream_,
                 image_mask_dev ? (image_mask_dev + s0) : nullptr);
         }
+    } else if (wkv_sharded && comm_->world_size() > 1 && !use_bf16_rdma_) {
+        auto* eng_in = scratch_.alloc<__nv_bfloat16>(res.bf16.size());
+        auto* eng_kv_f32 = scratch_.alloc<float>(static_cast<size_t>(seqlen) * out_dim);
+        SPARK_CUDA_CHECK(cudaMemcpyAsync(eng_in, res.bf16.data(), res.bf16.size() * sizeof(uint16_t),
+                                         cudaMemcpyHostToDevice, stream_));
+        kernels::launch_linear_f32_out(eng_in, wkv_t, eng_kv_f32, seqlen, out_dim, in_dim, false, stream_);
+        comm_->all_reduce_sum_f32(eng_kv_f32, static_cast<size_t>(seqlen) * out_dim, stream_);
+        kernels::launch_copy_f32_to_bf16(eng_kv, eng_kv_f32, static_cast<size_t>(seqlen) * out_dim, stream_);
+        kernels::launch_engram_gate_inject(h_stream, eng_kv, q_w, k_w, seqlen, hc, D, cfg_.rms_norm_eps, stream_, image_mask_dev);
     } else {
-        SPARK_CUDA_CHECK(cudaMemcpyAsync(eng_in, rows_bf16.data(), rows_bf16.size() * sizeof(uint16_t), cudaMemcpyHostToDevice, stream_));
+        run_eng_gemm_slice(0, seqlen, eng_kv);
         if (wkv_sharded && comm_->world_size() > 1) {
-            if (use_bf16_rdma_) {
-                kernels::launch_linear(eng_in, wkv_t, eng_kv, seqlen, out_dim, in_dim, false, stream_);
-                comm_->all_reduce_sum_bf16(reinterpret_cast<uint16_t*>(eng_kv), static_cast<size_t>(seqlen) * out_dim, stream_);
-            } else {
-                auto* eng_kv_f32 = scratch_.alloc<float>(static_cast<size_t>(seqlen) * out_dim);
-                kernels::launch_linear_f32_out(eng_in, wkv_t, eng_kv_f32, seqlen, out_dim, in_dim, false, stream_);
-                comm_->all_reduce_sum_f32(eng_kv_f32, static_cast<size_t>(seqlen) * out_dim, stream_);
-                kernels::launch_copy_f32_to_bf16(eng_kv, eng_kv_f32, static_cast<size_t>(seqlen) * out_dim, stream_);
-            }
-        } else {
-            kernels::launch_linear(eng_in, wkv_t, eng_kv, seqlen, out_dim, in_dim, false, stream_);
+            comm_->all_reduce_sum_bf16(reinterpret_cast<uint16_t*>(eng_kv), static_cast<size_t>(seqlen) * out_dim, stream_);
         }
         kernels::launch_engram_gate_inject(h_stream, eng_kv, q_w, k_w, seqlen, hc, D, cfg_.rms_norm_eps, stream_, image_mask_dev);
     }
     if (restore_to_mark) scratch_.restore(scratch_base_mark);
     else scratch_.reset();
     detail::record_profile_span(profile_enabled_, stream_, prof_.engram_ms, tpl);
+}
+
+DeepSeekV41Model::EngramPrefetchResult DeepSeekV41Model::fetch_layer_engram_rows(
+    int eng_idx, int seqlen, int start_pos, const std::vector<int32_t>& token_history,
+    std::vector<std::future<EngramPrefetchResult>>* engram_prefetch,
+    bool wkv_sharded, int ncols, int col_start, int local_cols,
+    const MappedTensor& wkv_t, int out_dim, int in_dim) {
+    if (engram_prefetch && eng_idx < static_cast<int>(engram_prefetch->size()) && (*engram_prefetch)[eng_idx].valid()) {
+        return (*engram_prefetch)[eng_idx].get();
+    }
+    std::vector<int64_t> local_ids;
+    if (!is_tree_spec_active()) {
+        engram_hasher_.compute_hashes_sharded(
+            eng_idx, token_history, start_pos, seqlen, col_start, local_cols,
+            local_ids, image_mask_history_.empty() ? nullptr : &image_mask_history_);
+    } else {
+        std::vector<int64_t> hash_ids;
+        compute_active_engram_hashes(eng_idx, token_history, start_pos, seqlen,
+                                     image_mask_history_.empty() ? nullptr : &image_mask_history_, hash_ids);
+        if (wkv_sharded) {
+            local_ids.resize(static_cast<size_t>(seqlen) * local_cols);
+            for (int s = 0; s < seqlen; ++s) {
+                for (int c = 0; c < local_cols; ++c) {
+                    local_ids[static_cast<size_t>(s) * local_cols + c] =
+                        hash_ids[static_cast<size_t>(s) * ncols + col_start + c];
+                }
+            }
+        } else {
+            local_ids = std::move(hash_ids);
+        }
+    }
+    EngramPrefetchResult res;
+    const bool use_raw_mxfp8 = (seqlen > 64 && wkv_t.dtype == TensorDType::MXFP8_UE8M0 &&
+                                engram_tables_[eng_idx]->is_mxfp8() && (in_dim % 64) == 0 && out_dim >= 128 &&
+                                (use_bf16_rdma_ || !wkv_sharded || comm_->world_size() == 1));
+    if (use_raw_mxfp8) {
+        res.is_mxfp8 = true;
+        res.fp8.resize(local_ids.size() * cfg_.engram_head_dim);
+        res.sc.resize(local_ids.size() * (cfg_.engram_head_dim / 32));
+        engram_tables_[eng_idx]->lookup_raw_mxfp8(local_ids.data(), local_ids.size(), res.fp8.data(), res.sc.data());
+    } else {
+        res.bf16.resize(local_ids.size() * cfg_.engram_head_dim);
+        engram_tables_[eng_idx]->lookup_bf16(local_ids.data(), local_ids.size(), res.bf16.data());
+    }
+    return res;
 }
 
 void DeepSeekV41Model::run_attn_mhc_ffn_transition(
@@ -648,7 +688,7 @@ void DeepSeekV41Model::run_layer(int layer_id,
                                  int seqlen,
                                  int start_pos,
                                  const std::vector<int32_t>& token_history,
-                                 std::vector<std::future<std::vector<uint16_t>>>* engram_prefetch,
+                                 std::vector<std::future<EngramPrefetchResult>>* engram_prefetch,
                                  const uint8_t* image_mask_dev,
                                  __nv_bfloat16* shared_x_norm_buf,
                                  bool* inout_x_norm_ready,
@@ -699,8 +739,7 @@ void DeepSeekV41Model::run_layer(int layer_id,
     auto* ffn_pre = can_graph_ffn ? nullptr : scratch_.alloc<float>(static_cast<size_t>(seqlen) * hc);
     auto* ffn_post = can_graph_ffn ? nullptr : scratch_.alloc<float>(static_cast<size_t>(seqlen) * hc);
     auto* ffn_comb = can_graph_ffn ? nullptr : scratch_.alloc<float>(static_cast<size_t>(seqlen) * hc * hc);
-    const bool overlap_rdma = (seqlen >= 1024 && use_bf16_rdma_ && comm_->world_size() > 1 &&
-                               !comm_->has_c2c_pipelined_allreduce() && !profile_enabled_);
+    const bool overlap_rdma = (seqlen >= 1024 && use_bf16_rdma_ && comm_->world_size() > 1 && !profile_enabled_);
     const int strip_rows = overlap_rdma ? std::max(128, (((seqlen + 3) / 4) + 127) & ~127) : 0;
 
     const size_t attn_mark = scratch_.mark();

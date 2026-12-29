@@ -9,40 +9,6 @@
 
 namespace spark {
 
-struct DeepSeekV41Model::BatchActiveSlot {
-    int req_idx = 0;
-    int slot_idx = 0;
-    GenerationParams params;
-    int prompt_len = 0;
-    int cached_prompt_tokens = 0;
-    int cur_pos = 0;
-    int32_t next_tok = 0;
-    bool use_spec = false;
-    bool use_copy_drafter = false;
-    bool used_copy_step = false;
-    int copy_cooldown = 0;
-    uint64_t rng = 42ULL;
-    float ema_accept_rate = 0.65f;
-    float eff_conf_thresh = 0.60f;
-    int total_drafted = 0;
-    int total_accepted = 0;
-    int total_copy_drafted = 0;
-    int total_copy_accepted = 0;
-    int skipped_steps = 0;
-    double conf_sum = 0.0;
-    int conf_cnt = 0;
-    double prefill_ms = 0.0;
-    std::chrono::steady_clock::time_point t_prefill_done;
-    std::vector<int32_t> output;
-    std::vector<int32_t> drafts;
-    std::vector<CompressorCheckpoint> comp_ckpts;
-    int slice_off = 0;
-    int pending_radix_snap_len = 0;
-    int pending_seed_ppos = 0;
-    int pending_last_cap_rows = 0;
-    bool pending_slot_use_radix = false;
-};
-
 struct DeepSeekV41Model::BatchSchedulerCtx {
     int n_req = 0;
     size_t mh_stride = 0;
@@ -59,6 +25,8 @@ struct DeepSeekV41Model::BatchSchedulerCtx {
     std::vector<int> free_slots;
     std::vector<BatchActiveSlot> active;
     std::vector<BatchResult> results;
+    std::function<void(int)> on_release_slot;
+    std::function<void(int, const BatchResult&)> on_slot_done;
 
     void finalize_slot(const BatchActiveSlot& a) {
         const auto now = std::chrono::steady_clock::now();
@@ -75,153 +43,11 @@ struct DeepSeekV41Model::BatchSchedulerCtx {
         br.stats.copy_drafted = a.total_copy_drafted;
         br.stats.copy_accepted = a.total_copy_accepted;
         br.stats.dspark_avg_conf = (a.conf_cnt > 0) ? static_cast<float>(a.conf_sum / a.conf_cnt) : 0.0f;
+        if (on_release_slot) on_release_slot(a.slot_idx);
         free_slots.push_back(a.slot_idx);
+        if (on_slot_done) on_slot_done(a.req_idx, br);
     }
 };
-
-bool DeepSeekV41Model::batch_prefill_admitted_slot(const BatchRequest& req,
-                                                   BatchActiveSlot& a,
-                                                   bool slot_use_radix,
-                                                   const std::function<bool(int)>& should_stop_slot,
-                                                   std::vector<float>& logits,
-                                                   std::vector<int32_t>& greedy_ids,
-                                                   std::vector<kernels::TopKPair>& topk_pairs,
-                                                   bool& prefill_cancelled) {
-    const int block_toks = radix_cache_ ? radix_cache_->block_tokens() : 4;
-    const size_t mh_stride = static_cast<size_t>(cfg_.dspark_target_layer_ids.size()) * cfg_.hidden_size;
-    const int max_prefill_chunk = std::min(std::max(1, max_prefill_chunk_), cfg_.runtime_max_seq_len);
-
-    int matched_len = 0;
-    std::shared_ptr<const RadixKVSnapshot> matched_snap;
-    if (slot_use_radix && a.prompt_len > block_toks) {
-        auto [mlen, snap] = radix_cache_->match_prefix(req.prompt_tokens, a.use_spec, cfg_.sliding_window);
-        if (snap != nullptr && mlen > 0) { matched_len = mlen; matched_snap = std::move(snap); }
-    }
-    if (comm_->world_size() > 1 && slot_use_radix) {
-        std::vector<int32_t> all_mlen(static_cast<size_t>(comm_->world_size()), 0);
-        int32_t local_mlen = matched_len;
-        comm_->all_gather_bytes_host(&local_mlen, all_mlen.data(), sizeof(int32_t));
-        for (int r = 1; r < comm_->world_size(); ++r) {
-            if (all_mlen[static_cast<size_t>(r)] != all_mlen[0]) { matched_len = 0; matched_snap.reset(); break; }
-        }
-    }
-
-    const bool is_greedy = (a.params.temperature <= 0.0f);
-    const int slot_gpu_topk = (!is_greedy && a.params.top_k >= 1 && a.params.top_k <= kMaxGpuSampleTopK)
-                                  ? std::min(cfg_.vocab_size, a.params.top_k) : 0;
-    bool aborted_1rank = false;
-    SlotSwapGuard swap_guard(this, batch_slots_[a.slot_idx]);
-    if (matched_len > 0 && matched_snap) {
-        restore_kv_snapshot(*matched_snap, req.prompt_tokens);
-        if (a.use_spec && !matched_snap->has_mtp_kv) {
-            for (auto& mkv : mtp_window_kv_) mkv.zero(stream_);
-        }
-        a.cached_prompt_tokens = matched_len;
-    } else {
-        matched_len = 0;
-        reset_kv_cache();
-    }
-
-    std::vector<int> seg_ends;
-    if (slot_use_radix && a.params.prefix_hint_len >= block_toks) {
-        const int hint_end = (a.params.prefix_hint_len / block_toks) * block_toks;
-        if (hint_end > matched_len && hint_end < a.prompt_len) seg_ends.push_back(hint_end);
-    }
-    seg_ends.push_back(a.prompt_len);
-    const int prompt_aligned = (a.prompt_len / block_toks) * block_toks;
-
-    int ppos = matched_len, last_cap_rows = 0;
-    for (int seg_end : seg_ends) {
-        if (seg_end <= ppos) continue;
-        while (ppos < seg_end) {
-            if (comm_->world_size() == 1 && should_stop_slot && should_stop_slot(a.req_idx)) {
-                aborted_1rank = true;
-                break;
-            }
-            const int step_end = detail::compute_prefill_step_end(ppos, seg_end, max_prefill_chunk);
-            std::vector<int32_t> chunk(req.prompt_tokens.begin() + ppos, req.prompt_tokens.begin() + step_end);
-            const int c_len = static_cast<int>(chunk.size());
-            const bool is_last = (step_end == a.prompt_len);
-            if (is_last && comm_->world_size() > 1 && comm_->rank() == 0 &&
-                should_stop_slot && should_stop_slot(a.req_idx)) {
-                prefill_cancelled = true;
-            }
-            {
-                detail::ArgmaxCancelGuard cancel_guard((is_greedy || slot_gpu_topk > 0) && is_last && prefill_cancelled);
-                logits = forward_internal(chunk, ppos, false, a.use_spec,
-                                          (is_greedy && is_last) ? &greedy_ids : nullptr, nullptr,
-                                          (slot_gpu_topk > 0 && is_last) ? slot_gpu_topk : 0,
-                                          (slot_gpu_topk > 0 && is_last) ? &topk_pairs : nullptr);
-            }
-            last_cap_rows = std::min(c_len, std::max(1, cfg_.sliding_window + block_toks));
-            if (!is_last && a.use_spec && mh_stride > 0) {
-                run_dspark_prefill_seed_dev(main_hidden_dev_.as<__nv_bfloat16>(),
-                                            ppos + (c_len - last_cap_rows), last_cap_rows);
-            } else if (is_last) {
-                a.pending_seed_ppos = ppos;
-                a.pending_last_cap_rows = last_cap_rows;
-                a.pending_slot_use_radix = slot_use_radix;
-                if (slot_use_radix && !prefill_cancelled && prompt_aligned > matched_len &&
-                    (prompt_aligned % block_toks == 0)) {
-                    a.pending_radix_snap_len = prompt_aligned;
-                }
-            }
-            ppos = step_end;
-        }
-        if (aborted_1rank) break;
-        if (seg_end < a.prompt_len && slot_use_radix && !prefill_cancelled &&
-            ppos > matched_len && (ppos % block_toks == 0)) {
-            const bool has_mtp = (a.use_spec && mh_stride > 0 && last_cap_rows > 0);
-            std::vector<uint16_t> mh_snap(has_mtp ? mh_stride : 0u);
-            if (has_mtp) {
-                SPARK_CUDA_CHECK(cudaMemcpyAsync(
-                    mh_snap.data(),
-                    main_hidden_dev_.as<__nv_bfloat16>() + static_cast<size_t>(last_cap_rows - 1) * mh_stride,
-                    mh_stride * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream_));
-            }
-            radix_cache_->insert_prefix(req.prompt_tokens,
-                                        capture_kv_snapshot(ppos, mh_snap.empty() ? nullptr : &mh_snap, has_mtp));
-            matched_len = ppos;
-        }
-    }
-    return !aborted_1rank;
-}
-
-void DeepSeekV41Model::batch_commit_prompt_radix(const BatchRequest& req, BatchActiveSlot& a) {
-    const size_t mh_stride = static_cast<size_t>(cfg_.dspark_target_layer_ids.size()) * cfg_.hidden_size;
-    const int last_cap_rows = a.pending_last_cap_rows;
-    const int snap_len = a.pending_radix_snap_len;
-    a.pending_radix_snap_len = 0;
-    a.pending_last_cap_rows = 0;
-    if (last_cap_rows <= 0 && snap_len <= 0) return;
-
-    SlotSwapGuard swap_guard(this, batch_slots_[a.slot_idx]);
-    const int c_len = a.prompt_len - a.pending_seed_ppos;
-    const int diff = (snap_len > 0) ? (a.prompt_len - snap_len) : 0;
-    if (a.use_spec && mh_stride > 0 && last_cap_rows > 0) {
-        const int seed_n = (diff > 0 && diff < last_cap_rows) ? (last_cap_rows - diff) : last_cap_rows;
-        run_dspark_prefill_seed_dev(
-            main_hidden_dev_.as<__nv_bfloat16>(), a.pending_seed_ppos + (c_len - last_cap_rows), seed_n);
-    }
-    if (snap_len > 0 && a.pending_slot_use_radix) {
-        const bool has_mtp = (a.use_spec && mh_stride > 0 && diff >= 0 && diff < last_cap_rows);
-        std::vector<uint16_t> mh_snap;
-        if (has_mtp) {
-            mh_snap.resize(mh_stride);
-            SPARK_CUDA_CHECK(cudaMemcpyAsync(
-                mh_snap.data(),
-                main_hidden_dev_.as<__nv_bfloat16>() + static_cast<size_t>(last_cap_rows - 1 - diff) * mh_stride,
-                mh_stride * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream_));
-        }
-        radix_cache_->insert_prefix(
-            req.prompt_tokens, capture_kv_snapshot(snap_len, mh_snap.empty() ? nullptr : &mh_snap, has_mtp));
-    }
-    if (snap_len > 0 && a.use_spec && mh_stride > 0 && diff > 0 && diff < last_cap_rows) {
-        run_dspark_prefill_seed_dev(
-            main_hidden_dev_.as<__nv_bfloat16>() + static_cast<size_t>(last_cap_rows - diff) * mh_stride,
-            snap_len, diff);
-    }
-}
 
 void DeepSeekV41Model::batch_admit_waiting_requests(const std::vector<BatchRequest>& requests,
                                                     const std::function<void(int, int32_t)>& on_slot_token,
@@ -254,8 +80,8 @@ void DeepSeekV41Model::batch_admit_waiting_requests(const std::vector<BatchReque
         a.use_spec = (req.params.enable_dspark && has_dspark_);
         a.use_copy_drafter = (req.params.temperature <= 0.0f) &&
                              (req.params.enable_copy_drafter ||
-                              RuntimeConfig::global().copy_drafter ||
-                              RuntimeConfig::global().suffix_decoding);
+                              RuntimeConfig::copy_drafter_fast() ||
+                              RuntimeConfig::suffix_decoding_fast());
         a.rng = req.params.seed ? req.params.seed : 42ULL;
         a.eff_conf_thresh = detail::init_adaptive_dspark_thresh(req.params.dspark_conf_threshold, req.params.temperature);
 
@@ -265,12 +91,19 @@ void DeepSeekV41Model::batch_admit_waiting_requests(const std::vector<BatchReque
                                      a_topp >= 1.0f - 1e-6f && radix_cache_ != nullptr);
 
         const auto tp0 = std::chrono::steady_clock::now();
+        a.t_prefill_start = tp0;
+        a.is_prefilling = !ctx.active.empty();
         std::vector<float> logits;
         std::vector<int32_t> greedy_ids;
         std::vector<kernels::TopKPair> topk_pairs;
         bool prefill_cancelled = false;
         const bool prefill_ok = batch_prefill_admitted_slot(
             req, a, slot_use_radix, should_stop_slot, logits, greedy_ids, topk_pairs, prefill_cancelled);
+        if (a.is_prefilling && prefill_ok) {
+            a.t_prefill_done = tp0;
+            ctx.active.push_back(std::move(a));
+            continue;
+        }
         a.t_prefill_done = std::chrono::steady_clock::now();
         a.prefill_ms = std::chrono::duration<double, std::milli>(a.t_prefill_done - tp0).count();
         if (!prefill_ok || (comm_->world_size() == 1 && should_stop_slot && should_stop_slot(a.req_idx))) {
@@ -294,9 +127,13 @@ void DeepSeekV41Model::batch_admit_waiting_requests(const std::vector<BatchReque
                 }
             }
             if (comm_->world_size() > 1) {
-                std::vector<int32_t> all_toks(static_cast<size_t>(comm_->world_size()), cfg_.eos_token_id);
-                comm_->all_gather_bytes_host(&tok, all_toks.data(), sizeof(int32_t));
-                tok = all_toks[0];
+                struct SyncTokCancel { int32_t tok; int32_t cancelled; };
+                SyncTokCancel local_tc{tok, prefill_cancelled ? 1 : 0};
+                std::vector<SyncTokCancel> all_tc(static_cast<size_t>(comm_->world_size()),
+                                                  SyncTokCancel{cfg_.eos_token_id, 0});
+                comm_->all_gather_bytes_host(&local_tc, all_tc.data(), sizeof(SyncTokCancel));
+                tok = all_tc[0].tok;
+                prefill_cancelled = (all_tc[0].cancelled != 0);
             }
             a.next_tok = tok;
         }
@@ -322,7 +159,7 @@ void DeepSeekV41Model::batch_admit_waiting_requests(const std::vector<BatchReque
 void DeepSeekV41Model::batch_draft_active_slots(BatchSchedulerCtx& ctx,
                                                 bool& any_spec,
                                                 bool& all_greedy) {
-    const int kEnvBatchMaxDraft = RuntimeConfig::global().batch_max_draft;
+    const int kEnvBatchMaxDraft = RuntimeConfig::batch_max_draft_fast();
     const int n_act = static_cast<int>(ctx.active.size());
     const int conc_draft_cap = (kEnvBatchMaxDraft >= 0) ? kEnvBatchMaxDraft
                              : (n_act <= 1 ? cfg_.dspark_block_size
@@ -339,10 +176,11 @@ void DeepSeekV41Model::batch_draft_active_slots(BatchSchedulerCtx& ctx,
         a.comp_ckpts.clear();
         a.used_copy_step = false;
         if (a.params.temperature > 0.0f) all_greedy = false;
+        if (a.use_spec) any_spec = true;
+        if (a.is_prefilling) continue;
         const int rem_fit = std::min({budget_rem,
                                       cfg_.runtime_max_seq_len - 1 - a.cur_pos,
                                       a.params.max_new_tokens - static_cast<int>(a.output.size()) - 1});
-        if (a.use_spec) any_spec = true;
         if ((a.use_spec || a.use_copy_drafter) && a.use_copy_drafter && a.copy_cooldown == 0 && rem_fit > 0) {
             const int copy_cap = (kEnvBatchMaxDraft >= 0)
                                      ? kEnvBatchMaxDraft
@@ -393,17 +231,38 @@ void DeepSeekV41Model::batch_draft_active_slots(BatchSchedulerCtx& ctx,
     }
 }
 
-void DeepSeekV41Model::batch_forward_and_sample_step(const std::function<bool(int)>& should_stop_slot,
-                                                     bool any_spec,
-                                                     bool all_greedy,
-                                                     BatchSchedulerCtx& ctx,
-                                                     std::vector<uint8_t>& slot_cancelled,
-                                                     std::vector<int32_t>& greedy_ids,
-                                                     std::vector<int32_t>& batch_picked) {
-    std::vector<BatchSlice> slices;
+void DeepSeekV41Model::batch_build_step_slices(const std::vector<BatchRequest>& requests,
+                                               BatchSchedulerCtx& ctx,
+                                               std::vector<BatchSlice>& slices,
+                                               std::vector<int>& logit_rows,
+                                               bool& has_prefill_slice) {
+    slices.clear();
     slices.reserve(ctx.active.size());
+    logit_rows.clear();
     int off = 0;
+    has_prefill_slice = false;
     for (auto& a : ctx.active) {
+        a.prefill_chunk_len = 0;
+        a.logit_off = -1;
+        if (a.is_prefilling) {
+            if (has_prefill_slice) continue;
+            has_prefill_slice = true;
+            const auto& ptoks = requests[static_cast<size_t>(a.req_idx)].prompt_tokens;
+            const int chunk = std::min(512, a.prompt_len - a.prefill_pos);
+            BatchSlice sl;
+            sl.slot_idx = a.slot_idx;
+            sl.start_pos = a.prefill_pos;
+            sl.tokens.assign(ptoks.begin() + a.prefill_pos, ptoks.begin() + a.prefill_pos + chunk);
+            a.slice_off = off;
+            a.prefill_chunk_len = chunk;
+            if (a.prefill_pos + chunk == a.prompt_len) {
+                a.logit_off = static_cast<int>(logit_rows.size());
+                logit_rows.push_back(off + chunk - 1);
+            }
+            off += chunk;
+            slices.push_back(std::move(sl));
+            continue;
+        }
         if (!a.drafts.empty()) {
             SlotSwapGuard swap_guard(this, batch_slots_[a.slot_idx]);
             a.comp_ckpts = save_compressor_checkpoints();
@@ -415,17 +274,34 @@ void DeepSeekV41Model::batch_forward_and_sample_step(const std::function<bool(in
         sl.tokens.push_back(a.next_tok);
         sl.tokens.insert(sl.tokens.end(), a.drafts.begin(), a.drafts.end());
         a.slice_off = off;
+        a.logit_off = static_cast<int>(logit_rows.size());
+        for (size_t r = 0; r < sl.tokens.size(); ++r) logit_rows.push_back(off + static_cast<int>(r));
         off += static_cast<int>(sl.tokens.size());
         slices.push_back(std::move(sl));
     }
+}
 
+void DeepSeekV41Model::batch_forward_and_sample_step(const std::vector<BatchRequest>& requests,
+                                                     const std::function<bool(int)>& should_stop_slot,
+                                                     bool any_spec,
+                                                     bool all_greedy,
+                                                     BatchSchedulerCtx& ctx,
+                                                     std::vector<uint8_t>& slot_cancelled,
+                                                     std::vector<int32_t>& greedy_ids,
+                                                     std::vector<int32_t>& batch_picked) {
+    std::vector<BatchSlice> slices;
+    std::vector<int> logit_rows;
+    bool has_prefill_slice = false;
+    batch_build_step_slices(requests, ctx, slices, logit_rows, has_prefill_slice);
+
+    const int n_logit_rows = static_cast<int>(logit_rows.size());
     slot_cancelled.assign(ctx.active.size(), 0);
     int batch_gpu_topk = 0;
-    if (!all_greedy) {
+    if (!all_greedy && n_logit_rows > 0) {
         bool can_tk = true;
         int max_tk = 1;
         for (const auto& a : ctx.active) {
-            if (a.params.temperature > 0.0f) {
+            if (a.logit_off >= 0 && a.params.temperature > 0.0f) {
                 if (a.params.top_k < 1 || a.params.top_k > kMaxGpuSampleTopK) { can_tk = false; break; }
                 max_tk = std::max(max_tk, a.params.top_k);
             }
@@ -441,13 +317,13 @@ void DeepSeekV41Model::batch_forward_and_sample_step(const std::function<bool(in
                 any_slot_cancelled = true;
             }
         }
-        if (any_slot_cancelled && (all_greedy || batch_gpu_topk > 0)) {
-            row_cancel_mask.assign(static_cast<size_t>(off), 0);
+        if (any_slot_cancelled && n_logit_rows > 0 && (all_greedy || batch_gpu_topk > 0)) {
+            row_cancel_mask.assign(static_cast<size_t>(n_logit_rows), 0);
             for (size_t ai = 0; ai < ctx.active.size(); ++ai) {
-                if (!slot_cancelled[ai]) continue;
-                const int n_toks = 1 + static_cast<int>(ctx.active[ai].drafts.size());
+                if (!slot_cancelled[ai] || ctx.active[ai].logit_off < 0) continue;
+                const int n_toks = ctx.active[ai].is_prefilling ? 1 : (1 + static_cast<int>(ctx.active[ai].drafts.size()));
                 for (int rel = 0; rel < n_toks; ++rel) {
-                    row_cancel_mask[static_cast<size_t>(ctx.active[ai].slice_off + rel)] = 1;
+                    row_cancel_mask[static_cast<size_t>(ctx.active[ai].logit_off + rel)] = 1;
                 }
             }
         }
@@ -460,15 +336,16 @@ void DeepSeekV41Model::batch_forward_and_sample_step(const std::function<bool(in
     std::vector<float> all_l;
     {
         detail::ArgmaxCancelGuard cancel_guard(
-            false, ((all_greedy || batch_gpu_topk > 0) && any_slot_cancelled) ? &row_cancel_mask : nullptr);
-        if (ctx.active.size() == 1) {
+            false, ((all_greedy || batch_gpu_topk > 0) && any_slot_cancelled && !row_cancel_mask.empty()) ? &row_cancel_mask : nullptr);
+        if (ctx.active.size() == 1 && !ctx.active[0].is_prefilling) {
             SlotSwapGuard swap_guard(this, batch_slots_[ctx.active[0].slot_idx]);
             all_l = forward_internal(slices[0].tokens, slices[0].start_pos, true, any_spec,
                                      all_greedy ? &greedy_ids : nullptr, nullptr,
                                      batch_gpu_topk, batch_gpu_topk > 0 ? &batch_topk_pairs : nullptr);
         } else {
             all_l = forward_batch_tokens(slices, true, any_spec, all_greedy ? &greedy_ids : nullptr,
-                                         batch_gpu_topk, batch_gpu_topk > 0 ? &batch_topk_pairs : nullptr);
+                                         batch_gpu_topk, batch_gpu_topk > 0 ? &batch_topk_pairs : nullptr,
+                                         has_prefill_slice ? &logit_rows : nullptr);
         }
     }
     ctx.verify_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td_v0).count();
@@ -476,19 +353,20 @@ void DeepSeekV41Model::batch_forward_and_sample_step(const std::function<bool(in
     ctx.total_slot_steps += static_cast<int>(ctx.active.size());
 
     batch_picked.clear();
-    if (!all_greedy) {
-        batch_picked.assign(static_cast<size_t>(off), cfg_.eos_token_id);
+    if (!all_greedy && n_logit_rows > 0) {
+        batch_picked.assign(static_cast<size_t>(n_logit_rows), cfg_.eos_token_id);
         if (comm_->rank() == 0) {
             for (size_t ai = 0; ai < ctx.active.size(); ++ai) {
                 auto& a = ctx.active[ai];
+                if (a.logit_off < 0) continue;
                 if (slot_cancelled[ai] || (should_stop_slot && should_stop_slot(a.req_idx))) {
                     slot_cancelled[ai] = 1;
                     continue;
                 }
                 const int rem_budget = a.params.max_new_tokens - static_cast<int>(a.output.size());
-                const int n_drafts = static_cast<int>(a.drafts.size());
+                const int n_drafts = a.is_prefilling ? 0 : static_cast<int>(a.drafts.size());
                 for (int rel = 0; rel <= n_drafts; ++rel) {
-                    const int idx = a.slice_off + rel;
+                    const int idx = a.logit_off + rel;
                     const int32_t sampled = (batch_gpu_topk > 0)
                         ? sample_topk_pairs(batch_topk_pairs.data() + static_cast<size_t>(idx) * batch_gpu_topk,
                                             batch_gpu_topk, a.params, a.rng)
@@ -504,15 +382,58 @@ void DeepSeekV41Model::batch_forward_and_sample_step(const std::function<bool(in
                 }
             }
         }
-        if (comm_->world_size() > 1 && off > 0) {
-            std::vector<int32_t> all_bp(static_cast<size_t>(comm_->world_size()) * off, cfg_.eos_token_id);
-            comm_->all_gather_bytes_host(batch_picked.data(), all_bp.data(), static_cast<size_t>(off) * sizeof(int32_t));
-            std::memcpy(batch_picked.data(), all_bp.data(), static_cast<size_t>(off) * sizeof(int32_t));
+        if (comm_->world_size() > 1) {
+            std::vector<int32_t> all_bp(static_cast<size_t>(comm_->world_size()) * n_logit_rows, cfg_.eos_token_id);
+            comm_->all_gather_bytes_host(batch_picked.data(), all_bp.data(), static_cast<size_t>(n_logit_rows) * sizeof(int32_t));
+            std::memcpy(batch_picked.data(), all_bp.data(), static_cast<size_t>(n_logit_rows) * sizeof(int32_t));
         }
     }
 }
 
-void DeepSeekV41Model::batch_verify_and_advance_slots(const std::function<void(int, int32_t)>& on_slot_token,
+void DeepSeekV41Model::batch_advance_prefill_slot(const std::vector<BatchRequest>& requests,
+                                                  BatchActiveSlot& a,
+                                                  bool cancelled,
+                                                  bool all_greedy,
+                                                  const std::vector<int32_t>& greedy_ids,
+                                                  const std::vector<int32_t>& batch_picked,
+                                                  const std::function<void(int, int32_t)>& on_slot_token,
+                                                  const std::function<bool(int)>& should_stop_slot,
+                                                  BatchSchedulerCtx& ctx,
+                                                  std::vector<BatchActiveSlot>& next_active,
+                                                  std::vector<SeedSlotReq>& seed_reqs) {
+    if (cancelled) { ctx.finalize_slot(a); return; }
+    if (a.prefill_chunk_len <= 0) { next_active.push_back(std::move(a)); return; }
+    a.prefill_pos += a.prefill_chunk_len;
+    const int tail_n = std::min(a.prefill_chunk_len, std::max(1, cfg_.sliding_window + ctx.block_toks));
+    if (a.use_spec && ctx.mh_stride > 0 && (a.prompt_len - a.prefill_pos) < cfg_.sliding_window + ctx.block_toks) {
+        seed_reqs.push_back(SeedSlotReq{
+            a.slot_idx,
+            main_hidden_dev_.as<__nv_bfloat16>() + static_cast<size_t>(a.slice_off + a.prefill_chunk_len - tail_n) * ctx.mh_stride,
+            a.prefill_pos - tail_n, tail_n});
+    }
+    if (a.prefill_pos < a.prompt_len) { next_active.push_back(std::move(a)); return; }
+    a.t_prefill_done = std::chrono::steady_clock::now();
+    a.prefill_ms = std::chrono::duration<double, std::milli>(a.t_prefill_done - a.t_prefill_start).count();
+    a.is_prefilling = false;
+    a.cur_pos = a.prompt_len;
+    a.next_tok = all_greedy ? greedy_ids[a.logit_off] : batch_picked[static_cast<size_t>(a.logit_off)];
+    a.output.push_back(a.next_tok);
+    if (on_slot_token) on_slot_token(a.req_idx, a.next_tok);
+    const int aligned_p = (a.prompt_len / ctx.block_toks) * ctx.block_toks;
+    if (a.prefill_use_radix && aligned_p > a.prefill_matched_len) {
+        SlotSwapGuard sg(this, batch_slots_[a.slot_idx]);
+        radix_cache_->insert_prefix(requests[static_cast<size_t>(a.req_idx)].prompt_tokens,
+                                    capture_kv_snapshot(aligned_p, nullptr, false, a.matched_snap.get()));
+    }
+    const bool done = (static_cast<int>(a.output.size()) >= a.params.max_new_tokens ||
+                       a.cur_pos >= cfg_.runtime_max_seq_len || a.next_tok == cfg_.eos_token_id ||
+                       (comm_->world_size() == 1 && should_stop_slot && should_stop_slot(a.req_idx)));
+    if (done) ctx.finalize_slot(a);
+    else next_active.push_back(std::move(a));
+}
+
+void DeepSeekV41Model::batch_verify_and_advance_slots(const std::vector<BatchRequest>& requests,
+                                                      const std::function<void(int, int32_t)>& on_slot_token,
                                                       const std::function<bool(int)>& should_stop_slot,
                                                       bool all_greedy,
                                                       const std::vector<uint8_t>& slot_cancelled,
@@ -526,6 +447,11 @@ void DeepSeekV41Model::batch_verify_and_advance_slots(const std::function<void(i
 
     for (size_t ai = 0; ai < ctx.active.size(); ++ai) {
         auto& a = ctx.active[ai];
+        if (a.is_prefilling) {
+            batch_advance_prefill_slot(requests, a, slot_cancelled[ai] != 0, all_greedy, greedy_ids,
+                                       batch_picked, on_slot_token, should_stop_slot, ctx, next_active, seed_reqs);
+            continue;
+        }
         if (slot_cancelled[ai]) {
             if (!a.drafts.empty()) {
                 SlotSwapGuard swap_guard(this, batch_slots_[a.slot_idx]);
@@ -536,7 +462,7 @@ void DeepSeekV41Model::batch_verify_and_advance_slots(const std::function<void(i
             continue;
         }
         auto pick_tok = [&](int rel) -> int32_t {
-            const int idx = a.slice_off + rel;
+            const int idx = a.logit_off + rel;
             return all_greedy ? greedy_ids[idx] : batch_picked[static_cast<size_t>(idx)];
         };
         int accepted = 0;
@@ -623,15 +549,16 @@ void DeepSeekV41Model::batch_verify_and_advance_slots(const std::function<void(i
     ctx.active = std::move(next_active);
 }
 
-std::vector<BatchResult> DeepSeekV41Model::generate_batch(const std::vector<BatchRequest>& requests,
-                                                          int max_batch,
-                                                          BatchStats* batch_stats,
-                                                          const std::function<void(int, int32_t)>& on_slot_token,
-                                                          const std::function<bool(int)>& should_stop_slot) {
-    const int n_req = static_cast<int>(requests.size());
-    if (n_req == 0) return {};
-    for (int i = 0; i < n_req; ++i) {
-        const auto& req = requests[i];
+std::vector<BatchResult> DeepSeekV41Model::generate_batch(
+    const std::vector<BatchRequest>& requests,
+    int max_batch,
+    BatchStats* batch_stats,
+    const std::function<void(int, int32_t)>& on_slot_token,
+    const std::function<bool(int)>& should_stop_slot,
+    const std::function<void(int, const BatchResult&)>& on_slot_done,
+    const std::function<int(int, std::vector<BatchRequest>&)>& poll_admit) {
+    if (requests.empty()) return {};
+    auto validate_req = [&](const BatchRequest& req) {
         if (req.prompt_tokens.empty()) {
             throw std::invalid_argument("DeepSeekV41Model::generate_batch: prompt_tokens must not be empty");
         }
@@ -641,7 +568,9 @@ std::vector<BatchResult> DeepSeekV41Model::generate_batch(const std::vector<Batc
         if (static_cast<int>(req.prompt_tokens.size()) > cfg_.runtime_max_seq_len) {
             throw std::invalid_argument("DeepSeekV41Model::generate_batch: prompt_len exceeds runtime_max_seq_len");
         }
-    }
+    };
+    for (const auto& req : requests) validate_req(req);
+    std::vector<BatchRequest> all_requests = requests;
     auto resolve_topp = [&](float tp) -> float {
         return (std::isfinite(tp) && tp > 0.0f && tp <= 1.0f) ? tp : default_expert_topp();
     };
@@ -649,20 +578,40 @@ std::vector<BatchResult> DeepSeekV41Model::generate_batch(const std::vector<Batc
         DeepSeekV41Model* self;
         ExpertToppGuard(DeepSeekV41Model* m, float topp) : self(m) { self->set_expert_topp(topp); }
         ~ExpertToppGuard() { if (self) self->set_expert_topp(self->default_expert_topp()); }
-    } topp_guard(this, resolve_topp(requests[0].params.expert_topp));
+    } topp_guard(this, resolve_topp(all_requests[0].params.expert_topp));
 
-    max_batch = std::clamp(max_batch, 1, std::min(16, n_req));
+    max_batch = poll_admit ? std::clamp(max_batch, 1, 16)
+                           : std::clamp(max_batch, 1, std::min(16, static_cast<int>(all_requests.size())));
     BatchSchedulerCtx ctx;
-    ctx.n_req = n_req;
+    ctx.n_req = static_cast<int>(all_requests.size());
     ctx.mh_stride = static_cast<size_t>(cfg_.dspark_target_layer_ids.size()) * cfg_.hidden_size;
     ctx.max_prefill_chunk = std::min(std::max(1, max_prefill_chunk_), cfg_.runtime_max_seq_len);
     ctx.block_toks = radix_cache_ ? radix_cache_->block_tokens() : 4;
-    ctx.results.resize(n_req);
+    ctx.results.resize(all_requests.size());
+    ctx.on_slot_done = on_slot_done;
+    ctx.on_release_slot = [this](int slot_idx) {
+        if (slot_idx >= 0 && slot_idx < static_cast<int>(batch_slots_.size())) {
+            detail::shrink_oversized_kv_buffers(batch_slots_[static_cast<size_t>(slot_idx)].kv_caches,
+                                                shared_cand_mask_dev_, cfg_, rope_len_);
+        }
+    };
     for (int s = max_batch - 1; s >= 0; --s) ctx.free_slots.push_back(s);
 
     const auto t_wall0 = std::chrono::steady_clock::now();
-    while (ctx.next_req < n_req || !ctx.active.empty()) {
-        batch_admit_waiting_requests(requests, on_slot_token, should_stop_slot, ctx);
+    while (ctx.next_req < ctx.n_req || !ctx.active.empty()) {
+        if (poll_admit && !ctx.free_slots.empty() && ctx.next_req >= ctx.n_req) {
+            std::vector<BatchRequest> added;
+            const int n_added = poll_admit(static_cast<int>(ctx.free_slots.size()), added);
+            if (n_added > 0 && !added.empty()) {
+                for (auto& nr : added) {
+                    validate_req(nr);
+                    all_requests.push_back(std::move(nr));
+                }
+                ctx.n_req = static_cast<int>(all_requests.size());
+                ctx.results.resize(all_requests.size());
+            }
+        }
+        batch_admit_waiting_requests(all_requests, on_slot_token, should_stop_slot, ctx);
         if (comm_->world_size() == 1 && should_stop_slot && !ctx.active.empty()) {
             std::vector<BatchActiveSlot> kept;
             kept.reserve(ctx.active.size());
@@ -671,7 +620,7 @@ std::vector<BatchResult> DeepSeekV41Model::generate_batch(const std::vector<Batc
                 else kept.push_back(std::move(a));
             }
             ctx.active = std::move(kept);
-            if (ctx.active.empty() && ctx.next_req < n_req) continue;
+            if (ctx.active.empty() && ctx.next_req < ctx.n_req) continue;
         }
         if (ctx.active.empty()) break;
         ctx.max_conc = std::max(ctx.max_conc, static_cast<int>(ctx.active.size()));
@@ -687,9 +636,9 @@ std::vector<BatchResult> DeepSeekV41Model::generate_batch(const std::vector<Batc
         std::vector<uint8_t> slot_cancelled;
         std::vector<int32_t> greedy_ids;
         std::vector<int32_t> batch_picked;
-        batch_forward_and_sample_step(should_stop_slot, any_spec, all_greedy, ctx,
+        batch_forward_and_sample_step(all_requests, should_stop_slot, any_spec, all_greedy, ctx,
                                       slot_cancelled, greedy_ids, batch_picked);
-        batch_verify_and_advance_slots(on_slot_token, should_stop_slot, all_greedy,
+        batch_verify_and_advance_slots(all_requests, on_slot_token, should_stop_slot, all_greedy,
                                        slot_cancelled, greedy_ids, batch_picked, ctx);
         ctx.decode_wall_ms += std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - ctx.td0).count();
@@ -698,7 +647,7 @@ std::vector<BatchResult> DeepSeekV41Model::generate_batch(const std::vector<Batc
     const auto t_wall1 = std::chrono::steady_clock::now();
     if (batch_stats) {
         BatchStats bs{};
-        bs.num_requests = n_req;
+        bs.num_requests = ctx.n_req;
         bs.max_concurrency = ctx.max_conc;
         bs.wall_ms = std::chrono::duration<double, std::milli>(t_wall1 - t_wall0).count();
         bs.decode_wall_ms = ctx.decode_wall_ms;

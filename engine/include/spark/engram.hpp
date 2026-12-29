@@ -3,6 +3,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -12,6 +13,8 @@
 #include "spark/config.hpp"
 
 namespace spark {
+
+class EngramIoUring;
 
 // Exact C++ port of DeepSeek-V4.1-Flash-1214 EngramLayout & NgramHashState.
 // Keeps the 189 GiB Engram FP8 tables strictly on NVMe (.spke v1) with a bounded LRU row cache.
@@ -27,6 +30,10 @@ public:
     void close();
 
     bool is_open() const { return fd_ >= 0; }
+    bool is_mxfp8() const {
+        return block_size_ == 32 && head_dim_ > 0 && (head_dim_ % 32) == 0 &&
+               row_stride_ >= head_dim_ + (head_dim_ / 32);
+    }
     uint64_t num_embeddings() const { return num_embeddings_; }
     uint32_t head_dim() const { return head_dim_; }
     uint64_t io_error_count() const { return io_errors_.load(std::memory_order_relaxed); }
@@ -37,7 +44,15 @@ public:
     // Direct FP8 -> BF16 batch lookup (eliminates intermediate FP32 buffer & conversion pass).
     void lookup_bf16(const int64_t* indices, size_t n_rows, uint16_t* out_bf16);
 
+    // Zero-dequant raw MXFP8 lookup: splits cached 264B rows directly into contiguous (E4M3, UE8M0).
+    void lookup_raw_mxfp8(const int64_t* indices, size_t n_rows, uint8_t* out_fp8, uint8_t* out_sc);
+
 private:
+    struct UringDeleter { void operator()(EngramIoUring* p) const noexcept; };
+    void ht_init(size_t max_rows);
+    bool ht_find(int64_t key, uint32_t& out_slot) const noexcept;
+    void ht_insert(int64_t key, uint32_t slot) noexcept;
+    void ht_erase(int64_t key) noexcept;
     void start_pool(size_t n_workers);
     void stop_pool();
     bool pread_row_into(int64_t idx, uint8_t* dst, uint8_t* aligned_dbuf);
@@ -60,14 +75,18 @@ private:
     std::atomic<uint64_t> buffered_bytes_since_fadvise_{0};
     std::atomic<uint64_t> io_errors_{0};
 
-    // Flat contiguous Clock (Second-Chance LRU) cache slab (fixed RAM ceiling).
+    // Flat contiguous Clock (Second-Chance LRU) cache slab with open-addressed power-of-2 hash table
+    // (zero per-node malloc, backward-shift deletion).
     size_t max_cache_rows_ = 262144;
     size_t ring_cursor_ = 0;
     std::mutex cache_mu_;
     std::vector<uint8_t> cache_slab_;
     std::vector<int64_t> cache_keys_;
     std::vector<uint8_t> cache_ref_;
-    std::unordered_map<int64_t, uint32_t> cache_index_;
+    std::vector<int64_t> ht_keys_;
+    std::vector<uint32_t> ht_vals_;
+    size_t ht_mask_ = 0;
+    std::unique_ptr<EngramIoUring, UringDeleter> uring_;
 
     // Two-tier persistent worker pool for concurrent NVMe pread() (zero per-step std::thread spawn!):
     // - Small batches (<= 96 misses, Decode/Verify): wakes 48 fast workers so M=6 (6*8=48 misses) completes
@@ -127,14 +146,25 @@ public:
                         std::vector<int64_t>& out_hash_ids,
                         const std::vector<uint8_t>* image_mask_history = nullptr) const;
 
+    // Sharded column-range hash computation (skips non-local columns on multi-rank clusters).
+    void compute_hashes_sharded(int engram_layer_idx,
+                                const std::vector<int32_t>& token_history,
+                                int start_pos,
+                                int seqlen,
+                                int col_start,
+                                int local_cols,
+                                std::vector<int64_t>& out_hash_ids,
+                                const std::vector<uint8_t>* image_mask_history = nullptr) const;
+
 private:
     int max_ngram_size_ = 4;
     int n_heads_ = 8;
     int32_t pad_id_ = 2;
     std::vector<int> layer_ids_;
     std::vector<int32_t> token_map_;
-    // primes_[layer][ngram_idx][head]
+    // primes_[layer][ngram_idx][head] and 128-bit Barrett reciprocals
     std::vector<std::vector<std::vector<int64_t>>> primes_;
+    std::vector<std::vector<std::vector<uint64_t>>> prime_recips_;
     // offsets_[layer][col]
     std::vector<std::vector<int64_t>> offsets_;
     // multipliers_[layer][lookback]

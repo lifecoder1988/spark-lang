@@ -127,6 +127,14 @@ RdmaCommunicator::RdmaCommunicator(const TopologyConfig& topo)
                 }
             }
         }
+        if (cudaMalloc(&gpu_blk_cnt_dev_, 32) == cudaSuccess) {
+            (void)cudaMemset(gpu_blk_cnt_dev_, 0, 32);
+            gpu_graph_base_seq_dev_ = reinterpret_cast<uint64_t*>(gpu_blk_cnt_dev_ + 4);
+        } else {
+            gpu_blk_cnt_dev_ = nullptr;
+            gpu_graph_base_seq_dev_ = nullptr;
+            cudaGetLastError();
+        }
         init_c2c_async_proxy();
         init_overlap_worker();
 
@@ -187,6 +195,12 @@ void RdmaCommunicator::cleanup() noexcept {
     if (d2h_done_ev_[1]) { cudaEventDestroy(d2h_done_ev_[1]); d2h_done_ev_[1] = nullptr; }
     if (pipe_ready_ev_) { cudaEventDestroy(pipe_ready_ev_); pipe_ready_ev_ = nullptr; }
     if (d2h_stream_) { cudaStreamDestroy(d2h_stream_); d2h_stream_ = nullptr; }
+    if (gpu_blk_cnt_dev_) {
+        cudaFree(gpu_blk_cnt_dev_);
+        gpu_blk_cnt_dev_ = nullptr;
+        gpu_graph_base_seq_dev_ = nullptr;
+        cudaGetLastError();
+    }
     if (doorbell_pinned_ && doorbell_host_) {
         cudaHostUnregister(doorbell_host_);
         cudaGetLastError();
@@ -300,7 +314,7 @@ void RdmaCommunicator::rdma_exchange_dual_rail_inplace(int peer,
         swr.sg_list = &sge;
         swr.num_sge = 1;
         swr.opcode = IBV_WR_RDMA_WRITE_WITH_IMM;
-        swr.send_flags = IBV_SEND_SIGNALED;
+        swr.send_flags = IBV_SEND_SIGNALED | ((len <= pq.max_inline_data) ? IBV_SEND_INLINE : 0);
         swr.imm_data = htonl(static_cast<uint32_t>(len));
         swr.wr.rdma.remote_addr = pq.remote_vaddr + static_cast<uint64_t>(pq.recv_slot) * RDMA_STAGE_BYTES;
         swr.wr.rdma.rkey = pq.remote_rkey;
@@ -313,7 +327,8 @@ void RdmaCommunicator::rdma_exchange_dual_rail_inplace(int peer,
     post_rail(q1, 1, b1);
 
     bool s0 = false, r0 = false, s1 = false, r1 = false;
-    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+    std::chrono::steady_clock::time_point deadline{};
+    bool deadline_set = false;
     auto poll_one = [peer, err_tag](ibv_cq* cq, bool& flag, bool is_recv, size_t expected_len) {
         if (flag) return;
         ibv_wc wc{};
@@ -341,9 +356,16 @@ void RdmaCommunicator::rdma_exchange_dual_rail_inplace(int peer,
         poll_one(q0.recv_cq, r0, true,  b0);
         poll_one(q1.send_cq, s1, false, b1);
         poll_one(q1.recv_cq, r1, true,  b1);
-        if ((!s0 || !r0 || !s1 || !r1) && ((++spins & 4095u) == 0u) && std::chrono::steady_clock::now() > deadline) {
-            throw std::runtime_error(std::string("Dual-rail ") + err_tag + " RDMA timeout with peer " +
-                                     std::to_string(peer));
+        if (!s0 || !r0 || !s1 || !r1) {
+            cpu_relax_spin();
+            if ((++spins & 4095u) == 0u) {
+                const auto now = std::chrono::steady_clock::now();
+                if (!deadline_set) { deadline = now + std::chrono::seconds(15); deadline_set = true; }
+                else if (now > deadline) {
+                    throw std::runtime_error(std::string("Dual-rail ") + err_tag + " RDMA timeout with peer " +
+                                             std::to_string(peer));
+                }
+            }
         }
     }
     out_used0 = q0.recv_slot;
@@ -419,7 +441,8 @@ size_t RdmaCommunicator::rdma_exchange_inplace(PeerRailQp& pq, int peer, size_t 
         throw std::runtime_error("ibv_post_send failed");
     }
     bool got_send = false, got_recv = false;
-    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+    std::chrono::steady_clock::time_point deadline{};
+    bool deadline_set = false;
     uint32_t spins = 0;
     while (!got_send || !got_recv) {
         ibv_wc wc{};
@@ -449,8 +472,15 @@ size_t RdmaCommunicator::rdma_exchange_inplace(PeerRailQp& pq, int peer, size_t 
                 got_recv = true;
             }
         }
-        if ((!got_send || !got_recv) && ((++spins & 4095u) == 0u) && std::chrono::steady_clock::now() > deadline) {
-            throw std::runtime_error("RDMA exchange timeout with peer " + std::to_string(peer));
+        if (!got_send || !got_recv) {
+            cpu_relax_spin();
+            if ((++spins & 4095u) == 0u) {
+                const auto now = std::chrono::steady_clock::now();
+                if (!deadline_set) { deadline = now + std::chrono::seconds(15); deadline_set = true; }
+                else if (now > deadline) {
+                    throw std::runtime_error("RDMA exchange timeout with peer " + std::to_string(peer));
+                }
+            }
         }
     }
     pq.recv_slot ^= 1u;
@@ -512,7 +542,8 @@ void RdmaCommunicator::rdma_exchange_two_peers_inplace(int p_lo,
              out_slot_hi, static_cast<uint64_t>(p_hi) * 16 + 0);
 
     bool slo = false, rlo = false, shi = false, rhi = false;
-    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+    std::chrono::steady_clock::time_point deadline{};
+    bool deadline_set = false;
     auto poll_send = [](ibv_cq* cq, bool& flag) {
         if (flag) return;
         ibv_wc wc{};
@@ -543,9 +574,15 @@ void RdmaCommunicator::rdma_exchange_two_peers_inplace(int p_lo,
         poll_recv(q_lo.recv_cq, rlo, p_lo);
         poll_send(q_hi.send_cq, shi);
         poll_recv(q_hi.recv_cq, rhi, p_hi);
-        if ((!slo || !rlo || !shi || !rhi) && ((++spins & 4095u) == 0u) &&
-            std::chrono::steady_clock::now() > deadline) {
-            throw std::runtime_error("3-node parallel RDMA exchange timeout");
+        if (!slo || !rlo || !shi || !rhi) {
+            cpu_relax_spin();
+            if ((++spins & 4095u) == 0u) {
+                const auto now = std::chrono::steady_clock::now();
+                if (!deadline_set) { deadline = now + std::chrono::seconds(15); deadline_set = true; }
+                else if (now > deadline) {
+                    throw std::runtime_error("3-node parallel RDMA exchange timeout");
+                }
+            }
         }
     }
     q_lo.recv_slot ^= 1u;
@@ -598,7 +635,7 @@ void RdmaCommunicator::rdma_exchange_two_peers_dual_rail_inplace(int p_lo,
         swr.wr_id = wr_base;
         swr.sg_list = &sge; swr.num_sge = 1;
         swr.opcode = IBV_WR_RDMA_WRITE_WITH_IMM;
-        swr.send_flags = IBV_SEND_SIGNALED;
+        swr.send_flags = IBV_SEND_SIGNALED | ((len <= pq.max_inline_data) ? IBV_SEND_INLINE : 0);
         swr.imm_data = htonl(static_cast<uint32_t>(len));
         swr.wr.rdma.remote_addr = pq.remote_vaddr + static_cast<uint64_t>(slot) * RDMA_STAGE_BYTES;
         swr.wr.rdma.rkey = pq.remote_rkey;
@@ -621,7 +658,8 @@ void RdmaCommunicator::rdma_exchange_two_peers_dual_rail_inplace(int p_lo,
         hi0.send_cq, hi0.recv_cq, hi1.send_cq, hi1.recv_cq
     };
     const size_t expected_recv[8] = {0, b0, 0, b1, 0, b0, 0, b1};
-    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+    std::chrono::steady_clock::time_point deadline{};
+    bool deadline_set = false;
     uint32_t spins = 0;
     int rem = 8;
     while (rem > 0) {
@@ -644,8 +682,15 @@ void RdmaCommunicator::rdma_exchange_two_peers_dual_rail_inplace(int p_lo,
                 --rem;
             }
         }
-        if (rem > 0 && ((++spins & 4095u) == 0u) && std::chrono::steady_clock::now() > deadline) {
-            throw std::runtime_error("4-rail 3-node RDMA exchange timeout");
+        if (rem > 0) {
+            cpu_relax_spin();
+            if ((++spins & 4095u) == 0u) {
+                const auto now = std::chrono::steady_clock::now();
+                if (!deadline_set) { deadline = now + std::chrono::seconds(15); deadline_set = true; }
+                else if (now > deadline) {
+                    throw std::runtime_error("4-rail 3-node RDMA exchange timeout");
+                }
+            }
         }
     }
     lo0.recv_slot ^= 1u; lo1.recv_slot ^= 1u;

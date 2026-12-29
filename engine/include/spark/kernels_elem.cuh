@@ -98,5 +98,93 @@ void launch_c2c_wait_and_add3_f32_inplace(
     uint64_t target_seq,
     cudaStream_t stream);
 
+// Lightweight 1-CTA 1-warp GPU-side C2C acquire wait (`ld.acquire.sys.global.u64`) + PDL trigger.
+// Frees 47/48 GB10 SMs while waiting for RDMA completion; exits cleanly on abort (`rx_seq == UINT64_MAX`).
+void launch_c2c_wait_doorbell(
+    const uint64_t* rx_seq_dev,
+    uint64_t target_seq,
+    cudaStream_t stream);
+
+// Single-launch dual-rail BF16/FP32 reductions chained via PDL after launch_c2c_wait_doorbell.
+// Handles rail 0 (`c0` elems) + optional rail 1 (`c1` elems) in 1 kernel launch and skips cleanly on abort.
+void launch_c2c_add2_dual_bf16_inplace(
+    __nv_bfloat16* dst,
+    const __nv_bfloat16* rx0,
+    size_t c0,
+    const __nv_bfloat16* rx1,
+    size_t c1,
+    const uint64_t* rx_seq_dev,
+    cudaStream_t stream);
+
+void launch_c2c_add2_dual_f32_inplace(
+    float* dst,
+    const float* rx0,
+    size_t c0,
+    const float* rx1,
+    size_t c1,
+    const uint64_t* rx_seq_dev,
+    cudaStream_t stream);
+
+void launch_c2c_add3_dual_bf16_inplace(
+    __nv_bfloat16* dst,
+    const __nv_bfloat16* lo0,
+    const __nv_bfloat16* hi0,
+    size_t c0,
+    const __nv_bfloat16* lo1,
+    const __nv_bfloat16* hi1,
+    size_t c1,
+    int dst_rank_pos,
+    const uint64_t* rx_seq_dev,
+    cudaStream_t stream);
+
+void launch_c2c_add3_dual_f32_inplace(
+    float* dst,
+    const float* lo0,
+    const float* hi0,
+    size_t c0,
+    const float* lo1,
+    const float* hi1,
+    size_t c1,
+    int dst_rank_pos,
+    const uint64_t* rx_seq_dev,
+    cudaStream_t stream);
+
+// Single-launch 2-shard scatter copy for 3-node 1-hop RSAG AllGather phase (PDL-chained after wait doorbell).
+void launch_c2c_copy2_bytes(
+    void* dst0,
+    const void* src0,
+    size_t b0,
+    void* dst1,
+    const void* src1,
+    size_t b1,
+    const uint64_t* rx_seq_dev,
+    cudaStream_t stream);
+
+// Graph-capturable C2C RDMA primitives: update GPU-resident base_seq in-order on stream before cudaGraphLaunch,
+// then captured stage/wait kernels compute target_seq = (*base_seq_dev) + rel_offset on GPU.
+void launch_set_u64_device(
+    uint64_t* dst_dev,
+    uint64_t val,
+    cudaStream_t stream);
+
+void launch_stage_and_signal_sys_rel(
+    const void* src0,
+    void* dst0,
+    size_t b0,
+    const void* src1,
+    void* dst1,
+    size_t b1,
+    uint64_t* doorbell_dev,
+    const uint64_t* base_seq_dev,
+    uint64_t rel_offset,
+    cudaStream_t stream,
+    uint32_t* blk_cnt_dev = nullptr);
+
+void launch_c2c_wait_doorbell_rel(
+    const uint64_t* rx_seq_dev,
+    const uint64_t* base_seq_dev,
+    uint64_t rel_offset,
+    cudaStream_t stream);
+
 }  // namespace kernels
 }  // namespace spark

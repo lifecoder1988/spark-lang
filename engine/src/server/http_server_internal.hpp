@@ -5,6 +5,7 @@
 #include "spark/tokenizer.hpp"
 #include "spark/tool_parser.hpp"
 
+#include <arpa/inet.h>
 #include <chrono>
 #include <condition_variable>
 #include <csignal>
@@ -12,10 +13,14 @@
 #include <deque>
 #include <fstream>
 #include <mutex>
+#include <netdb.h>
+#include <netinet/in.h>
 #include <poll.h>
 #include <random>
 #include <sstream>
+#include <stdexcept>
 #include <string>
+#include <sys/socket.h>
 #include <unistd.h>
 #include <vector>
 #ifdef __linux__
@@ -32,7 +37,7 @@ void handle_shutdown_signal(int) noexcept;
 struct SseStreamState {
     std::mutex mu;
     std::condition_variable cv;
-    std::deque<std::string> out_chunks;
+    std::deque<int32_t> pending_toks;
     std::string utf8_carry;
     ToolStreamParser parser;
     bool streamed_any = false;
@@ -137,6 +142,49 @@ inline bool poll_socket_disconnected(int fd) noexcept {
     pfd.events = 0;
     int rc = ::poll(&pfd, 1, 0);
     return rc > 0 && ((pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) != 0);
+}
+
+inline int bind_and_listen_http_socket(const std::string& host,
+                                       int port,
+                                       void (*prev_sigint)(int),
+                                       void (*prev_sigterm)(int),
+                                       int& out_actual_port) {
+    struct addrinfo hints{};
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    if (host.empty()) hints.ai_flags = AI_PASSIVE;
+    struct addrinfo* res = nullptr;
+    std::string port_str = std::to_string(port);
+    int gai = ::getaddrinfo(host.empty() ? nullptr : host.c_str(), port_str.c_str(), &hints, &res);
+    if (gai != 0 || !res) {
+        std::signal(SIGINT, prev_sigint);
+        std::signal(SIGTERM, prev_sigterm);
+        throw std::runtime_error("Failed to resolve HTTP bind host '" + host + "': " + ::gai_strerror(gai));
+    }
+    int sfd = ::socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+    if (sfd < 0) {
+        ::freeaddrinfo(res);
+        std::signal(SIGINT, prev_sigint);
+        std::signal(SIGTERM, prev_sigterm);
+        throw std::runtime_error("HTTP socket() failed");
+    }
+    int one = 1;
+    setsockopt(sfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    if (::bind(sfd, res->ai_addr, res->ai_addrlen) != 0 || ::listen(sfd, 64) != 0) {
+        ::freeaddrinfo(res);
+        ::close(sfd);
+        std::signal(SIGINT, prev_sigint);
+        std::signal(SIGTERM, prev_sigterm);
+        throw std::runtime_error("HTTP bind/listen failed on " + host + ":" + std::to_string(port));
+    }
+    ::freeaddrinfo(res);
+    sockaddr_in bound_addr{};
+    socklen_t blen = sizeof(bound_addr);
+    out_actual_port = port;
+    if (::getsockname(sfd, reinterpret_cast<sockaddr*>(&bound_addr), &blen) == 0) {
+        out_actual_port = ntohs(bound_addr.sin_port);
+    }
+    return sfd;
 }
 
 }  // namespace srv_internal

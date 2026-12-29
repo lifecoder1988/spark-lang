@@ -713,9 +713,11 @@ void launch_mxfp8_tc_impl(const __nv_bfloat16* x, const uint8_t* wd, const uint8
         SPARK_KERNEL_CHECK();
         bool done128 = false;
         if constexpr (std::is_same_v<OutT, float>) {
-            done128 = try_launch_mxfp8_128x128x64_ldm_f32(act_fp8, act_sc, wd, ws, y, M, N, K, accumulate, stream);
+            done128 = try_launch_mxfp8_tma_or_splitk_f32(act_fp8, act_sc, wd, ws, y, M, N, K, accumulate, stream) ||
+                      try_launch_mxfp8_128x128x64_ldm_f32(act_fp8, act_sc, wd, ws, y, M, N, K, accumulate, stream);
         } else {
-            done128 = try_launch_mxfp8_128x128x64_ldm_bf16(act_fp8, act_sc, wd, ws, y, M, N, K, 1, N, false, accumulate, stream);
+            done128 = try_launch_mxfp8_tma_or_splitk_bf16(act_fp8, act_sc, wd, ws, y, M, N, K, accumulate, stream) ||
+                      try_launch_mxfp8_128x128x64_ldm_bf16(act_fp8, act_sc, wd, ws, y, M, N, K, 1, N, false, accumulate, stream);
         }
         if (!done128) {
             dim3 grid((N + 127) / 128, (M + 63) / 64);
@@ -888,10 +890,35 @@ bool launch_linear_mxfp8_prequant(
     if (((reinterpret_cast<uintptr_t>(x_fp8) | reinterpret_cast<uintptr_t>(weight.data)) & 15u) != 0u) return false;
     const auto* wd = static_cast<const uint8_t*>(weight.data);
     const auto* ws = static_cast<const uint8_t*>(weight.scale);
-    if (!detail::try_launch_mxfp8_128x128x64_ldm_bf16(
+    if (!detail::try_launch_mxfp8_tma_or_splitk_bf16(x_fp8, x_sc, wd, ws, y, M, N, K, accumulate, stream) &&
+        !detail::try_launch_mxfp8_128x128x64_ldm_bf16(
             x_fp8, x_sc, wd, ws, y, M, N, K, 1, N, false, accumulate, stream)) {
         dim3 grid((N + 127) / 128, (M + 63) / 64);
         launch_pdl(detail::mxfp8_hw_tc_gemm_64x128x64_kernel<__nv_bfloat16, false>, grid, dim3(256), 0, stream,
+                   x_fp8, x_sc, wd, ws, y, M, N, K, 1, N, accumulate);
+    }
+    return true;
+}
+
+bool launch_linear_mxfp8_prequant_f32_out(
+    const uint8_t* x_fp8,
+    const uint8_t* x_sc,
+    const MappedTensor& weight,
+    float* y,
+    int M,
+    int N,
+    int K,
+    bool accumulate,
+    cudaStream_t stream) {
+    if (!x_fp8 || !x_sc || weight.dtype != TensorDType::MXFP8_UE8M0) return false;
+    if (M <= 64 || (K % 64) != 0 || N < 128 || ((M + 63) / 64 > 65535)) return false;
+    if (((reinterpret_cast<uintptr_t>(x_fp8) | reinterpret_cast<uintptr_t>(weight.data)) & 15u) != 0u) return false;
+    const auto* wd = static_cast<const uint8_t*>(weight.data);
+    const auto* ws = static_cast<const uint8_t*>(weight.scale);
+    if (!detail::try_launch_mxfp8_tma_or_splitk_f32(x_fp8, x_sc, wd, ws, y, M, N, K, accumulate, stream) &&
+        !detail::try_launch_mxfp8_128x128x64_ldm_f32(x_fp8, x_sc, wd, ws, y, M, N, K, accumulate, stream)) {
+        dim3 grid((N + 127) / 128, (M + 63) / 64);
+        launch_pdl(detail::mxfp8_hw_tc_gemm_64x128x64_kernel<float, false>, grid, dim3(256), 0, stream,
                    x_fp8, x_sc, wd, ws, y, M, N, K, 1, N, accumulate);
     }
     return true;

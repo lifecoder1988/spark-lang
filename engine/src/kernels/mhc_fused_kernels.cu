@@ -314,12 +314,12 @@ __global__ void hc_post_fused_pre_rmsnorm_vec4_kernel(
     uint4* out8 = reinterpret_cast<uint4*>(out) + static_cast<size_t>(t) * 4u * stride;
     uint4* yn8 = reinterpret_cast<uint4*>(x_norm_out) + static_cast<size_t>(t) * stride;
 
-    uint4 q_reg[4];
+    uint4 q_reg[2];
     float sum_sq = 0.0f;
 
     #pragma unroll
-    for (int step = 0; step < 4; ++step) {
-        const int i = tid + step * 256;
+    for (int step = 0; step < 2; ++step) {
+        const int i = tid + step * 512;
         if (i < d8) {
             uint4 sv_u;
             if constexpr (SUB_IS_F32) {
@@ -400,7 +400,7 @@ __global__ void hc_post_fused_pre_rmsnorm_vec4_kernel(
     sum_sq = hc_block_reduce_sum(sum_sq, smem);
     if (tid == 0) s_rstd = rsqrtf(sum_sq / static_cast<float>(dim) + eps);
     __syncthreads();
-    hc_rmsnorm_apply_reg4_vec8(q_reg, w_bf16, w_f32, yn8, tid, d8, s_rstd);
+    hc_rmsnorm_apply_reg_vec8<2, 512>(q_reg, w_bf16, w_f32, yn8, tid, d8, s_rstd);
     pdl_trigger_next();
 }
 
@@ -698,7 +698,7 @@ void launch_hc_post_bf16_pre_rmsnorm(
                               reinterpret_cast<uintptr_t>(out) |
                               reinterpret_cast<uintptr_t>(x_norm_out) | w_ptr) & 15u) == 0u);
     if (hc_mult == 4 && (dim & 7) == 0 && dim <= 8192 && aligned16) {
-        launch_pdl(hc_post_fused_pre_rmsnorm_vec4_kernel<false>, dim3(n_tokens), dim3(256), 0, stream,
+        launch_pdl(hc_post_fused_pre_rmsnorm_vec4_kernel<false>, dim3(n_tokens), dim3(512), 0, stream,
             static_cast<const void*>(sub_bf16), res, post, comb, out, pre_mix_dst, pre_mix_src,
             norm_pre, norm_w_bf16, norm_w_f32, x_norm_out, dim, eps);
         return;
@@ -734,7 +734,7 @@ void launch_hc_post_f32_pre_rmsnorm(
                               reinterpret_cast<uintptr_t>(out) |
                               reinterpret_cast<uintptr_t>(x_norm_out) | w_ptr) & 15u) == 0u);
     if (hc_mult == 4 && (dim & 7) == 0 && dim <= 8192 && aligned16) {
-        launch_pdl(hc_post_fused_pre_rmsnorm_vec4_kernel<true>, dim3(n_tokens), dim3(256), 0, stream,
+        launch_pdl(hc_post_fused_pre_rmsnorm_vec4_kernel<true>, dim3(n_tokens), dim3(512), 0, stream,
             static_cast<const void*>(sub_f32), res, post, comb, out, pre_mix_dst, pre_mix_src,
             norm_pre, norm_w_bf16, norm_w_f32, x_norm_out, dim, eps);
         return;

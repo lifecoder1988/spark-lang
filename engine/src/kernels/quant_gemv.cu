@@ -123,11 +123,11 @@ __global__ void fp32_linear_kernel(
     if (lane == 0) gemm_store_idx(y, static_cast<size_t>(row_m) * N + row_n, acc, accumulate);
 }
 
-// Per-stream deterministic Split-K=4 partial scratch (max M=8, N=1024 -> 128 KiB/stream, zero atomicAdd,
-// CUDA-Graph safe, race-free across concurrent streams such as stream_ and shared_stream_!).
+// Per-stream deterministic Split-K partial scratch (max M=8, N=1280 @ SK=4, or N<=384 @ SK=8, or N<=64 @ SK=16 ->
+// 160 KiB/stream, zero atomicAdd, CUDA-Graph safe, race-free across concurrent streams!).
 constexpr int kGemvSplitK = 4;
 constexpr int kGemvSplitKMaxM = 8;
-constexpr int kGemvSplitKMaxN = 1024;
+constexpr int kGemvSplitKMaxN = 1280;
 struct GemvSplitKScratch {
     static constexpr int kMaxStreams = 16;
     struct Slot {
@@ -184,16 +184,28 @@ __global__ void gemv_splitk_reduce_kernel(
     OutT* __restrict__ y,
     int total,
     bool accumulate) {
+    pdl_wait_producer();
     int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= total) return;
-    const float* p = partial + i * SPLIT_K;
-    float s = 0.0f;
-    #pragma unroll
-    for (int k = 0; k < SPLIT_K; ++k) s += p[k];
-    gemm_store_idx(y, static_cast<size_t>(i), s, accumulate);
+    if (i < total) {
+        const float* p = partial + static_cast<size_t>(i) * SPLIT_K;
+        float s = 0.0f;
+        if constexpr (SPLIT_K >= 4 && (SPLIT_K % 4 == 0)) {
+            const float4* p4 = reinterpret_cast<const float4*>(p);
+            #pragma unroll
+            for (int k4 = 0; k4 < SPLIT_K / 4; ++k4) {
+                const float4 v = p4[k4];
+                s += (v.x + v.y) + (v.z + v.w);
+            }
+        } else {
+            #pragma unroll
+            for (int k = 0; k < SPLIT_K; ++k) s += p[k];
+        }
+        gemm_store_idx(y, static_cast<size_t>(i), s, accumulate);
+    }
+    pdl_trigger_next();
 }
 
-template <int M_TILE>
+template <int M_TILE, int SPLIT_K = kGemvSplitK>
 __global__ void mxfp8_batched_gemv_splitk_kernel(
     const __nv_bfloat16* __restrict__ x,
     const uint8_t* __restrict__ w,
@@ -204,59 +216,63 @@ __global__ void mxfp8_batched_gemv_splitk_kernel(
     const int lane    = threadIdx.x & 31;
     const int row_n   = blockIdx.x * 4 + warp_id;
     const int ks      = blockIdx.y;
-    if (row_n >= N) return;
+    pdl_wait_producer();
+    if (row_n < N) {
+        const int k_blocks = (K + 31) >> 5;
+        const uint8_t* srow = w_scale + static_cast<size_t>(row_n >> 5) * k_blocks;
+        const int n_chunks16 = K >> 4;
+        const int c_chunk = (n_chunks16 + SPLIT_K - 1) / SPLIT_K;
+        const int c_beg = ks * c_chunk;
+        const int c_end = min(n_chunks16, c_beg + c_chunk);
+        const uint4* w_ptr = reinterpret_cast<const uint4*>(w + static_cast<size_t>(row_n) * K);
+        const uint4* x_base = reinterpret_cast<const uint4*>(x);
+        const size_t x_stride = static_cast<size_t>(K) >> 3;
 
-    const int k_blocks = (K + 31) >> 5;
-    const uint8_t* srow = w_scale + static_cast<size_t>(row_n >> 5) * k_blocks;
-    const int n_chunks16 = K >> 4;
-    const int c_chunk = (n_chunks16 + kGemvSplitK - 1) / kGemvSplitK;
-    const int c_beg = ks * c_chunk;
-    const int c_end = min(n_chunks16, c_beg + c_chunk);
-    const uint4* w_ptr = reinterpret_cast<const uint4*>(w + static_cast<size_t>(row_n) * K);
+        float acc[M_TILE];
+        #pragma unroll
+        for (int m = 0; m < M_TILE; ++m) acc[m] = 0.0f;
 
-    float acc[M_TILE];
-    #pragma unroll
-    for (int m = 0; m < M_TILE; ++m) acc[m] = 0.0f;
-
-    if (c_beg + lane < c_end) {
-        uint4 wv = qg_ld_cs_u4(w_ptr + c_beg + lane);
-        uint8_t sc_b = __ldg(srow + ((c_beg + lane) >> 1));
-        for (int ci = c_beg + lane; ci < c_end; ci += 32) {
-            const int nci = ci + 32;
-            uint4 wv_n = make_uint4(0, 0, 0, 0);
-            uint8_t sc_n = 255u;
-            if (nci < c_end) {
-                wv_n = qg_ld_cs_u4(w_ptr + nci);
-                sc_n = __ldg(srow + (nci >> 1));
-            }
-            float sc = ue8m0_decode(sc_b);
-            float2 wf[8];
-            mxfp8_decode_u4(wv, wf);
-
-            #pragma unroll
-            for (int m = 0; m < M_TILE; ++m) {
-                if (m < M) {
-                    const uint4* xm8 = reinterpret_cast<const uint4*>(x + static_cast<size_t>(m) * K);
-                    uint4 xv0 = __ldg(xm8 + ci * 2);
-                    uint4 xv1 = __ldg(xm8 + ci * 2 + 1);
-                    acc[m] = fmaf(mxfp8_dot16_bf16(xv0, xv1, wf), sc, acc[m]);
+        if (c_beg + lane < c_end) {
+            uint4 wv = qg_ld_cs_u4(w_ptr + c_beg + lane);
+            uint8_t sc_b = __ldg(srow + ((c_beg + lane) >> 1));
+            for (int ci = c_beg + lane; ci < c_end; ci += 32) {
+                const int nci = ci + 32;
+                uint4 wv_n = make_uint4(0, 0, 0, 0);
+                uint8_t sc_n = 255u;
+                if (nci < c_end) {
+                    wv_n = qg_ld_cs_u4(w_ptr + nci);
+                    sc_n = __ldg(srow + (nci >> 1));
                 }
-            }
-            wv = wv_n;
-            sc_b = sc_n;
-        }
-    }
+                float sc = ue8m0_decode(sc_b);
+                float2 wf[8];
+                mxfp8_decode_u4(wv, wf);
 
-    #pragma unroll
-    for (int m = 0; m < M_TILE; ++m) {
-        if (m < M) {
-            float v = warp_sum(acc[m]);
-            if (lane == 0) partial[(m * N + row_n) * kGemvSplitK + ks] = v;
+                #pragma unroll
+                for (int m = 0; m < M_TILE; ++m) {
+                    if (m < M) {
+                        const uint4* xm8 = x_base + static_cast<size_t>(m) * x_stride;
+                        uint4 xv0 = __ldg(xm8 + ci * 2);
+                        uint4 xv1 = __ldg(xm8 + ci * 2 + 1);
+                        acc[m] = fmaf(mxfp8_dot16_bf16(xv0, xv1, wf), sc, acc[m]);
+                    }
+                }
+                wv = wv_n;
+                sc_b = sc_n;
+            }
+        }
+
+        #pragma unroll
+        for (int m = 0; m < M_TILE; ++m) {
+            if (m < M) {
+                float v = warp_sum(acc[m]);
+                if (lane == 0) partial[(static_cast<size_t>(m) * N + row_n) * SPLIT_K + ks] = v;
+            }
         }
     }
+    pdl_trigger_next();
 }
 
-template <int M_TILE>
+template <int M_TILE, int SPLIT_K = kGemvSplitK>
 __global__ void bf16_batched_gemv_splitk_kernel(
     const __nv_bfloat16* __restrict__ x,
     const __nv_bfloat16* __restrict__ w,
@@ -266,46 +282,49 @@ __global__ void bf16_batched_gemv_splitk_kernel(
     const int lane    = threadIdx.x & 31;
     const int row_n   = blockIdx.x * 4 + warp_id;
     const int ks      = blockIdx.y;
-    if (row_n >= N) return;
+    pdl_wait_producer();
+    if (row_n < N) {
+        const int k8 = K >> 3;
+        const int c_chunk = (k8 + SPLIT_K - 1) / SPLIT_K;
+        const int c_beg = ks * c_chunk;
+        const int c_end = min(k8, c_beg + c_chunk);
+        const uint4* w_ptr = reinterpret_cast<const uint4*>(w + static_cast<size_t>(row_n) * K);
+        const uint4* x_base = reinterpret_cast<const uint4*>(x);
+        const size_t x_stride = static_cast<size_t>(K) >> 3;
 
-    const int k8 = K >> 3;
-    const int c_chunk = (k8 + kGemvSplitK - 1) / kGemvSplitK;
-    const int c_beg = ks * c_chunk;
-    const int c_end = min(k8, c_beg + c_chunk);
-    const uint4* w_ptr = reinterpret_cast<const uint4*>(w + static_cast<size_t>(row_n) * K);
+        float acc[M_TILE];
+        #pragma unroll
+        for (int m = 0; m < M_TILE; ++m) acc[m] = 0.0f;
 
-    float acc[M_TILE];
-    #pragma unroll
-    for (int m = 0; m < M_TILE; ++m) acc[m] = 0.0f;
+        if (c_beg + lane < c_end) {
+            uint4 wv = qg_ld_cs_u4(w_ptr + c_beg + lane);
+            for (int i = c_beg + lane; i < c_end; i += 32) {
+                const int ni = i + 32;
+                uint4 wv_n = (ni < c_end) ? qg_ld_cs_u4(w_ptr + ni) : make_uint4(0, 0, 0, 0);
+                const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&wv);
+                float2 wf[4];
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) wf[j] = __bfloat1622float2(w2[j]);
 
-    if (c_beg + lane < c_end) {
-        uint4 wv = qg_ld_cs_u4(w_ptr + c_beg + lane);
-        for (int i = c_beg + lane; i < c_end; i += 32) {
-            const int ni = i + 32;
-            uint4 wv_n = (ni < c_end) ? qg_ld_cs_u4(w_ptr + ni) : make_uint4(0, 0, 0, 0);
-            const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&wv);
-            float2 wf[4];
-            #pragma unroll
-            for (int j = 0; j < 4; ++j) wf[j] = __bfloat1622float2(w2[j]);
-
-            #pragma unroll
-            for (int m = 0; m < M_TILE; ++m) {
-                if (m < M) {
-                    const uint4* xm4 = reinterpret_cast<const uint4*>(x + static_cast<size_t>(m) * K);
-                    acc[m] = bf16_dot8_u4(__ldg(xm4 + i), wf, acc[m]);
+                #pragma unroll
+                for (int m = 0; m < M_TILE; ++m) {
+                    if (m < M) {
+                        acc[m] = bf16_dot8_u4(__ldg(x_base + static_cast<size_t>(m) * x_stride + i), wf, acc[m]);
+                    }
                 }
+                wv = wv_n;
             }
-            wv = wv_n;
         }
-    }
 
-    #pragma unroll
-    for (int m = 0; m < M_TILE; ++m) {
-        if (m < M) {
-            float v = warp_sum(acc[m]);
-            if (lane == 0) partial[(m * N + row_n) * kGemvSplitK + ks] = v;
+        #pragma unroll
+        for (int m = 0; m < M_TILE; ++m) {
+            if (m < M) {
+                float v = warp_sum(acc[m]);
+                if (lane == 0) partial[(static_cast<size_t>(m) * N + row_n) * SPLIT_K + ks] = v;
+            }
         }
     }
+    pdl_trigger_next();
 }
 
 // High-MLP Native Blackwell FP8x2 Hardware Decode MXFP8 Linear Kernel
@@ -390,7 +409,7 @@ __global__ void mxfp8_linear_kernel(
 
 // Coalesced 128-bit Multi-Token MXFP8 GEMV (M = 1..16; HW16=true uses 16-lane half-warps when (K/16)%32 != 0).
 template <typename OutT, int M_TILE, bool EXACT_M = false, bool HW16 = false>
-__global__ void mxfp8_batched_gemv_kernel(
+__global__ void __launch_bounds__(256, 2) mxfp8_batched_gemv_kernel(
     const __nv_bfloat16* __restrict__ x,
     const uint8_t* __restrict__ w,
     const uint8_t* __restrict__ w_scale,
@@ -411,15 +430,12 @@ __global__ void mxfp8_batched_gemv_kernel(
     const uint8_t* srow = w_scale + static_cast<size_t>(row_n >> 5) * k_blocks;
     const int n_chunks16 = K >> 4;
     const uint4* w_ptr = reinterpret_cast<const uint4*>(w + static_cast<size_t>(row_n) * K);
+    const uint4* x_base = reinterpret_cast<const uint4*>(x + static_cast<size_t>(m_base) * K);
+    const size_t x_stride = static_cast<size_t>(K) >> 3;
 
-    const uint4* x_ptrs[M_TILE];
     float acc[M_TILE];
     #pragma unroll
-    for (int m = 0; m < M_TILE; ++m) {
-        int gm = (EXACT_M || m < m_cnt) ? (m_base + m) : m_base;
-        x_ptrs[m] = reinterpret_cast<const uint4*>(x + static_cast<size_t>(gm) * K);
-        acc[m] = 0.0f;
-    }
+    for (int m = 0; m < M_TILE; ++m) acc[m] = 0.0f;
 
     pdl_wait_producer();
     if (lane_in < n_chunks16) {
@@ -440,7 +456,7 @@ __global__ void mxfp8_batched_gemv_kernel(
             #pragma unroll
             for (int m = 0; m < M_TILE; ++m) {
                 if (EXACT_M || m < m_cnt) {
-                    const uint4* xm8 = x_ptrs[m];
+                    const uint4* xm8 = x_base + static_cast<size_t>(m) * x_stride;
                     uint4 xv0 = __ldg(xm8 + ci * 2);
                     uint4 xv1 = __ldg(xm8 + ci * 2 + 1);
                     acc[m] = fmaf(mxfp8_dot16_bf16(xv0, xv1, wf), sc, acc[m]);
@@ -472,7 +488,7 @@ __global__ void mxfp8_batched_gemv_kernel(
 }
 
 template <typename OutT, int M_TILE, bool EXACT_M = false>
-__global__ void bf16_batched_gemv_1row_kernel(
+__global__ void __launch_bounds__(256, 2) bf16_batched_gemv_1row_kernel(
     const __nv_bfloat16* __restrict__ x,
     const __nv_bfloat16* __restrict__ w,
     OutT* __restrict__ y,
@@ -487,15 +503,12 @@ __global__ void bf16_batched_gemv_1row_kernel(
 
     const int k8 = K >> 3;
     const uint4* w_ptr = reinterpret_cast<const uint4*>(w + static_cast<size_t>(row_n) * K);
+    const uint4* x_base = reinterpret_cast<const uint4*>(x + static_cast<size_t>(m_base) * K);
+    const size_t x_stride = static_cast<size_t>(K) >> 3;
 
-    const uint4* x_ptrs[M_TILE];
     float acc[M_TILE];
     #pragma unroll
-    for (int m = 0; m < M_TILE; ++m) {
-        int gm = (EXACT_M || m < m_cnt) ? (m_base + m) : m_base;
-        x_ptrs[m] = reinterpret_cast<const uint4*>(x + static_cast<size_t>(gm) * K);
-        acc[m] = 0.0f;
-    }
+    for (int m = 0; m < M_TILE; ++m) acc[m] = 0.0f;
 
     pdl_wait_producer();
     if (lane < k8) {
@@ -511,7 +524,7 @@ __global__ void bf16_batched_gemv_1row_kernel(
             #pragma unroll
             for (int m = 0; m < M_TILE; ++m) {
                 if (EXACT_M || m < m_cnt) {
-                    acc[m] = bf16_dot8_u4(__ldg(x_ptrs[m] + i), wf, acc[m]);
+                    acc[m] = bf16_dot8_u4(__ldg(x_base + static_cast<size_t>(m) * x_stride + i), wf, acc[m]);
                 }
             }
             wv = wv_next;
@@ -600,60 +613,72 @@ __global__ void fp32_batched_gemv_kernel(
     pdl_trigger_next();
 }
 
-// Deterministic Split-K FP32 GEMV for narrow small-M router / confidence-head projections.
-template <int M_TILE>
+// Deterministic Split-K FP32 GEMV for narrow small-M router / confidence-head projections (streaming cs + 1-step prefetch + PDL).
+template <int M_TILE, int SPLIT_K = kGemvSplitK>
 __global__ void fp32_batched_gemv_splitk_kernel(
     const __nv_bfloat16* __restrict__ x,
     const float* __restrict__ w,
     float* __restrict__ partial,
     int M, int N, int K) {
-    int warp_id = threadIdx.x >> 5;
-    int lane    = threadIdx.x & 31;
-    int row_n   = blockIdx.x * 4 + warp_id;
-    int ks      = blockIdx.y;
-    if (row_n >= N) return;
+    const int warp_id = threadIdx.x >> 5;
+    const int lane    = threadIdx.x & 31;
+    const int row_n   = blockIdx.x * 4 + warp_id;
+    const int ks      = blockIdx.y;
+    pdl_wait_producer();
+    if (row_n < N) {
+        const int k8 = K >> 3;
+        const int chunk = (k8 + SPLIT_K - 1) / SPLIT_K;
+        const int i_beg = ks * chunk;
+        const int i_end = min(k8, i_beg + chunk);
+        const float4* w_ptr = reinterpret_cast<const float4*>(w + static_cast<size_t>(row_n) * K);
+        const uint4* x_base = reinterpret_cast<const uint4*>(x);
+        const size_t x_stride = static_cast<size_t>(K) >> 3;
 
-    const int k8 = K >> 3;
-    const int chunk = (k8 + kGemvSplitK - 1) / kGemvSplitK;
-    const int i_beg = ks * chunk;
-    const int i_end = min(k8, i_beg + chunk);
-    const float4* w_ptr = reinterpret_cast<const float4*>(w + static_cast<size_t>(row_n) * K);
+        float acc[M_TILE];
+        #pragma unroll
+        for (int m = 0; m < M_TILE; ++m) acc[m] = 0.0f;
 
-    float acc[M_TILE];
-    #pragma unroll
-    for (int m = 0; m < M_TILE; ++m) acc[m] = 0.0f;
-
-    for (int i = i_beg + lane; i < i_end; i += 32) {
-        float4 wa = __ldg(w_ptr + i * 2);
-        float4 wb = __ldg(w_ptr + i * 2 + 1);
+        if (i_beg + lane < i_end) {
+            float4 wa = qg_ld_cs_f4(w_ptr + (i_beg + lane) * 2);
+            float4 wb = qg_ld_cs_f4(w_ptr + (i_beg + lane) * 2 + 1);
+            for (int i = i_beg + lane; i < i_end; i += 32) {
+                const int ni = i + 32;
+                float4 wa_n = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                float4 wb_n = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                if (ni < i_end) {
+                    wa_n = qg_ld_cs_f4(w_ptr + ni * 2);
+                    wb_n = qg_ld_cs_f4(w_ptr + ni * 2 + 1);
+                }
+                #pragma unroll
+                for (int m = 0; m < M_TILE; ++m) {
+                    if (m < M) {
+                        uint4 xv = __ldg(x_base + static_cast<size_t>(m) * x_stride + i);
+                        const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
+                        float2 a0 = __bfloat1622float2(x2[0]);
+                        float2 a1 = __bfloat1622float2(x2[1]);
+                        float2 a2 = __bfloat1622float2(x2[2]);
+                        float2 a3 = __bfloat1622float2(x2[3]);
+                        float s = acc[m];
+                        s = fmaf(a0.x, wa.x, s); s = fmaf(a0.y, wa.y, s);
+                        s = fmaf(a1.x, wa.z, s); s = fmaf(a1.y, wa.w, s);
+                        s = fmaf(a2.x, wb.x, s); s = fmaf(a2.y, wb.y, s);
+                        s = fmaf(a3.x, wb.z, s); s = fmaf(a3.y, wb.w, s);
+                        acc[m] = s;
+                    }
+                }
+                wa = wa_n;
+                wb = wb_n;
+            }
+        }
         #pragma unroll
         for (int m = 0; m < M_TILE; ++m) {
             if (m < M) {
-                const uint4* xm8 = reinterpret_cast<const uint4*>(x + static_cast<size_t>(m) * K);
-                uint4 xv = __ldg(xm8 + i);
-                const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
-                float2 a0 = __bfloat1622float2(x2[0]);
-                float2 a1 = __bfloat1622float2(x2[1]);
-                float2 a2 = __bfloat1622float2(x2[2]);
-                float2 a3 = __bfloat1622float2(x2[3]);
-                float s = acc[m];
-                s = fmaf(a0.x, wa.x, s); s = fmaf(a0.y, wa.y, s);
-                s = fmaf(a1.x, wa.z, s); s = fmaf(a1.y, wa.w, s);
-                s = fmaf(a2.x, wb.x, s); s = fmaf(a2.y, wb.y, s);
-                s = fmaf(a3.x, wb.z, s); s = fmaf(a3.y, wb.w, s);
-                acc[m] = s;
+                float v = warp_sum(acc[m]);
+                if (lane == 0) partial[(static_cast<size_t>(m) * N + row_n) * SPLIT_K + ks] = v;
             }
         }
     }
-    #pragma unroll
-    for (int m = 0; m < M_TILE; ++m) {
-        if (m < M) {
-            float v = warp_sum(acc[m]);
-            if (lane == 0) {
-                partial[(static_cast<size_t>(m) * N + row_n) * kGemvSplitK + ks] = v;
-            }
-        }
-    }
+    pdl_trigger_next();
 }
 
 // Generic FP16 weight linear kernel (FP32 accumulation; satisfies MTP Confidence Head BF16/F16 contract).
@@ -680,6 +705,28 @@ __global__ void fp16_linear_kernel(
     if (lane == 0) gemm_store_idx(y, static_cast<size_t>(row_m) * N + row_n, sum, accumulate);
 }
 
+template <typename OutT, typename LaunchSplitKFn>
+void run_dynamic_splitk(
+    int M, int N, float* partial, OutT* y, bool accumulate, cudaStream_t stream, LaunchSplitKFn&& launch_fn) {
+    auto run_for_sk = [&](auto sk_tag) {
+        constexpr int SK = decltype(sk_tag)::value;
+        if (M == 1) launch_fn(std::integral_constant<int, 1>{}, sk_tag);
+        else if (M == 2) launch_fn(std::integral_constant<int, 2>{}, sk_tag);
+        else if (M == 3) launch_fn(std::integral_constant<int, 3>{}, sk_tag);
+        else if (M == 4) launch_fn(std::integral_constant<int, 4>{}, sk_tag);
+        else if (M == 5) launch_fn(std::integral_constant<int, 5>{}, sk_tag);
+        else if (M == 6) launch_fn(std::integral_constant<int, 6>{}, sk_tag);
+        else if (M == 7) launch_fn(std::integral_constant<int, 7>{}, sk_tag);
+        else launch_fn(std::integral_constant<int, 8>{}, sk_tag);
+        const int tot = M * N;
+        launch_pdl(gemv_splitk_reduce_kernel<OutT, SK>, dim3((tot + 255) / 256), dim3(256), 0, stream,
+                   partial, y, tot, accumulate);
+    };
+    if (N <= 64) run_for_sk(std::integral_constant<int, 16>{});
+    else if (N <= 384) run_for_sk(std::integral_constant<int, 8>{});
+    else run_for_sk(std::integral_constant<int, 4>{});
+}
+
 template <typename OutT>
 void dispatch_bf16_linear(
     const __nv_bfloat16* x, const MappedTensor& weight, OutT* y,
@@ -687,24 +734,11 @@ void dispatch_bf16_linear(
     const auto* w_bf16 = static_cast<const __nv_bfloat16*>(weight.data);
     if (aligned16 && M >= 1 && M <= kGemvSplitKMaxM && N <= kGemvSplitKMaxN && K >= 2048 && (K % 8 == 0)) {
         if (float* partial = g_gemv_splitk_scratch.get(stream)) {
-            auto run_sk = [&](auto m_tag) {
+            run_dynamic_splitk<OutT>(M, N, partial, y, accumulate, stream, [&](auto m_tag, auto sk_tag) {
                 constexpr int MT = decltype(m_tag)::value;
-                dim3 grid((N + 3) / 4, kGemvSplitK);
-                bf16_batched_gemv_splitk_kernel<MT><<<grid, 128, 0, stream>>>(x, w_bf16, partial, M, N, K);
-                SPARK_KERNEL_CHECK();
-            };
-            if (M == 1) run_sk(std::integral_constant<int, 1>{});
-            else if (M == 2) run_sk(std::integral_constant<int, 2>{});
-            else if (M == 3) run_sk(std::integral_constant<int, 3>{});
-            else if (M == 4) run_sk(std::integral_constant<int, 4>{});
-            else if (M == 5) run_sk(std::integral_constant<int, 5>{});
-            else if (M == 6) run_sk(std::integral_constant<int, 6>{});
-            else if (M == 7) run_sk(std::integral_constant<int, 7>{});
-            else run_sk(std::integral_constant<int, 8>{});
-            int tot = M * N;
-            gemv_splitk_reduce_kernel<OutT, kGemvSplitK><<<(tot + 255) / 256, 256, 0, stream>>>(
-                partial, y, tot, accumulate);
-            SPARK_KERNEL_CHECK();
+                constexpr int SK = decltype(sk_tag)::value;
+                launch_pdl(bf16_batched_gemv_splitk_kernel<MT, SK>, dim3((N + 3) / 4, SK), dim3(128), 0, stream, x, w_bf16, partial, M, N, K);
+            });
             return;
         }
     }
@@ -758,23 +792,11 @@ void dispatch_fp32_linear(
     if constexpr (std::is_same_v<OutT, float>) {
         if (aligned16 && M >= 1 && M <= kGemvSplitKMaxM && N <= kGemvSplitKMaxN && K >= 2048 && (K % 8 == 0)) {
             if (float* partial = g_gemv_splitk_scratch.get(stream)) {
-                auto run_sk = [&](auto m_tag) {
+                run_dynamic_splitk<OutT>(M, N, partial, y, accumulate, stream, [&](auto m_tag, auto sk_tag) {
                     constexpr int MT = decltype(m_tag)::value;
-                    dim3 grid((N + 3) / 4, kGemvSplitK);
-                    fp32_batched_gemv_splitk_kernel<MT><<<grid, 128, 0, stream>>>(x, w_f32, partial, M, N, K);
-                    SPARK_KERNEL_CHECK();
-                };
-                if (M == 1) run_sk(std::integral_constant<int, 1>{});
-                else if (M == 2) run_sk(std::integral_constant<int, 2>{});
-                else if (M == 3) run_sk(std::integral_constant<int, 3>{});
-                else if (M == 4) run_sk(std::integral_constant<int, 4>{});
-                else if (M == 5) run_sk(std::integral_constant<int, 5>{});
-                else if (M == 6) run_sk(std::integral_constant<int, 6>{});
-                else run_sk(std::integral_constant<int, 8>{});
-                int tot = M * N;
-                gemv_splitk_reduce_kernel<OutT, kGemvSplitK><<<(tot + 255) / 256, 256, 0, stream>>>(
-                    partial, y, tot, accumulate);
-                SPARK_KERNEL_CHECK();
+                    constexpr int SK = decltype(sk_tag)::value;
+                    launch_pdl(fp32_batched_gemv_splitk_kernel<MT, SK>, dim3((N + 3) / 4, SK), dim3(128), 0, stream, x, w_f32, partial, M, N, K);
+                });
                 return;
             }
         }
@@ -799,26 +821,13 @@ void dispatch_mxfp8_linear(
     int M, int N, int K, bool aligned16, bool accumulate, cudaStream_t stream) {
     const auto* wd = static_cast<const uint8_t*>(weight.data);
     const auto* ws = static_cast<const uint8_t*>(weight.scale);
-    if (aligned16 && M >= 2 && M <= kGemvSplitKMaxM && N <= kGemvSplitKMaxN && K >= 2048 && (K % 16 == 0)) {
+    if (aligned16 && M >= 1 && M <= kGemvSplitKMaxM && N <= kGemvSplitKMaxN && K >= 2048 && (K % 16 == 0)) {
         if (float* partial = g_gemv_splitk_scratch.get(stream)) {
-            auto run_sk = [&](auto m_tag) {
+            run_dynamic_splitk<OutT>(M, N, partial, y, accumulate, stream, [&](auto m_tag, auto sk_tag) {
                 constexpr int MT = decltype(m_tag)::value;
-                dim3 grid((N + 3) / 4, kGemvSplitK);
-                mxfp8_batched_gemv_splitk_kernel<MT><<<grid, 128, 0, stream>>>(x, wd, ws, partial, M, N, K);
-                SPARK_KERNEL_CHECK();
-            };
-            if (M == 1) run_sk(std::integral_constant<int, 1>{});
-            else if (M == 2) run_sk(std::integral_constant<int, 2>{});
-            else if (M == 3) run_sk(std::integral_constant<int, 3>{});
-            else if (M == 4) run_sk(std::integral_constant<int, 4>{});
-            else if (M == 5) run_sk(std::integral_constant<int, 5>{});
-            else if (M == 6) run_sk(std::integral_constant<int, 6>{});
-            else if (M == 7) run_sk(std::integral_constant<int, 7>{});
-            else run_sk(std::integral_constant<int, 8>{});
-            int tot = M * N;
-            gemv_splitk_reduce_kernel<OutT, kGemvSplitK><<<(tot + 255) / 256, 256, 0, stream>>>(
-                partial, y, tot, accumulate);
-            SPARK_KERNEL_CHECK();
+                constexpr int SK = decltype(sk_tag)::value;
+                launch_pdl(mxfp8_batched_gemv_splitk_kernel<MT, SK>, dim3((N + 3) / 4, SK), dim3(128), 0, stream, x, wd, ws, partial, M, N, K);
+            });
             return;
         }
     }
@@ -917,7 +926,7 @@ static void dispatch_linear_impl(
             }
             const auto* wp = static_cast<const uint8_t*>(weight.data);
             const auto* ws = static_cast<const uint8_t*>(weight.scale);
-            if (M >= 4) {
+            if (M > 8) {
                 if constexpr (std::is_same_v<OutT, float>) {
                     detail::launch_tc_batched_gemm_f32(x, wp, ws, y, M, N, K, 2, accumulate, stream);
                 } else {

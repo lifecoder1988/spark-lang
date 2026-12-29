@@ -135,11 +135,14 @@ public:
     // All active sequences share one batched forward pass (embed, Engram, mHC, QKV/WO, MoE, RDMA, LM head);
     // CSA2 KV cache update & sparse attention execute per slot. Supports both plain and DSpark modes,
     // real-time per-slot token streaming (`on_slot_token(req_idx, tok)`), and lockstep cancellation.
-    std::vector<BatchResult> generate_batch(const std::vector<BatchRequest>& requests,
-                                            int max_batch = 4,
-                                            BatchStats* batch_stats = nullptr,
-                                            const std::function<void(int, int32_t)>& on_slot_token = nullptr,
-                                            const std::function<bool(int)>& should_stop_slot = nullptr);
+    std::vector<BatchResult> generate_batch(
+        const std::vector<BatchRequest>& requests,
+        int max_batch = 4,
+        BatchStats* batch_stats = nullptr,
+        const std::function<void(int, int32_t)>& on_slot_token = nullptr,
+        const std::function<bool(int)>& should_stop_slot = nullptr,
+        const std::function<void(int, const BatchResult&)>& on_slot_done = nullptr,
+        const std::function<int(int, std::vector<BatchRequest>&)>& poll_admit = nullptr);
 
     bool has_dspark() const { return has_dspark_; }
     bool has_vision() const { return vision_encoder_ && vision_encoder_->is_available(); }
@@ -161,6 +164,13 @@ private:
         int comp_len = 0;
         std::vector<float> comp_kv_state;
         std::vector<float> comp_score_state;
+    };
+
+    struct EngramPrefetchResult {
+        bool is_mxfp8 = false;
+        std::vector<uint16_t> bf16;
+        std::vector<uint8_t> fp8;
+        std::vector<uint8_t> sc;
     };
 
     struct SeqKVState {
@@ -244,91 +254,50 @@ private:
                                 int start_pos,
                                 int n_local_heads,
                                 int row_off = 0);
-    void run_attention_kv_batch(int layer_id,
-                                const __nv_bfloat16* x_norm,
-                                const __nv_bfloat16* qr_norm,
-                                const __nv_bfloat16* q,
-                                const __nv_bfloat16* kv_norm,
-                                const int32_t* pos_dev,
-                                __nv_bfloat16* attn_o,
-                                int total_tokens,
-                                int n_local_heads,
-                                const std::vector<BatchSlice>& slices,
-                                const std::vector<int>& offsets);
+    void run_attention_kv_batch(int layer_id, const __nv_bfloat16* x_norm, const __nv_bfloat16* qr_norm,
+                                const __nv_bfloat16* q, const __nv_bfloat16* kv_norm, const int32_t* pos_dev,
+                                __nv_bfloat16* attn_o, int total_tokens, int n_local_heads,
+                                const std::vector<BatchSlice>& slices, const std::vector<int>& offsets);
     uint8_t* alloc_batch_host_staging(size_t bytes);
-    std::vector<float> forward_batch_tokens(const std::vector<BatchSlice>& slices,
-                                            bool all_logits,
-                                            bool capture_main_hidden_dev,
-                                            std::vector<int32_t>* out_greedy_ids,
-                                            int gpu_topk = 0,
-                                            std::vector<kernels::TopKPair>* out_topk_pairs = nullptr);
+    std::vector<float> forward_batch_tokens(const std::vector<BatchSlice>& slices, bool all_logits,
+                                            bool capture_main_hidden_dev, std::vector<int32_t>* out_greedy_ids,
+                                            int gpu_topk = 0, std::vector<kernels::TopKPair>* out_topk_pairs = nullptr,
+                                            const std::vector<int>* logit_rows = nullptr);
 
-    int window_ring_cap() const {
-        return cfg_.sliding_window + std::max(cfg_.sliding_window, 32);
-    }
+    int window_ring_cap() const { return cfg_.sliding_window + std::max(cfg_.sliding_window, 32); }
     void init_buffers();
     void invalidate_decode_graphs();
     void destroy_decode_graphs();
-    RadixKVSnapshot capture_kv_snapshot(int prefix_len,
-                                        const std::vector<uint16_t>* last_main_hidden = nullptr,
-                                        bool capture_mtp_kv = false);
+    RadixKVSnapshot capture_kv_snapshot(int prefix_len, const std::vector<uint16_t>* last_main_hidden = nullptr,
+                                        bool capture_mtp_kv = false, const RadixKVSnapshot* base_snap = nullptr);
     void restore_kv_snapshot(const RadixKVSnapshot& snap, const std::vector<int32_t>& prefix_tokens);
     std::vector<CompressorCheckpoint> save_compressor_checkpoints() const;
     void rollback_compressor_after_verify(const std::vector<CompressorCheckpoint>& saved,
-                                          int verify_start_pos,
-                                          int accepted_tokens);
+                                          int verify_start_pos, int accepted_tokens);
 
     // Forward pass returning logits for all `seqlen` positions if all_logits=true, else last token only.
     // When capture_main_hidden_dev=true, stores hc-mean target layer activations directly in main_hidden_dev_ (GPU).
     // When out_greedy_ids!=nullptr, computes exact distributed GPU argmax (8 B/row RDMA) and returns empty logits.
-    std::vector<float> forward_internal(const std::vector<int32_t>& tokens,
-                                        int start_pos,
-                                        bool all_logits,
-                                        bool capture_main_hidden_dev = false,
-                                        std::vector<int32_t>* out_greedy_ids = nullptr,
-                                        const std::vector<ImageInput>* images = nullptr,
-                                        int gpu_topk = 0,
-                                        std::vector<kernels::TopKPair>* out_topk_pairs = nullptr);
-    void run_layer(int layer_id,
-                   __nv_bfloat16* h_stream,
-                   float* pre_mix,
-                   int seqlen,
-                   int start_pos,
+    std::vector<float> forward_internal(const std::vector<int32_t>& tokens, int start_pos, bool all_logits,
+                                        bool capture_main_hidden_dev = false, std::vector<int32_t>* out_greedy_ids = nullptr,
+                                        const std::vector<ImageInput>* images = nullptr, int gpu_topk = 0,
+                                        std::vector<kernels::TopKPair>* out_topk_pairs = nullptr,
+                                        bool compute_logits = true);
+    void run_layer(int layer_id, __nv_bfloat16* h_stream, float* pre_mix, int seqlen, int start_pos,
                    const std::vector<int32_t>& token_history,
-                   std::vector<std::future<std::vector<uint16_t>>>* engram_prefetch = nullptr,
-                   const uint8_t* image_mask_dev = nullptr,
-                   __nv_bfloat16* shared_x_norm_buf = nullptr,
-                   bool* inout_x_norm_ready = nullptr,
-                   size_t scratch_base_mark = 0,
-                   int row_off = 0);
-    void run_attention(int layer_id,
-                       const __nv_bfloat16* x_norm,
-                       __nv_bfloat16* attn_out,
-                       int seqlen,
-                       int start_pos,
-                       bool precomputed_qkv = false,
-                       float* out_tp_partial_f32 = nullptr,
-                       bool use_seg_post_graph = false,
-                       __nv_bfloat16* out_tp_partial_bf16 = nullptr,
-                       int row_off = 0,
-                       __nv_bfloat16* overlap_wo_mid_out = nullptr);
-    void run_moe(int layer_id,
-                 const __nv_bfloat16* x_norm,
-                 __nv_bfloat16* moe_out,
-                 int seqlen,
-                 bool is_mtp = false,
-                 int mtp_stage = 0,
-                 const uint8_t* image_mask_dev = nullptr,
-                 std::vector<Communicator::AsyncCommHandle>* out_async_ar = nullptr,
-                 int async_strip_rows = 0);
-    void run_decode_ffn_block(int layer_id,
-                              __nv_bfloat16* h_stream,
-                              float* pre_mix,
-                              const __nv_bfloat16* h_next,
-                              const float* attn_pre);
-    void run_dspark_prefill_seed_dev(const __nv_bfloat16* mh_dev,
-                                     int start_pos,
-                                     int seqlen);
+                   std::vector<std::future<EngramPrefetchResult>>* engram_prefetch = nullptr,
+                   const uint8_t* image_mask_dev = nullptr, __nv_bfloat16* shared_x_norm_buf = nullptr,
+                   bool* inout_x_norm_ready = nullptr, size_t scratch_base_mark = 0, int row_off = 0);
+    void run_attention(int layer_id, const __nv_bfloat16* x_norm, __nv_bfloat16* attn_out, int seqlen, int start_pos,
+                       bool precomputed_qkv = false, float* out_tp_partial_f32 = nullptr,
+                       bool use_seg_post_graph = false, __nv_bfloat16* out_tp_partial_bf16 = nullptr,
+                       int row_off = 0, __nv_bfloat16* overlap_wo_mid_out = nullptr);
+    void run_moe(int layer_id, const __nv_bfloat16* x_norm, __nv_bfloat16* moe_out, int seqlen,
+                 bool is_mtp = false, int mtp_stage = 0, const uint8_t* image_mask_dev = nullptr,
+                 std::vector<Communicator::AsyncCommHandle>* out_async_ar = nullptr, int async_strip_rows = 0);
+    void run_decode_ffn_block(int layer_id, __nv_bfloat16* h_stream, float* pre_mix,
+                              const __nv_bfloat16* h_next, const float* attn_pre);
+    void run_dspark_prefill_seed_dev(const __nv_bfloat16* mh_dev, int start_pos, int seqlen);
     void run_dspark_prefill_seed_batch_dev(const std::vector<SeedSlotReq>& reqs);
     std::vector<int32_t> run_dspark_draft_dev(int32_t last_tok,
                                               const __nv_bfloat16* mh_last_dev,
@@ -370,7 +339,24 @@ private:
     struct TreeSpecPlanDeleter {
         void operator()(TreeSpecPlan* p) const noexcept;
     };
+    struct SuperGraphCache;
+    struct SuperGraphCacheDeleter {
+        void operator()(SuperGraphCache* p) const noexcept;
+    };
 
+    void init_super_graphs_and_replicated_mk_emb();
+    void invalidate_super_graphs();
+    void destroy_super_graphs();
+    int try_run_decode_super_graph_span(int l_start, int seqlen, int start_pos,
+                                        bool capture_main, int n_targets);
+    void emit_super_graph_layer(int l, int l_start, int l_end, int seqlen, int win, int win_cap,
+                                int comp_topk, int comp_cap, int comp_mode,
+                                const uint8_t* comp_fp4_ptr, const uint8_t* comp_sc_ptr,
+                                bool capture_main, int n_targets);
+    bool run_or_capture_dspark_whole_graph(const void* kv0_ptr, const void* logits_ptr,
+                                           const std::function<void()>& body);
+    void update_dspark_timing_ema(int verify_m, double elapsed_ms) noexcept;
+    void get_dspark_optimal_stop_params(float& out_base_ms, float& out_slope_ms) const noexcept;
     void invalidate_dspark_attn_graphs();
     std::future<void> submit_engram_task(std::function<void()> fn);
     void stop_engram_worker();
@@ -463,30 +449,42 @@ private:
     int batch_prepare_flat_inputs(const std::vector<BatchSlice>& slices, std::vector<int>& offsets,
                                   std::vector<int32_t>& flat_toks, std::vector<int32_t>& flat_pos);
     std::future<void> batch_start_engram_prefetch(const std::vector<BatchSlice>& slices, int total_tokens,
-                                                  std::vector<std::future<std::vector<uint16_t>>>& engram_prefetch);
+                                                  std::vector<std::future<EngramPrefetchResult>>& engram_prefetch);
     void batch_inject_engram_layer(int layer_id, int total_tokens, __nv_bfloat16* h_stream,
-                                   std::vector<std::future<std::vector<uint16_t>>>& engram_prefetch);
+                                   std::vector<std::future<EngramPrefetchResult>>& engram_prefetch);
     void batch_run_eager_layer(int layer_id, int total_tokens, __nv_bfloat16* h_stream, float* pre_mix,
                                const std::vector<BatchSlice>& slices, const std::vector<int>& offsets);
     std::vector<float> batch_run_lm_head(int total_tokens, int v_start, bool all_logits,
                                          const __nv_bfloat16* h_stream, const float* pre_mix,
                                          std::vector<int32_t>* out_greedy_ids,
                                          int gpu_topk = 0,
-                                         std::vector<kernels::TopKPair>* out_topk_pairs = nullptr);
+                                         std::vector<kernels::TopKPair>* out_topk_pairs = nullptr,
+                                         const std::vector<int>* logit_rows = nullptr);
+    int batch_match_and_restore_radix(const BatchRequest& req, BatchActiveSlot& slot, bool slot_use_radix);
     bool batch_prefill_admitted_slot(const BatchRequest& req, BatchActiveSlot& slot, bool slot_use_radix,
                                      const std::function<bool(int)>& should_stop_slot,
                                      std::vector<float>& logits, std::vector<int32_t>& greedy_ids,
-                                     std::vector<kernels::TopKPair>& topk_pairs,
-                                     bool& prefill_cancelled);
+                                     std::vector<kernels::TopKPair>& topk_pairs, bool& prefill_cancelled);
     void batch_commit_prompt_radix(const BatchRequest& req, BatchActiveSlot& slot);
     void batch_admit_waiting_requests(const std::vector<BatchRequest>& requests,
                                       const std::function<void(int, int32_t)>& on_slot_token,
                                       const std::function<bool(int)>& should_stop_slot, BatchSchedulerCtx& ctx);
     void batch_draft_active_slots(BatchSchedulerCtx& ctx, bool& any_spec, bool& all_greedy);
-    void batch_forward_and_sample_step(const std::function<bool(int)>& should_stop_slot, bool any_spec, bool all_greedy,
+    void batch_build_step_slices(const std::vector<BatchRequest>& requests, BatchSchedulerCtx& ctx,
+                                 std::vector<BatchSlice>& slices, std::vector<int>& logit_rows,
+                                 bool& has_prefill_slice);
+    void batch_forward_and_sample_step(const std::vector<BatchRequest>& requests,
+                                       const std::function<bool(int)>& should_stop_slot, bool any_spec, bool all_greedy,
                                        BatchSchedulerCtx& ctx, std::vector<uint8_t>& slot_cancelled,
                                        std::vector<int32_t>& greedy_ids, std::vector<int32_t>& batch_picked);
-    void batch_verify_and_advance_slots(const std::function<void(int, int32_t)>& on_slot_token,
+    void batch_advance_prefill_slot(const std::vector<BatchRequest>& requests, BatchActiveSlot& a, bool cancelled,
+                                    bool all_greedy, const std::vector<int32_t>& greedy_ids,
+                                    const std::vector<int32_t>& batch_picked,
+                                    const std::function<void(int, int32_t)>& on_slot_token,
+                                    const std::function<bool(int)>& should_stop_slot, BatchSchedulerCtx& ctx,
+                                    std::vector<BatchActiveSlot>& next_active, std::vector<SeedSlotReq>& seed_reqs);
+    void batch_verify_and_advance_slots(const std::vector<BatchRequest>& requests,
+                                        const std::function<void(int, int32_t)>& on_slot_token,
                                         const std::function<bool(int)>& should_stop_slot, bool all_greedy,
                                         const std::vector<uint8_t>& slot_cancelled, const std::vector<int32_t>& greedy_ids,
                                         const std::vector<int32_t>& batch_picked, BatchSchedulerCtx& ctx);
@@ -495,7 +493,7 @@ private:
                                     const std::vector<ImageInput>* images,
                                     std::vector<uint8_t>& chunk_img_mask, bool& has_chunk_images);
     std::future<void> start_single_engram_prefetch(int start_pos, int seqlen,
-                                                   std::vector<std::future<std::vector<uint16_t>>>& engram_prefetch);
+                                                   std::vector<std::future<EngramPrefetchResult>>& engram_prefetch);
     const uint8_t* embed_and_splice_vision(const std::vector<int32_t>& tokens, int start_pos, bool has_chunk_images,
                                            const std::vector<ImageInput>* images,
                                            const std::vector<uint8_t>& chunk_img_mask, int& out_v_start);
@@ -512,9 +510,14 @@ private:
                                      bool& overlap_shared, bool& overlap_shared_w2);
     void launch_seg_ffn_routed_and_shared_tail(int layer_id, int seqlen,
                                                bool overlap_shared, bool overlap_shared_w2);
+    EngramPrefetchResult fetch_layer_engram_rows(int eng_idx, int seqlen, int start_pos,
+                                                 const std::vector<int32_t>& token_history,
+                                                 std::vector<std::future<EngramPrefetchResult>>* engram_prefetch,
+                                                 bool wkv_sharded, int ncols, int col_start, int local_cols,
+                                                 const MappedTensor& wkv_t, int out_dim, int in_dim);
     void run_layer_engram(int layer_id, int seqlen, int start_pos, __nv_bfloat16* h_stream,
                           const std::vector<int32_t>& token_history,
-                          std::vector<std::future<std::vector<uint16_t>>>* engram_prefetch,
+                          std::vector<std::future<EngramPrefetchResult>>* engram_prefetch,
                           const uint8_t* image_mask_dev, bool restore_to_mark, size_t scratch_base_mark);
     void run_attn_mhc_ffn_transition(int layer_id, int seqlen, const __nv_bfloat16* overlap_wo_mid,
                                      __nv_bfloat16* sub_out, const __nv_bfloat16* h_stream,
@@ -696,12 +699,23 @@ private:
     GpuBuffer dspark_idxs_win_;
     GpuBuffer dspark_kv_cat_;
     GpuBuffer dspark_mk_e_;
+    GpuBuffer dspark_mk_emb_full_;
     kernels::DSparkStepOut* dspark_step_host_ = nullptr;
     kernels::DSparkStepOut* dspark_step_dev_ = nullptr;
     uint64_t dspark_step_seq_ = 0;
     kernels::ArgmaxDoorbellOut* argmax_doorbell_host_ = nullptr;
     kernels::ArgmaxDoorbellOut* argmax_doorbell_dev_ = nullptr;
     uint64_t argmax_doorbell_seq_ = 0;
+    kernels::TopKPair* topk_doorbell_pairs_host_ = nullptr;
+    kernels::TopKPair* topk_doorbell_pairs_dev_ = nullptr;
+    uint64_t* topk_doorbell_seq_host_ = nullptr;
+    uint64_t* topk_doorbell_seq_dev_ = nullptr;
+    uint64_t topk_doorbell_seq_ = 0;
+    std::unique_ptr<SuperGraphCache, SuperGraphCacheDeleter> super_graphs_;
+    float dspark_ema_base_ms_ = 0.0f;
+    float dspark_ema_slope_ms_ = 0.0f;
+    bool dspark_ema_has_base_ = false;
+    bool dspark_ema_has_slope_ = false;
 
     int active_kv_source_layer_ = -1;
     const uint8_t* active_qr_fp8_ = nullptr;

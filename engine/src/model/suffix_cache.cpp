@@ -8,6 +8,61 @@ namespace {
 
 constexpr int kMaxHistoryScanTokens = 65536;
 constexpr int kMaxCandidateEvaluations = 96;
+constexpr size_t kHistIndexBuckets = 16384;
+
+inline uint32_t hash_trigram_u32(int32_t t0, int32_t t1, int32_t t2) noexcept {
+    uint64_t h = static_cast<uint64_t>(static_cast<uint32_t>(t0)) * 0x9E3779B185EBCA87ULL;
+    h ^= static_cast<uint64_t>(static_cast<uint32_t>(t1)) * 0xC2B2AE3D27D4EB4FULL;
+    h ^= static_cast<uint64_t>(static_cast<uint32_t>(t2)) * 0x165667B19E3779F9ULL;
+    h ^= (h >> 31);
+    return static_cast<uint32_t>(h) & static_cast<uint32_t>(kHistIndexBuckets - 1);
+}
+
+inline uint64_t sample_hist_fingerprint(const int32_t* hist, int len) noexcept {
+    uint64_t fp = static_cast<uint64_t>(len) * 0x9E3779B185EBCA87ULL;
+    if (len <= 0) return fp;
+    for (int k = 0; k < 8; ++k) {
+        const int idx = (len > 1) ? ((len - 1) * k) / 7 : 0;
+        fp ^= static_cast<uint64_t>(static_cast<uint32_t>(hist[idx])) + 0x9E3779B97F4A7C15ULL + (fp << 6) + (fp >> 2);
+    }
+    return fp;
+}
+
+// Thread-local O(1) incremental trigram index for active request history (replaces O(64K) reverse linear scan).
+struct ThreadLocalHistoryIndex {
+    std::vector<int32_t> head;
+    std::vector<int32_t> prev;
+    const int32_t* ptr = nullptr;
+    int indexed_upto = 0;  // exclusive upper bound of indexed positions j in [2, indexed_upto)
+    uint64_t fp_at_indexed = 0;
+
+    void sync_to(const int32_t* hist, int cur_pos) {
+        const int target_upto = std::max(2, cur_pos - 1);  // valid j <= cur_pos - 2
+        if (head.empty()) head.assign(kHistIndexBuckets, -1);
+        const bool can_inc = (hist == ptr && indexed_upto >= 2 && target_upto >= indexed_upto &&
+                              sample_hist_fingerprint(hist, indexed_upto) == fp_at_indexed);
+        if (!can_inc) {
+            std::fill(head.begin(), head.end(), -1);
+            const int start_j = std::max(2, target_upto - kMaxHistoryScanTokens);
+            if (static_cast<int>(prev.size()) < target_upto) prev.resize(static_cast<size_t>(target_upto) + 256u);
+            for (int j = start_j; j < target_upto; ++j) {
+                const uint32_t b = hash_trigram_u32(hist[j - 2], hist[j - 1], hist[j]);
+                prev[static_cast<size_t>(j)] = head[b];
+                head[b] = j;
+            }
+        } else if (target_upto > indexed_upto) {
+            if (static_cast<int>(prev.size()) < target_upto) prev.resize(static_cast<size_t>(target_upto) + 256u);
+            for (int j = indexed_upto; j < target_upto; ++j) {
+                const uint32_t b = hash_trigram_u32(hist[j - 2], hist[j - 1], hist[j]);
+                prev[static_cast<size_t>(j)] = head[b];
+                head[b] = j;
+            }
+        }
+        ptr = hist;
+        indexed_upto = target_upto;
+        fp_at_indexed = sample_hist_fingerprint(hist, target_upto);
+    }
+};
 
 inline int64_t score_candidate(int mlen, int cont_hits, int ctx_hits, int recency_bonus) noexcept {
     const int conf_permille = (ctx_hits > 0) ? ((cont_hits * 1000) / ctx_hits) : 0;
@@ -122,16 +177,34 @@ SuffixDraftMatch SuffixCorpusCache::match_history(const int32_t* hist,
     int n_hits = 0;
     int max_mlen = 0;
 
-    for (int j = cur_pos - 2; j >= min_j && n_hits < kMaxCandidateEvaluations; --j) {
-        if (hist[j] != next_tok || hist[j - 1] != p1 || hist[j - 2] != p2) continue;
-        if (j + 1 >= cur_pos || hist[j + 1] == eos_token_id) continue;
-        int mlen = 3;
-        while (mlen < kMaxOrder && (j - mlen) >= 0 && (cur_pos - mlen) >= 0 &&
-               hist[j - mlen] == hist[cur_pos - mlen]) {
-            ++mlen;
+    if (cur_pos <= 256) {
+        for (int j = cur_pos - 2; j >= min_j && n_hits < kMaxCandidateEvaluations; --j) {
+            if (hist[j] != next_tok || hist[j - 1] != p1 || hist[j - 2] != p2) continue;
+            if (j + 1 >= cur_pos || hist[j + 1] == eos_token_id) continue;
+            int mlen = 3;
+            while (mlen < kMaxOrder && (j - mlen) >= 0 && (cur_pos - mlen) >= 0 &&
+                   hist[j - mlen] == hist[cur_pos - mlen]) {
+                ++mlen;
+            }
+            hits[n_hits++] = Hit{j, mlen, hist[j + 1]};
+            if (mlen > max_mlen) max_mlen = mlen;
         }
-        hits[n_hits++] = Hit{j, mlen, hist[j + 1]};
-        if (mlen > max_mlen) max_mlen = mlen;
+    } else {
+        static thread_local ThreadLocalHistoryIndex hidx;
+        hidx.sync_to(hist, cur_pos);
+        const uint32_t b = hash_trigram_u32(p2, p1, next_tok);
+        for (int j = hidx.head[b]; j >= min_j && n_hits < kMaxCandidateEvaluations; j = hidx.prev[static_cast<size_t>(j)]) {
+            if (j > cur_pos - 2) continue;
+            if (hist[j] != next_tok || hist[j - 1] != p1 || hist[j - 2] != p2) continue;
+            if (j + 1 >= cur_pos || hist[j + 1] == eos_token_id) continue;
+            int mlen = 3;
+            while (mlen < kMaxOrder && (j - mlen) >= 0 && (cur_pos - mlen) >= 0 &&
+                   hist[j - mlen] == hist[cur_pos - mlen]) {
+                ++mlen;
+            }
+            hits[n_hits++] = Hit{j, mlen, hist[j + 1]};
+            if (mlen > max_mlen) max_mlen = mlen;
+        }
     }
     if (n_hits == 0) return out;
 
