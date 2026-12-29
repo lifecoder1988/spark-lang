@@ -541,7 +541,10 @@ const uint8_t* DeepSeekV41Model::embed_and_splice_vision(const std::vector<int32
         if (h_buf_.bytes() < need_h_bytes) h_buf_.allocate(need_h_bytes);
         if (pre_mix_buf_.bytes() < need_pre_bytes) pre_mix_buf_.allocate(need_pre_bytes);
     }
-    if (shared_topk_idxs_dev_.bytes() < need_topk_bytes) shared_topk_idxs_dev_.allocate(need_topk_bytes);
+    if (shared_topk_idxs_dev_.bytes() < need_topk_bytes) {
+        invalidate_decode_graphs();
+        shared_topk_idxs_dev_.allocate(need_topk_bytes);
+    }
 
     kernels::launch_broadcast_hc_init(emb_dev, h_buf_.as<__nv_bfloat16>(), pre_mix_buf_.as<float>(), seqlen, D, hc, stream_);
     if (profile_enabled_) {
@@ -658,7 +661,7 @@ std::vector<float> DeepSeekV41Model::forward_internal(const std::vector<int32_t>
     const int cap_start = seqlen - cap_rows;
     if (capture_main) {
         const size_t need_mh = static_cast<size_t>(cap_rows) * n_targets * D * sizeof(__nv_bfloat16);
-        if (main_hidden_dev_.bytes() < need_mh) main_hidden_dev_.allocate(need_mh);
+        if (main_hidden_dev_.bytes() < need_mh) { invalidate_decode_graphs(); main_hidden_dev_.allocate(need_mh); }
     }
 
     if (pos_dev_.bytes() < static_cast<size_t>(seqlen) * sizeof(int32_t)) {

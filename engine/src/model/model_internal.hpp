@@ -220,7 +220,7 @@ inline size_t index_k_row_bytes(const ModelConfig& cfg) noexcept {
                : static_cast<size_t>(cfg.index_head_dim) * sizeof(__nv_bfloat16);
 }
 
-inline void ensure_comp_kv_capacity(LayerKVCache& kc, const ModelConfig& cfg, int ratio, int rope_len,
+inline bool ensure_comp_kv_capacity(LayerKVCache& kc, const ModelConfig& cfg, int ratio, int rope_len,
                                     bool has_idx_wk, int base_g, int new_groups, cudaStream_t stream,
                                     const char* caller) {
     const int eff_ratio = std::max(1, ratio);
@@ -237,7 +237,7 @@ inline void ensure_comp_kv_capacity(LayerKVCache& kc, const ModelConfig& cfg, in
                                 kc.comp_kv_scale.requested_bytes() / sc_rb)
                      : 0;
     if (has_idx_wk && idx_rb > 0) cur = std::min(cur, kc.index_k.requested_bytes() / idx_rb);
-    if (need <= cur) return;
+    if (need <= cur) return false;
 
     const size_t target = std::min(static_cast<size_t>(max_slots),
                                    std::max(need, std::max<size_t>(1, cur) * 2u));
@@ -264,10 +264,12 @@ inline void ensure_comp_kv_capacity(LayerKVCache& kc, const ModelConfig& cfg, in
     kc.comp_kv_fp4 = std::move(new_fp4);
     kc.comp_kv_scale = std::move(new_sc);
     if (idx_rb > 0) kc.index_k = std::move(new_idx);
+    return true;
 }
 
-inline void shrink_oversized_kv_buffers(std::vector<LayerKVCache>& kv_caches, GpuBuffer& shared_cand_mask,
+inline bool shrink_oversized_kv_buffers(std::vector<LayerKVCache>& kv_caches, GpuBuffer& shared_cand_mask,
                                         const ModelConfig& cfg, int rope_len) {
+    bool shrunk = false;
     const int pad = std::max(32, cfg.dspark_block_size + 8);
     const size_t fp4_rb = static_cast<size_t>(cfg.head_dim / 2);
     for (int l : cfg.kv_source_layer_ids) {
@@ -280,9 +282,11 @@ inline void shrink_oversized_kv_buffers(std::vector<LayerKVCache>& kv_caches, Gp
             kc.comp_kv_fp4.allocate(static_cast<size_t>(init_slots) * fp4_rb);
             kc.comp_kv_scale.allocate(static_cast<size_t>(init_slots) * (cfg.head_dim / 16));
             kc.index_k.allocate(static_cast<size_t>(init_slots) * index_k_row_bytes(cfg));
+            shrunk = true;
         }
     }
     if (shared_cand_mask.requested_bytes() > (64ULL << 20)) shared_cand_mask.release();
+    return shrunk;
 }
 
 inline void project_indexer_qw(const ModelConfig& cfg, const MappedTensor& idx_wqb, const MappedTensor& idx_wp,

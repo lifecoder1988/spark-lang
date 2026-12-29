@@ -1278,6 +1278,38 @@ int test_pyramid_prefill_and_post_ttft_radix_parity() {
         model_ov.reset_kv_cache();
     }
 
+    // Regression guard: SuperGraph capture -> buffer reallocation (main_hidden_dev_ via generate_batch) -> SuperGraph replay
+    // must invalidate stale CUDA Graph pointers cleanly with zero illegal memory access.
+    {
+        DeepSeekV41Model model_sg(ws, comm);
+        std::vector<int32_t> short_p(24);
+        for (int i = 0; i < 24; ++i) short_p[static_cast<size_t>(i)] = (i * 11 + 5) % (c.vocab_size - 2) + 2;
+        GenerationParams gp_sg;
+        gp_sg.max_new_tokens = 12;
+        gp_sg.temperature = 0.0f;
+        gp_sg.enable_radix_cache = false;
+        gp_sg.enable_dspark = true;
+        gp_sg.dspark_conf_threshold = 0.0f;
+        gp_sg.dspark_adaptive = false;
+        auto out_sg_before = model_sg.generate(short_p, gp_sg, nullptr);
+
+        // Trigger main_hidden_dev_ growth inside generate_batch (total M > initial mh_cap_rows=64)
+        std::vector<int32_t> b_p1(80), b_p2(80);
+        for (int i = 0; i < 80; ++i) {
+            b_p1[static_cast<size_t>(i)] = (i * 7 + 3) % (c.vocab_size - 2) + 2;
+            b_p2[static_cast<size_t>(i)] = (i * 9 + 11) % (c.vocab_size - 2) + 2;
+        }
+        GenerationParams gp_b = gp_sg;
+        gp_b.max_new_tokens = 4;
+        (void)model_sg.generate_batch({BatchRequest{b_p1, gp_b}, BatchRequest{b_p2, gp_b}}, 2, nullptr);
+
+        auto out_sg_after = model_sg.generate(short_p, gp_sg, nullptr);
+        if (out_sg_after != out_sg_before) {
+            std::cerr << "FAIL: SuperGraph replay after main_hidden_dev_ reallocation diverged!\n";
+            return 1;
+        }
+    }
+
     std::cout << "[PASS] test_pyramid_prefill_and_post_ttft_radix_parity (7L Light-Cone Pyramid + cand_mask+row_off + sw_len_delta + Odd/Even Post-TTFT Radix = 0.000000 BIT_EXACT)\n";
     return 0;
 }

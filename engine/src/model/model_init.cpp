@@ -382,7 +382,7 @@ void DeepSeekV41Model::init_activation_and_scratch_buffers() {
     pos_dev_.allocate(static_cast<size_t>(max_chunk) * sizeof(int32_t));
     if (has_dspark_ && !cfg_.dspark_target_layer_ids.empty()) {
         const size_t mh_stride = cfg_.dspark_target_layer_ids.size() * static_cast<size_t>(cfg_.hidden_size);
-        const size_t mh_cap_rows = static_cast<size_t>(std::min(max_chunk, std::max(cfg_.sliding_window + 4, 64)));
+        const size_t mh_cap_rows = static_cast<size_t>(std::min(max_chunk, std::max(cfg_.sliding_window + 16, 64)));
         main_hidden_dev_.allocate(mh_cap_rows * mh_stride * sizeof(__nv_bfloat16));
         last_mh_dev_.allocate(mh_stride * sizeof(__nv_bfloat16));
     }
@@ -603,7 +603,9 @@ void DeepSeekV41Model::reset_kv_cache() {
     }
     for (auto& mkv : mtp_window_kv_) mkv.zero(stream_);
     SPARK_CUDA_CHECK(cudaStreamSynchronize(stream_));
-    detail::shrink_oversized_kv_buffers(kv_caches_, shared_cand_mask_dev_, cfg_, rope_len_);
+    if (detail::shrink_oversized_kv_buffers(kv_caches_, shared_cand_mask_dev_, cfg_, rope_len_)) {
+        invalidate_decode_graphs();
+    }
 }
 
 void DeepSeekV41Model::clear_radix_cache() {

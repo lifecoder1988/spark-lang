@@ -26,13 +26,19 @@ struct SuperGraphKey {
     uint8_t capture_main = 0;
     const void* kv0_ptr = nullptr;
     const void* comp_fp4_ptr = nullptr;
+    const void* comp_sc_ptr = nullptr;
     const void* h_ptr = nullptr;
+    const void* mh_ptr = nullptr;
+    const void* topk_ptr = nullptr;
+    const void* pos_ptr = nullptr;
 
     bool operator==(const SuperGraphKey& o) const noexcept {
         return l_start == o.l_start && l_end == o.l_end && seqlen == o.seqlen &&
                comp_topk == o.comp_topk && comp_mode == o.comp_mode &&
                active_src == o.active_src && capture_main == o.capture_main &&
-               kv0_ptr == o.kv0_ptr && comp_fp4_ptr == o.comp_fp4_ptr && h_ptr == o.h_ptr;
+               kv0_ptr == o.kv0_ptr && comp_fp4_ptr == o.comp_fp4_ptr &&
+               comp_sc_ptr == o.comp_sc_ptr && h_ptr == o.h_ptr &&
+               mh_ptr == o.mh_ptr && topk_ptr == o.topk_ptr && pos_ptr == o.pos_ptr;
     }
 };
 
@@ -47,7 +53,11 @@ struct SuperGraphKeyHash {
         h ^= static_cast<size_t>(k.capture_main) * 1543ULL + (h << 6) + (h >> 2);
         h ^= reinterpret_cast<uintptr_t>(k.kv0_ptr) + (h << 6) + (h >> 2);
         h ^= reinterpret_cast<uintptr_t>(k.comp_fp4_ptr) + (h << 6) + (h >> 2);
+        h ^= reinterpret_cast<uintptr_t>(k.comp_sc_ptr) + (h << 6) + (h >> 2);
         h ^= reinterpret_cast<uintptr_t>(k.h_ptr) + (h << 6) + (h >> 2);
+        h ^= reinterpret_cast<uintptr_t>(k.mh_ptr) + (h << 6) + (h >> 2);
+        h ^= reinterpret_cast<uintptr_t>(k.topk_ptr) + (h << 6) + (h >> 2);
+        h ^= reinterpret_cast<uintptr_t>(k.pos_ptr) + (h << 6) + (h >> 2);
         return h;
     }
 };
@@ -386,12 +396,16 @@ int DeepSeekV41Model::try_run_decode_super_graph_span(int l_start,
     if (span_len <= 0 || (comm_->world_size() == 1 && span_len < 2)) return 0;
 
     const size_t need_topk_b = static_cast<size_t>(seqlen) * std::max(1, win + comp_topk) * sizeof(int32_t);
-    if (shared_topk_idxs_dev_.bytes() < need_topk_b) shared_topk_idxs_dev_.allocate(need_topk_b);
+    if (shared_topk_idxs_dev_.bytes() < need_topk_b) {
+        invalidate_decode_graphs();
+        shared_topk_idxs_dev_.allocate(need_topk_b);
+    }
 
     SuperGraphKey key{
         l_start, l_end, seqlen, comp_topk, comp_mode, src_l,
         static_cast<uint8_t>(capture_main ? 1 : 0),
-        kv_caches_[0].window_kv.data(), comp_fp4_ptr, h_buf_.data()
+        kv_caches_[0].window_kv.data(), comp_fp4_ptr, comp_sc_ptr, h_buf_.data(),
+        capture_main ? main_hidden_dev_.data() : nullptr, shared_topk_idxs_dev_.data(), pos_dev_.data()
     };
     if (super_graphs_->spans.size() >= SuperGraphCache::kMaxSpanEntries &&
         super_graphs_->spans.find(key) == super_graphs_->spans.end()) {
@@ -603,8 +617,10 @@ void DeepSeekV41Model::restore_kv_snapshot(const RadixKVSnapshot& snap,
         }
         if (cfg_.is_kv_source(l) && src.comp_len > 0) {
             const bool has_idx = !src.index_k.empty() || (!src.comp_blocks.empty() && src.comp_blocks[0] && !src.comp_blocks[0]->index_k.empty());
-            detail::ensure_comp_kv_capacity(kc, cfg_, cfg_.compress_ratio(l), rope_len_,
-                                            has_idx, 0, src.comp_len, stream_, "restore_kv_snapshot");
+            if (detail::ensure_comp_kv_capacity(kc, cfg_, cfg_.compress_ratio(l), rope_len_,
+                                                has_idx, 0, src.comp_len, stream_, "restore_kv_snapshot")) {
+                invalidate_decode_graphs();
+            }
             if (!src.comp_blocks.empty()) {
                 size_t fp4_off = 0, sc_off = 0, idx_off = 0;
                 for (const auto& blk : src.comp_blocks) {

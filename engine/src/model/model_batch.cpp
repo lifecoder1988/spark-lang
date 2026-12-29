@@ -601,8 +601,10 @@ std::vector<BatchResult> DeepSeekV41Model::generate_batch(
     ctx.on_slot_done = on_slot_done;
     ctx.on_release_slot = [this](int slot_idx) {
         if (slot_idx >= 0 && slot_idx < static_cast<int>(batch_slots_.size())) {
-            detail::shrink_oversized_kv_buffers(batch_slots_[static_cast<size_t>(slot_idx)].kv_caches,
-                                                shared_cand_mask_dev_, cfg_, rope_len_);
+            if (detail::shrink_oversized_kv_buffers(batch_slots_[static_cast<size_t>(slot_idx)].kv_caches,
+                                                    shared_cand_mask_dev_, cfg_, rope_len_)) {
+                invalidate_decode_graphs();
+            }
         }
     };
     for (int s = max_batch - 1; s >= 0; --s) ctx.free_slots.push_back(s);

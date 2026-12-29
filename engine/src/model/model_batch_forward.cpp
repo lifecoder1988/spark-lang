@@ -505,7 +505,10 @@ std::vector<float> DeepSeekV41Model::forward_batch_tokens(const std::vector<Batc
     const int n_targets = static_cast<int>(cfg_.dspark_target_layer_ids.size());
     if (capture_main) {
         const size_t need_mh = static_cast<size_t>(M) * n_targets * D * sizeof(__nv_bfloat16);
-        if (main_hidden_dev_.bytes() < need_mh) main_hidden_dev_.allocate(need_mh);
+        if (main_hidden_dev_.bytes() < need_mh) {
+            invalidate_decode_graphs();
+            main_hidden_dev_.allocate(need_mh);
+        }
     }
 
     for (int l = 0; l < cfg_.num_hidden_layers; ++l) {

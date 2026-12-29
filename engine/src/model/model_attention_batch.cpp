@@ -143,9 +143,9 @@ void DeepSeekV41Model::attn_batch_scatter_comp_groups(
         auto& kc = batch_slots_[sl.slot_idx].kv_caches[layer_id];
         const int ng = (ratio == 1) ? len : (((sl.start_pos + len) / 2) - (sl.start_pos / 2));
         const int base_g = kc.comp_len;
-        if (ng > 0) {
-            detail::ensure_comp_kv_capacity(kc, cfg_, ratio, rope_len_, idx_wk != nullptr,
-                                            base_g, ng, stream_, "run_attention_kv_batch");
+        if (ng > 0 && detail::ensure_comp_kv_capacity(kc, cfg_, ratio, rope_len_, idx_wk != nullptr,
+                                                      base_g, ng, stream_, "run_attention_kv_batch")) {
+            invalidate_decode_graphs();
         }
         for (int g = 0; g < ng; ++g) {
             const int dst_g = base_g + g;

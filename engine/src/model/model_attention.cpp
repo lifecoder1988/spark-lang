@@ -219,8 +219,10 @@ void DeepSeekV41Model::attn_update_kv_source_compressor(int layer_id, const __nv
 
     const int base_g = kc.comp_len;
     const auto* idx_wk = weights_->find(pfx + "indexer.wk.weight");
-    detail::ensure_comp_kv_capacity(kc, cfg_, ratio, rope_len_, idx_wk != nullptr,
-                                    base_g, new_groups, stream_, "run_attention_kv_slice");
+    if (detail::ensure_comp_kv_capacity(kc, cfg_, ratio, rope_len_, idx_wk != nullptr,
+                                        base_g, new_groups, stream_, "run_attention_kv_slice")) {
+        invalidate_decode_graphs();
+    }
 
     auto* lat_norm = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(new_groups) * cfg_.head_dim);
     detail::launch_rmsnorm_tensor(comp_lat, weights_->get(pfx + "compressor.norm.weight"),
@@ -402,7 +404,10 @@ void DeepSeekV41Model::run_attention_kv_slice(int layer_id, const __nv_bfloat16*
     }
     const int total_topk = sw_topk + est_comp_topk;
     const size_t need_topk_b = static_cast<size_t>(row_off + seqlen) * std::max(1, total_topk) * sizeof(int32_t);
-    if (shared_topk_idxs_dev_.bytes() < need_topk_b) shared_topk_idxs_dev_.allocate(need_topk_b);
+    if (shared_topk_idxs_dev_.bytes() < need_topk_b) {
+        invalidate_decode_graphs();
+        shared_topk_idxs_dev_.allocate(need_topk_b);
+    }
     int32_t* topk_base = shared_topk_idxs_dev_.as<int32_t>() + static_cast<size_t>(row_off) * total_topk;
 
     const uint8_t *comp_fp4_ptr = nullptr, *comp_sc_ptr = nullptr;
