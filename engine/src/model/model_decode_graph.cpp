@@ -202,12 +202,15 @@ void DeepSeekV41Model::update_dspark_timing_ema(int verify_m, double elapsed_ms)
     if (comm_->rank() != 0 || !(elapsed_ms > 0.1 && elapsed_ms < 2000.0)) return;
     const float ms = static_cast<float>(elapsed_ms);
     if (verify_m <= 1) {
-        dspark_ema_base_ms_ = dspark_ema_has_base_ ? (0.85f * dspark_ema_base_ms_ + 0.15f * ms) : ms;
-        dspark_ema_has_base_ = true;
-    } else if (verify_m >= 2) {
+        if (!dspark_ema_has_base_ || ms < 80.0f) {
+            dspark_ema_base_ms_ = dspark_ema_has_base_ ? (0.85f * dspark_ema_base_ms_ + 0.15f * ms) : ms;
+            dspark_ema_has_base_ = true;
+        }
+    } else if (verify_m >= 2 && verify_m <= 6) {
         const bool is_tp_moe = (!layer_moe_part_.empty() && layer_moe_part_[0].is_tp);
         const float base_ref = dspark_ema_has_base_ ? dspark_ema_base_ms_ : (is_tp_moe ? 25.0f : 30.0f);
-        const float slope = std::clamp((ms - base_ref) / static_cast<float>(verify_m - 1), 1.5f, 10.0f);
+        const float max_slope = is_tp_moe ? 4.5f : 7.0f;
+        const float slope = std::clamp((ms - base_ref) / static_cast<float>(verify_m - 1), 1.5f, max_slope);
         dspark_ema_slope_ms_ = dspark_ema_has_slope_ ? (0.85f * dspark_ema_slope_ms_ + 0.15f * slope) : slope;
         dspark_ema_has_slope_ = true;
     }
@@ -215,9 +218,9 @@ void DeepSeekV41Model::update_dspark_timing_ema(int verify_m, double elapsed_ms)
 
 void DeepSeekV41Model::get_dspark_optimal_stop_params(float& out_base_ms, float& out_slope_ms) const noexcept {
     const bool is_tp_moe = (!layer_moe_part_.empty() && layer_moe_part_[0].is_tp);
-    out_base_ms = dspark_ema_has_base_ ? std::clamp(dspark_ema_base_ms_, 5.0f, 120.0f)
+    out_base_ms = dspark_ema_has_base_ ? std::clamp(dspark_ema_base_ms_, 10.0f, 120.0f)
                                        : (is_tp_moe ? 25.0f : 30.0f);
-    out_slope_ms = dspark_ema_has_slope_ ? std::clamp(dspark_ema_slope_ms_, 1.0f, 10.0f)
+    out_slope_ms = dspark_ema_has_slope_ ? std::clamp(dspark_ema_slope_ms_, 1.5f, is_tp_moe ? 4.5f : 7.0f)
                                          : (is_tp_moe ? 3.5f : 5.5f);
 }
 

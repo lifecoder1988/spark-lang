@@ -751,7 +751,7 @@ void DeepSeekV41Model::finalize_tree_2branch_commit(
         commit_tree_branch_b_kv(commit_acc, ctx.use_spec, ctx.mh_stride);
     } else {
         ctx.total_accepted += commit_acc;
-        if (branch_b_is_copy && commit_acc <= p) ctx.copy_cooldown = 1;
+        if (branch_b_is_copy && commit_acc <= p) ctx.copy_cooldown = 4;
         rollback_compressor_after_verify(comp_ckpts, ctx.cur_pos, 1 + commit_acc);
     }
 

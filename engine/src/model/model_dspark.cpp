@@ -500,8 +500,9 @@ std::vector<int32_t> DeepSeekV41Model::dspark_sample_markov_gpu(int32_t last_tok
                          : scratch_.alloc<__nv_bfloat16>(std::max(1, mr));
 
     const bool use_opt_stop = (conf_threshold < 0.0f) || RuntimeConfig::optimal_stop_fast();
-    float step_ms = 22.0f, dt_moe = 3.5f;
+    float step_ms = 25.0f, dt_moe = 3.5f;
     get_dspark_optimal_stop_params(step_ms, dt_moe);
+    step_ms += 8.0f;  // Include sunk DSpark 3-layer MTP draft + Markov + seed fixed cost per step.
     float p_cum = 1.0f;
     float exp_toks = 1.0f;
     const bool use_repl_mk = (dspark_mk_emb_full_.bytes() >= static_cast<size_t>(cfg_.vocab_size) * std::max(1, mr) * sizeof(__nv_bfloat16));
@@ -576,13 +577,15 @@ std::vector<int32_t> DeepSeekV41Model::dspark_sample_markov_gpu(int32_t last_tok
         if (out_conf) out_conf->push_back(conf_prob);
         if (use_opt_stop) {
             p_cum *= conf_prob;
+            // Concave marginal MoE cost: later draft tokens reuse hot experts already loaded by earlier tokens.
+            const float dt_i = dt_moe * std::max(0.50f, 1.0f - 0.12f * static_cast<float>(i));
             if (i == 0) {
-                if (conf_prob < 0.18f) break;  // Sunk-cost guard: draft forward already paid!
-            } else if (p_cum < (dt_moe * exp_toks / step_ms)) {
+                if (conf_prob < 0.12f) break;  // Sunk-cost guard: draft forward already paid!
+            } else if (p_cum < (dt_i * exp_toks / step_ms)) {
                 break;
             }
             exp_toks += p_cum;
-            step_ms += dt_moe;
+            step_ms += dt_i;
         } else if (conf_prob < conf_threshold) {
             break;
         }

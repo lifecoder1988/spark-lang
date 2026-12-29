@@ -437,7 +437,7 @@ void DeepSeekV41Model::generate_verify_and_commit_spec(
     }
     if (used_copy) {
         ctx.total_copy_accepted += accepted;
-        if (accepted == 0) ctx.copy_cooldown = 2;
+        if (accepted == 0) ctx.copy_cooldown = 4;
     } else {
         ctx.total_accepted += accepted;
     }
@@ -486,7 +486,7 @@ bool DeepSeekV41Model::generate_try_spec_step(const GenerationParams& params,
     if ((!ctx.use_spec && !ctx.use_copy_drafter) || rem_fit <= 0) return false;
 
     std::vector<int32_t> copy_drafts;
-    if ((ctx.use_copy_drafter || ctx.use_tree_dspark) && ctx.copy_cooldown == 0) {
+    if (ctx.use_copy_drafter && ctx.copy_cooldown == 0) {
         copy_drafts = try_copy_draft_suffix(ctx.cur_pos, ctx.next_tok, std::min(7, rem_fit));
     }
     if (ctx.copy_cooldown > 0) --ctx.copy_cooldown;
@@ -532,7 +532,7 @@ bool DeepSeekV41Model::generate_try_spec_step(const GenerationParams& params,
             if (prefix_matches) {
                 const int graft_cap = std::min({static_cast<int>(copy_drafts.size()), 7, rem_fit});
                 drafts.insert(drafts.end(), copy_drafts.begin() + drafts.size(), copy_drafts.begin() + graft_cap);
-            } else if (ctx.use_tree_dspark && copy_drafts.size() >= 4 &&
+            } else if (ctx.use_tree_dspark && copy_drafts.size() >= 6 &&
                        generate_verify_and_commit_tree_2branch(
                            drafts, copy_drafts, /*branch_b_is_copy=*/true, params, on_token,
                            should_stop, ctx, stop_decode_loop)) {
