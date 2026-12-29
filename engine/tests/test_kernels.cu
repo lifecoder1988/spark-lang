@@ -3348,6 +3348,50 @@ int test_prefill_ceiling_mxf4_and_bh24() {
         ASSERT_TRUE(max_diff < 8e-3f, "CSA2 Q-in-reg TC prefill mismatch at n_heads=" + std::to_string(nh) + ": " + std::to_string(max_diff));
     }
 
+    // 2b. Split-K BF16 Tensor Core CSA2 (M=1 and M=6, total_topk=640, nh in {16, 24, 32}) vs M=16 TC reference
+    for (int nh : {16, 24, 32}) {
+        const int S_ref = 16, D = 512, sw_len = 128, comp_len = 640, topk = 640;
+        std::vector<uint16_t> hq(static_cast<size_t>(S_ref) * nh * D);
+        std::vector<uint16_t> hsw(static_cast<size_t>(sw_len) * D), hcomp_bf(static_cast<size_t>(comp_len) * D);
+        std::vector<float> hsink(nh, -0.35f);
+        std::vector<int32_t> hidxs(static_cast<size_t>(S_ref) * topk, -1);
+        for (auto& v : hq) v = f32_to_bf16(nd(rng));
+        for (auto& v : hsw) v = f32_to_bf16(nd(rng));
+        for (auto& v : hcomp_bf) v = f32_to_bf16(nd(rng));
+        for (int s = 0; s < S_ref; ++s) {
+            for (int j = 0; j < topk - 17; ++j) hidxs[s * topk + j] = (s * 11 + j) % (sw_len + comp_len);
+        }
+        GpuBuffer dq(hq.size() * 2), dsw(hsw.size() * 2), dcomp_bf(hcomp_bf.size() * 2);
+        GpuBuffer dcfp4(comp_len * (D / 2)), dcsc(comp_len * (D / 16));
+        GpuBuffer dsink(hsink.size() * 4), didx(hidxs.size() * 4);
+        GpuBuffer dout_ref(hq.size() * 2), dout_sk(static_cast<size_t>(6) * nh * D * 2);
+        SPARK_CUDA_CHECK(cudaMemcpy(dq.data(), hq.data(), hq.size() * 2, cudaMemcpyHostToDevice));
+        SPARK_CUDA_CHECK(cudaMemcpy(dsw.data(), hsw.data(), hsw.size() * 2, cudaMemcpyHostToDevice));
+        SPARK_CUDA_CHECK(cudaMemcpy(dcomp_bf.data(), hcomp_bf.data(), hcomp_bf.size() * 2, cudaMemcpyHostToDevice));
+        SPARK_CUDA_CHECK(cudaMemcpy(dsink.data(), hsink.data(), hsink.size() * 4, cudaMemcpyHostToDevice));
+        SPARK_CUDA_CHECK(cudaMemcpy(didx.data(), hidxs.data(), hidxs.size() * 4, cudaMemcpyHostToDevice));
+        kernels::launch_pack_fp4_kv(dcomp_bf.as<__nv_bfloat16>(), dcfp4.as<uint8_t>(), dcsc.as<uint8_t>(), comp_len, D, nullptr);
+        const float sm_scale = 1.0f / std::sqrt(static_cast<float>(D));
+        kernels::launch_csa2_sparse_attn(dq.as<__nv_bfloat16>(), dsw.as<__nv_bfloat16>(), dcfp4.as<uint8_t>(), dcsc.as<uint8_t>(),
+                                         dsink.as<float>(), didx.as<int32_t>(), dout_ref.as<__nv_bfloat16>(),
+                                         S_ref, nh, D, sw_len, comp_len, topk, sm_scale, nullptr);
+        for (int m_sk : {1, 6}) {
+            kernels::launch_csa2_sparse_attn(dq.as<__nv_bfloat16>(), dsw.as<__nv_bfloat16>(), dcfp4.as<uint8_t>(), dcsc.as<uint8_t>(),
+                                             dsink.as<float>(), didx.as<int32_t>(), dout_sk.as<__nv_bfloat16>(),
+                                             m_sk, nh, D, sw_len, comp_len, topk, sm_scale, nullptr);
+            SPARK_CUDA_CHECK(cudaDeviceSynchronize());
+            const size_t n_el = static_cast<size_t>(m_sk) * nh * D;
+            std::vector<uint16_t> ho_ref(n_el), ho_sk(n_el);
+            SPARK_CUDA_CHECK(cudaMemcpy(ho_ref.data(), dout_ref.data(), n_el * 2, cudaMemcpyDeviceToHost));
+            SPARK_CUDA_CHECK(cudaMemcpy(ho_sk.data(), dout_sk.data(), n_el * 2, cudaMemcpyDeviceToHost));
+            float max_diff = 0.0f;
+            for (size_t i = 0; i < n_el; ++i) {
+                max_diff = std::max(max_diff, std::fabs(bf16_to_f32(ho_sk[i]) - bf16_to_f32(ho_ref[i])));
+            }
+            ASSERT_TRUE(max_diff < 4e-3f, "CSA2 Split-K TC mismatch at nh=" + std::to_string(nh) + " M=" + std::to_string(m_sk) + ": " + std::to_string(max_diff));
+        }
+    }
+
     // 3. Warp-aggregated radix select with 90% 0.0f ReLU ties + mode==1 sw_len_delta shift
     {
         const int S = 4, win = 8, sw_len0 = 400, sw_len1 = 100, sw_topk = 8, comp_len = 1024, comp_topk = 64;
@@ -3412,6 +3456,23 @@ int test_wave6_large_m_and_ldmatrix_kernels() {
         for (int i = 0; i < M * N; ++i) {
             ASSERT_TRUE(hy0[i] == hy1[i], "Prequant MXFP8 GEMM not bit-exact with launch_linear at idx=" + std::to_string(i));
         }
+
+        // Small-M prequant remainder (M=16 <= 64, Engram strip-remainder crash regression guard)
+        const int Ms = 16;
+        GpuBuffer dys0(Ms * N * 2), dys1(Ms * N * 2);
+        kernels::launch_linear(dx.as<__nv_bfloat16>(), wt, dys0.as<__nv_bfloat16>(), Ms, N, K, false, nullptr);
+        const bool ok_pq_s = kernels::launch_linear_mxfp8_prequant(
+            dxfp8.as<uint8_t>(), dxsc.as<uint8_t>(), wt, dys1.as<__nv_bfloat16>(), Ms, N, K, false, nullptr);
+        ASSERT_TRUE(ok_pq_s, "launch_linear_mxfp8_prequant failed on small M=16 <= 64");
+        SPARK_CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<uint16_t> hys0(Ms * N), hys1(Ms * N);
+        SPARK_CUDA_CHECK(cudaMemcpy(hys0.data(), dys0.data(), hys0.size() * 2, cudaMemcpyDeviceToHost));
+        SPARK_CUDA_CHECK(cudaMemcpy(hys1.data(), dys1.data(), hys1.size() * 2, cudaMemcpyDeviceToHost));
+        float max_pq_s = 0.0f;
+        for (int i = 0; i < Ms * N; ++i) {
+            max_pq_s = std::max(max_pq_s, std::fabs(bf16_to_f32(hys0[i]) - bf16_to_f32(hys1[i])));
+        }
+        ASSERT_TRUE(max_pq_s < 0.15f, "Small-M prequant MXFP8 GEMM mismatch vs launch_linear: " + std::to_string(max_pq_s));
 
         // Narrow BF16 BN=32 (indexer.weights_proj shape: M=128, N=32, K=256)
         const int Mn = 128, Nn = 32, Kn = 256;

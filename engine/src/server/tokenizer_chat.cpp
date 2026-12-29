@@ -366,7 +366,8 @@ void append_v41_turn_ids(const Tokenizer& tz,
         append_v41_special(tz, kAsstTok, out);
         if (!m.reasoning_content.empty()) {
             append_v41_special(tz, "<think>", out);
-            append_v41_text(tz, "\n" + m.reasoning_content, out);
+            append_v41_text(tz, "\n", out);
+            append_v41_text(tz, m.reasoning_content, out);
             append_v41_special(tz, "</think>", out);
         }
         append_v41_text(tz, m.content, out);

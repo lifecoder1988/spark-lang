@@ -371,6 +371,7 @@ int test_synthetic_dsv41_forward(bool use_exl3) {
         gp_lossy.max_new_tokens = 2;
         gp_lossy.expert_topp = 0.6f;
         bool saw_active_topp = false;
+        const size_t entries_before_topp = model.radix_cache_stats().num_entries;
         model.generate(prompt_b, gp_lossy, nullptr, [&](int32_t) {
             if (std::fabs(model.expert_topp() - 0.6f) < 1e-5f) saw_active_topp = true;
         });
@@ -384,9 +385,11 @@ int test_synthetic_dsv41_forward(bool use_exl3) {
         }
         GenerationStats st_after_topp{};
         auto out_restored = model.generate(prompt_b, gp_warm, &st_after_topp);
-        if (st_after_topp.cached_prompt_tokens != 48 || out_restored != out_b_cold) {
+        const int exp_b_cached = ((static_cast<int>(prompt_b.size()) - 3) / 2) * 2;
+        if (model.radix_cache_stats().num_entries != entries_before_topp ||
+            st_after_topp.cached_prompt_tokens != exp_b_cached || out_restored != out_b_cold) {
             std::cerr << "FAIL: expert_topp poisoned RadixPrefixCache or altered restored lossless output (cached="
-                      << st_after_topp.cached_prompt_tokens << ")!\n";
+                      << st_after_topp.cached_prompt_tokens << ", exp=" << exp_b_cached << ")!\n";
             return 1;
         }
     }
@@ -927,6 +930,49 @@ int test_suffix_and_tree_dspark_parity() {
             std::cerr << "FAIL: 2-Branch Tree-DSpark (MTP Top-2 Branch B) mismatch vs plain-M1 at plen=" << plen << "\n";
             return 1;
         }
+
+        // 4. Non-greedy T=0.6 SuffixDecoding + 2-Branch Tree-DSpark MUST be bit-exact with plain M=1 for same RNG seed!
+        GenerationParams gp_t06 = gp_plain;
+        gp_t06.temperature = 0.6f;
+        gp_t06.top_p = 0.95f;
+        gp_t06.top_k = 40;
+        gp_t06.seed = 42;
+        model.clear_suffix_cache();
+        auto out_t06_plain = model.generate(prompt, gp_t06, nullptr);
+        std::vector<int32_t> prior_t06(prompt.end() - 8, prompt.end());
+        prior_t06.push_back(out_t06_plain[0]);
+        for (int k = 1; k <= 5; ++k) prior_t06.push_back(out_t06_plain[k]);
+        prior_t06.insert(prior_t06.end(), {(out_t06_plain[6] + 11) % (c.vocab_size - 2) + 2, 71});
+
+        model.clear_suffix_cache();
+        model.ingest_suffix_corpus(prior_t06, static_cast<int>(prior_t06.size()));
+        GenerationParams gp_t06_suf = gp_t06;
+        gp_t06_suf.enable_copy_drafter = true;
+        GenerationStats st_t06_suf{};
+        auto out_t06_suf = model.generate(prompt, gp_t06_suf, &st_t06_suf);
+        if (out_t06_suf != out_t06_plain || st_t06_suf.copy_drafted < 7 || st_t06_suf.copy_accepted < 5) {
+            std::cerr << "FAIL: T=0.6 SuffixDecoding mismatch vs plain-M1 at plen=" << plen
+                      << " (eq=" << (out_t06_suf == out_t06_plain) << ", drafted=" << st_t06_suf.copy_drafted
+                      << ", acc=" << st_t06_suf.copy_accepted << ")\n";
+            return 1;
+        }
+
+        model.clear_suffix_cache();
+        model.ingest_suffix_corpus(prior_t06, static_cast<int>(prior_t06.size()));
+        GenerationParams gp_t06_tree = gp_t06;
+        gp_t06_tree.enable_dspark = true;
+        gp_t06_tree.dspark_adaptive = false;
+        gp_t06_tree.dspark_conf_threshold = 0.0f;
+        gp_t06_tree.enable_copy_drafter = true;
+        gp_t06_tree.enable_tree_dspark = true;
+        GenerationStats st_t06_tree{};
+        auto out_t06_tree = model.generate(prompt, gp_t06_tree, &st_t06_tree);
+        if (out_t06_tree != out_t06_plain || st_t06_tree.copy_accepted < 4 || st_t06_tree.dspark_drafted <= 0) {
+            std::cerr << "FAIL: T=0.6 2-Branch Tree-DSpark mismatch vs plain-M1 at plen=" << plen
+                      << " (eq=" << (out_t06_tree == out_t06_plain) << ", copy_acc=" << st_t06_tree.copy_accepted
+                      << ", dspark_drafted=" << st_t06_tree.dspark_drafted << ")\n";
+            return 1;
+        }
     }
 
     std::cout << "[PASS] test_suffix_and_tree_dspark_parity (SuffixCorpusCache >8-tok cross-req + 2-Branch Tree-DSpark Branch-A/B ratio=1,2 = BIT_EXACT)\n";
@@ -1152,6 +1198,46 @@ int test_pyramid_prefill_and_post_ttft_radix_parity() {
         if (st_warm.cached_prompt_tokens != aligned_plen || out_warm != ref_follow) {
             std::cerr << "FAIL: Post-TTFT Radix warm continuation failed at plen=" << plen
                       << " (cached=" << st_warm.cached_prompt_tokens << ", eq=" << (out_warm == ref_follow) << ")\n";
+            return 1;
+        }
+
+        // Exact retry on even plen & reasoning-stripped multi-turn (diverging in last 3 tokens) MUST hit pre_gen_aligned!
+        const int pre_gen = ((plen - 3) / 2) * 2;
+        GenerationStats st_retry{};
+        auto out_retry = model.generate(prompt, gp_warm, &st_retry);
+        const int exp_retry_hit = (plen % 2 == 0) ? pre_gen : aligned_plen;
+        if (st_retry.cached_prompt_tokens != exp_retry_hit || out_retry.empty() || out_retry[0] != out_pyr[0]) {
+            std::cerr << "FAIL: Exact retry pre_gen Radix hit failed at plen=" << plen
+                      << " (cached=" << st_retry.cached_prompt_tokens << ", exp=" << exp_retry_hit << ")\n";
+            return 1;
+        }
+        std::vector<int32_t> stripped = prompt;
+        for (int k = 1; k <= 3; ++k) stripped[plen - k] = (stripped[plen - k] + 17) % (c.vocab_size - 2) + 2;
+        GenerationStats st_strip{};
+        auto out_strip = model.generate(stripped, gp_warm, &st_strip);
+        if (st_strip.cached_prompt_tokens != pre_gen || out_strip.empty()) {
+            std::cerr << "FAIL: Reasoning-stripped pre_gen Radix hit failed at plen=" << plen
+                      << " (cached=" << st_strip.cached_prompt_tokens << ", exp=" << pre_gen << ")\n";
+            return 1;
+        }
+
+        // Odd-length final turn MUST still commit aligned prefix past prompt_len into Radix cache with has_mtp_kv!
+        model.clear_radix_cache();
+        GenerationParams gp_odd = gp_warm;
+        gp_odd.max_new_tokens = (plen % 2 == 0) ? 7 : 6;  // cur_pos = plen + max_new - 1 -> odd for even plen, even for odd plen; test both!
+        auto out_t1 = model.generate(prompt, gp_odd, nullptr);
+        std::vector<int32_t> t2_prompt = prompt;
+        t2_prompt.insert(t2_prompt.end(), out_t1.begin(), out_t1.end());
+        t2_prompt.push_back(41);
+        t2_prompt.push_back(43);
+        GenerationStats st_t2{};
+        auto out_t2 = model.generate(t2_prompt, gp_warm, &st_t2);
+        const int end_pos_t1 = plen + static_cast<int>(out_t1.size()) - 1;
+        const int exp_t2_hit = (end_pos_t1 / 2) * 2;
+        if (st_t2.cached_prompt_tokens != exp_t2_hit || out_t2.empty()) {
+            std::cerr << "FAIL: Final-turn odd/even Radix commit failed at plen=" << plen
+                      << " (end_pos=" << end_pos_t1 << ", cached=" << st_t2.cached_prompt_tokens
+                      << ", exp=" << exp_t2_hit << ")\n";
             return 1;
         }
     }

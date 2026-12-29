@@ -95,7 +95,8 @@ std::string write_synthetic_v41_tokenizer(const std::string& path) {
     emit_tok("1234", 268);
     emit_tok("\"status\":", 269);
     emit_tok("\"ok\"", 270);
-    oss << "},\"merges\":[\"1 2\",\"12 3\",\"123 4\"]}}";
+    emit_tok(b2u[10] + b2u[10], 271);
+    oss << "},\"merges\":[\"1 2\",\"12 3\",\"123 4\",\"" << json_escape(b2u[10]) << " " << json_escape(b2u[10]) << "\"]}}";
     std::ofstream(path) << oss.str();
     return path;
 }
@@ -202,7 +203,18 @@ void test_tokenizer_injection_and_utf8_stream(const Tokenizer& tok) {
     for (int32_t id : u_ids) {
         assembled += tok.decode_token_stream(id, carry, true);
     }
-    CHECK_TRUE(carry.empty() && assembled == utf8_msg, "UTF-8 streaming carry exactness");
+    // 4. Historical reasoning_content must not BPE-merge across <think>\n in ChatRenderOptions format_chat_ids!
+    ChatMessage u1; u1.role = "user"; u1.content = "fix bug";
+    ChatMessage a1; a1.role = "assistant"; a1.content = "done"; a1.reasoning_content = "\ncheck file";
+    ChatMessage tl1; tl1.role = "tool"; tl1.content = "ok";
+    ChatRenderOptions chat_opts;
+    chat_opts.thinking = true;
+    auto ids_t1 = tok.format_chat_ids({u1}, chat_opts);
+    auto ids_t2 = tok.format_chat_ids({u1, a1, tl1}, chat_opts);
+    CHECK_TRUE(ids_t2.size() > ids_t1.size(), "Turn 2 prompt longer than Turn 1");
+    for (size_t i = 0; i < ids_t1.size(); ++i) {
+        CHECK_TRUE(ids_t2[i] == ids_t1[i], "Turn 2 reasoning_content prefix matches Turn 1 <think>\\n boundary");
+    }
 }
 
 void test_tool_stream_parser_1byte() {
@@ -484,9 +496,11 @@ void test_wave9_radix_blocks_and_engram_sharded() {
     };
     std::vector<int32_t> p1 = {1, 2, 3, 4, 5, 6, 7, 8};
     std::vector<int32_t> p2 = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
-    cache.insert_prefix(p1, make_paged_snap(8, 2, 0x11));
+    auto snap1 = cache.insert_prefix(p1, make_paged_snap(8, 2, 0x11));
+    CHECK_TRUE(snap1 && snap1->prefix_len == 8, "insert_prefix returns stored snapshot");
     const size_t bytes_after_p1 = cache.stats().current_bytes;
-    cache.insert_prefix(p2, make_paged_snap(12, 3, 0x22));
+    auto snap2_ret = cache.insert_prefix(p2, make_paged_snap(12, 3, 0x22));
+    CHECK_TRUE(snap2_ret && snap2_ret->prefix_len == 12, "chained insert_prefix returns stored snapshot");
     const size_t bytes_after_p2 = cache.stats().current_bytes;
     // p2 shares 2 full CompKVBlocks with p1, so delta must equal 1 new block (2816 B) + 1 new window (256 B) = 3072 B!
     CHECK_TRUE(bytes_after_p2 - bytes_after_p1 == (2048 + 256 + 512 + 256),

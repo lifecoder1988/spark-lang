@@ -768,10 +768,30 @@ void launch_csa2_sparse_attn(
         throw std::invalid_argument("launch_csa2_sparse_attn: unsupported head_dim=" + std::to_string(head_dim) + " (must be in [1, 512])");
     }
     if (head_dim == 512) {
-        if (detail::try_launch_csa2_sparse_attn_prefill_tc(
-                q, sw_kv, comp_kv_fp4, comp_kv_scale, attn_sink, topk_idxs, out,
-                seqlen, n_heads, sw_len, comp_len, total_topk, softmax_scale, stream)) {
+        if (detail::try_launch_csa2_sparse_attn_tc(
+                q, sw_kv, comp_kv_fp4, comp_kv_scale, attn_sink, topk_idxs, out, nullptr, nullptr,
+                seqlen, n_heads, sw_len, comp_len, total_topk, 1, softmax_scale, stream)) {
             return;
+        }
+        if (seqlen < 16 && total_topk >= 128 && n_heads >= 16 && topk_idxs != nullptr) {
+            const int total_tiles = (total_topk + 31) / 32;
+            int tc_sk = (seqlen == 1) ? 20 : (seqlen == 2) ? 16 : (seqlen <= 4) ? 10 : (seqlen <= 8) ? 8 : 4;
+            tc_sk = std::min({tc_sk, total_tiles, 32});
+            float* partial_o = nullptr;
+            float* partial_ml = nullptr;
+            if (tc_sk > 1 &&
+                g_splitk_scratch.acquire(static_cast<size_t>(seqlen) * n_heads * tc_sk, 512,
+                                         stream, partial_o, partial_ml) &&
+                detail::try_launch_csa2_sparse_attn_tc(
+                    q, sw_kv, comp_kv_fp4, comp_kv_scale, attn_sink, topk_idxs, out,
+                    partial_o, partial_ml, seqlen, n_heads, sw_len, comp_len, total_topk,
+                    tc_sk, softmax_scale, stream)) {
+                dim3 rgrid(n_heads, seqlen);
+                csa2_splitk_reduce_kernel<512><<<rgrid, 256, 0, stream>>>(
+                    partial_o, partial_ml, attn_sink, out, n_heads, tc_sk);
+                SPARK_KERNEL_CHECK();
+                return;
+            }
         }
         int split_k = (total_topk >= 128)
                           ? ((seqlen <= 2) ? 16 : (seqlen <= 8) ? 8 : (seqlen <= 15) ? 4 : 1)

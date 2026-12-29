@@ -529,24 +529,28 @@ bool DeepSeekV41Model::can_run_2branch_tree(int start_pos, int len_a, int len_b)
 namespace detail {
 
 struct TreeVerifyEval {
-    int acc_a = 0;
-    int acc_b = 0;
+    int32_t acc_a = 0;
+    int32_t acc_b = 0;
     int32_t bonus_a = 0;
     int32_t bonus_b = 0;
+    int32_t cancelled = 0;
 };
 
-TreeVerifyEval evaluate_tree_2branch_greedy(const std::vector<int32_t>& branch_a,
-                                            const std::vector<int32_t>& tail_b,
-                                            const std::vector<int32_t>& g_ids,
-                                            int shared_p,
-                                            int len_a,
-                                            int cur_out_len,
-                                            int eff_max_new,
-                                            int32_t eos_id) {
+template <typename PredFn>
+TreeVerifyEval evaluate_tree_2branch(const std::vector<int32_t>& branch_a,
+                                     const std::vector<int32_t>& tail_b,
+                                     PredFn&& get_pred,
+                                     int shared_p,
+                                     int len_a,
+                                     int cur_out_len,
+                                     int eff_max_new,
+                                     int32_t eos_id) {
     TreeVerifyEval ev;
     ev.bonus_a = eos_id;
+    bool hit_branch_point = false;
+    int32_t pred_at_p = eos_id;
     for (int i = 0; i < static_cast<int>(branch_a.size()); ++i) {
-        const int32_t pred = g_ids[static_cast<size_t>(i)];
+        const int32_t pred = get_pred(i);
         if (pred == branch_a[static_cast<size_t>(i)]) {
             ++ev.acc_a;
             if (pred == eos_id || cur_out_len + ev.acc_a >= eff_max_new) {
@@ -554,22 +558,26 @@ TreeVerifyEval evaluate_tree_2branch_greedy(const std::vector<int32_t>& branch_a
                 break;
             }
         } else {
+            if (i == shared_p) {
+                hit_branch_point = true;
+                pred_at_p = pred;
+            }
             ev.bonus_a = pred;
             break;
         }
     }
-    if (ev.acc_a == static_cast<int>(branch_a.size())) ev.bonus_a = g_ids[branch_a.size()];
+    if (ev.acc_a == static_cast<int>(branch_a.size())) ev.bonus_a = get_pred(static_cast<int>(branch_a.size()));
     ev.bonus_b = ev.bonus_a;
 
     const int max_b_tail = static_cast<int>(tail_b.size());
-    if (ev.acc_a == shared_p && max_b_tail > 0 && g_ids[static_cast<size_t>(shared_p)] == tail_b[0]) {
+    if (hit_branch_point && max_b_tail > 0 && pred_at_p == tail_b[0]) {
         ev.acc_b = shared_p + 1;
         bool hit_end_b = (tail_b[0] == eos_id || cur_out_len + ev.acc_b >= eff_max_new);
         if (hit_end_b) {
             ev.bonus_b = tail_b[0];
         } else {
             for (int j = 0; j + 1 < max_b_tail; ++j) {
-                const int32_t pred = g_ids[static_cast<size_t>(len_a + j)];
+                const int32_t pred = get_pred(len_a + j);
                 if (pred == tail_b[static_cast<size_t>(j + 1)]) {
                     ++ev.acc_b;
                     if (pred == eos_id || cur_out_len + ev.acc_b >= eff_max_new) {
@@ -583,7 +591,7 @@ TreeVerifyEval evaluate_tree_2branch_greedy(const std::vector<int32_t>& branch_a
                     break;
                 }
             }
-            if (!hit_end_b) ev.bonus_b = g_ids[static_cast<size_t>(len_a + max_b_tail - 1)];
+            if (!hit_end_b) ev.bonus_b = get_pred(len_a + max_b_tail - 1);
         }
     }
     return ev;
@@ -600,6 +608,7 @@ bool DeepSeekV41Model::generate_verify_and_commit_tree_2branch(
     const std::function<bool()>& should_stop,
     GenerateCtx& ctx,
     bool& out_stop_decode_loop) {
+    if (!ctx.is_greedy && !ctx.use_gpu_topk) return false;
     int p = 0;
     const int min_k = static_cast<int>(std::min(branch_a.size(), branch_b.size()));
     while (p < min_k && branch_a[static_cast<size_t>(p)] == branch_b[static_cast<size_t>(p)]) ++p;
@@ -639,9 +648,44 @@ bool DeepSeekV41Model::generate_verify_and_commit_tree_2branch(
 
     bool verify_cancelled = (comm_->rank() == 0 && should_stop && should_stop());
     ctx.greedy_ids.clear();
+    ctx.topk_pairs.clear();
     {
         detail::ArgmaxCancelGuard cancel_guard(verify_cancelled);
-        (void)forward_internal(flat_in, ctx.cur_pos, true, ctx.use_spec, &ctx.greedy_ids, nullptr, 0, nullptr);
+        (void)forward_internal(flat_in, ctx.cur_pos, true, ctx.use_spec,
+                               ctx.is_greedy ? &ctx.greedy_ids : nullptr, nullptr,
+                               ctx.is_greedy ? 0 : ctx.eff_gpu_topk,
+                               ctx.is_greedy ? nullptr : &ctx.topk_pairs);
+    }
+    verify_cancelled = verify_cancelled || detail::last_argmax_saw_cancel();
+
+    detail::TreeVerifyEval ev;
+    if (!verify_cancelled) {
+        if (ctx.is_greedy) {
+            ev = detail::evaluate_tree_2branch(
+                branch_a, ts.hist_b, [&](int row) { return ctx.greedy_ids[static_cast<size_t>(row)]; },
+                p, len_a, static_cast<int>(ctx.output.size()), ctx.eff_max_new, cfg_.eos_token_id);
+        } else {
+            if (comm_->rank() == 0) {
+                if (should_stop && should_stop()) {
+                    ev.cancelled = 1;
+                } else {
+                    ev = detail::evaluate_tree_2branch(
+                        branch_a, ts.hist_b,
+                        [&](int row) {
+                            return sample_topk_pairs(
+                                ctx.topk_pairs.data() + static_cast<size_t>(row) * ctx.eff_gpu_topk,
+                                ctx.eff_gpu_topk, params, ctx.rng);
+                        },
+                        p, len_a, static_cast<int>(ctx.output.size()), ctx.eff_max_new, cfg_.eos_token_id);
+                }
+            }
+            if (comm_->world_size() > 1) {
+                std::vector<detail::TreeVerifyEval> all_ev(static_cast<size_t>(comm_->world_size()));
+                comm_->all_gather_bytes_host(&ev, all_ev.data(), sizeof(ev));
+                ev = all_ev[0];
+            }
+            if (ev.cancelled != 0) verify_cancelled = true;
+        }
     }
     if (verify_cancelled) {
         ctx.cancelled_any = true;
@@ -652,9 +696,6 @@ bool DeepSeekV41Model::generate_verify_and_commit_tree_2branch(
         return true;
     }
 
-    const auto ev = detail::evaluate_tree_2branch_greedy(
-        branch_a, ts.hist_b, ctx.greedy_ids, p, len_a,
-        static_cast<int>(ctx.output.size()), ctx.eff_max_new, cfg_.eos_token_id);
     token_history_.resize(saved_hist_len);
     finalize_tree_2branch_commit(branch_a, branch_b_is_copy, comp_ckpts, ev.acc_a, ev.acc_b,
                                  ev.bonus_a, ev.bonus_b, params, on_token, should_stop,
@@ -727,21 +768,14 @@ void DeepSeekV41Model::finalize_tree_2branch_commit(
         if (on_token) on_token(win_bonus);
     }
     ctx.next_tok = ctx.output.back();
+    const int old_cur_pos = ctx.cur_pos;
     const int advance = 1 + win_acc;
+    const int end_pos = old_cur_pos + advance;
     const bool will_continue = (static_cast<int>(ctx.output.size()) < ctx.eff_max_new &&
-                                ctx.cur_pos + advance < cfg_.runtime_max_seq_len &&
+                                end_pos < cfg_.runtime_max_seq_len &&
                                 ctx.next_tok != cfg_.eos_token_id);
-    if (ctx.use_spec && advance >= 1 && (will_continue || ctx.use_radix)) {
-        run_dspark_prefill_seed_dev(main_hidden_dev_.as<__nv_bfloat16>(), ctx.cur_pos, advance);
-    }
-    if (ctx.use_spec && ctx.mh_stride > 0) {
-        SPARK_CUDA_CHECK(cudaMemcpyAsync(
-            last_mh_dev_.data(),
-            main_hidden_dev_.as<__nv_bfloat16>() + static_cast<size_t>(advance - 1) * ctx.mh_stride,
-            ctx.mh_stride * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream_));
-        ctx.has_last_mh = true;
-    }
-    ctx.cur_pos += advance;
+    seed_dspark_after_decode_step(old_cur_pos, advance, will_continue, ctx);
+    ctx.cur_pos = end_pos;
     token_history_.resize(static_cast<size_t>(ctx.cur_pos));
     if (static_cast<int>(image_mask_history_.size()) > ctx.cur_pos) {
         image_mask_history_.resize(static_cast<size_t>(ctx.cur_pos));

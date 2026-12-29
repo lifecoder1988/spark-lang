@@ -289,7 +289,7 @@ bool DeepSeekV41Model::attn_select_sparse_candidates(
         int eff_idx_h = n_idx_local_h;
         bool need_sc_ar = (tp_attn_ && n_idx_local_h < cfg_.index_n_heads);
         if (need_sc_ar && comm_->world_size() == 2 && n_idx_local_h * 2 == cfg_.index_n_heads &&
-            comp_len >= 2048 && seqlen >= 32) {
+            ((comp_len >= 2048 && seqlen >= 32) || comp_len >= 4096)) {
             allreduce_tp2_indexer_qw(*comm_, scratch_, cfg_, seqlen, n_idx_local_h, idx_q, idx_w, stream_);
             eff_idx_h = cfg_.index_n_heads;
             need_sc_ar = false;

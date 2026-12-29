@@ -177,7 +177,7 @@ inline void wait_c2c_doorbell_u64(const uint64_t* host_seq,
 
 inline float init_adaptive_dspark_thresh(float base_thresh, float temp) noexcept {
     if (base_thresh < 0.0f) return -1.0f;
-    const float t_adj = 0.10f * std::min(1.0f, std::max(0.0f, temp));
+    const float t_adj = 0.04f * std::min(1.0f, std::max(0.0f, temp));
     return std::clamp(base_thresh + t_adj, 0.15f, 0.96f);
 }
 
@@ -188,10 +188,10 @@ inline void update_adaptive_dspark_thresh(float& ema_accept_rate,
     if (eff_conf_thresh < 0.0f || drafted <= 0) return;
     const float step_acc = static_cast<float>(accepted) / static_cast<float>(drafted);
     ema_accept_rate = 0.70f * ema_accept_rate + 0.30f * step_acc;
-    if (ema_accept_rate > 0.75f) {
-        eff_conf_thresh = std::max(0.15f, eff_conf_thresh - 0.05f);
-    } else if (ema_accept_rate < 0.35f) {
-        eff_conf_thresh = std::min(0.95f, eff_conf_thresh + 0.07f);
+    if (ema_accept_rate > 0.55f) {
+        eff_conf_thresh = std::max(0.20f, eff_conf_thresh - 0.05f);
+    } else if (ema_accept_rate < 0.30f) {
+        eff_conf_thresh = std::min(0.95f, eff_conf_thresh + 0.06f);
     }
 }
 
@@ -383,8 +383,10 @@ struct DeepSeekV41Model::GenerateCtx {
     bool has_last_mh = false;
     int matched_len = 0;
     std::shared_ptr<const RadixKVSnapshot> matched_snap;
+    int pending_radix_pre_len = 0;
     int pending_radix_snap_len = 0;
     int last_cap_rows = 0;
+    bool final_radix_has_mtp = false;
     bool prefill_cancelled = false;
     bool cancelled_any = false;
     int cur_pos = 0;
@@ -419,9 +421,9 @@ struct DeepSeekV41Model::GenerateCtx {
         eff_gpu_topk = use_gpu_topk ? std::min(cfg.vocab_size, params.top_k) : 0;
         const auto& rcfg = RuntimeConfig::global();
         use_radix = (!has_images && lossless_moe && model_use_radix && params.enable_radix_cache && radix_cache != nullptr);
-        use_copy_drafter = (is_greedy && !constrained &&
+        use_copy_drafter = (!constrained &&
                             (params.enable_copy_drafter || rcfg.copy_drafter || rcfg.suffix_decoding));
-        use_tree_dspark = (is_greedy && !constrained && !has_images &&
+        use_tree_dspark = ((is_greedy || use_gpu_topk) && !constrained && !has_images &&
                            (params.enable_tree_dspark || rcfg.tree_dspark));
         block_toks = radix_cache ? radix_cache->block_tokens() : 4;
         mh_stride = static_cast<size_t>(cfg.dspark_target_layer_ids.size()) * cfg.hidden_size;
@@ -465,6 +467,7 @@ struct DeepSeekV41Model::BatchActiveSlot {
     int prefill_matched_len = 0;
     bool prefill_use_radix = false;
     std::shared_ptr<const RadixKVSnapshot> matched_snap;
+    int pending_radix_pre_len = 0;
     int pending_radix_snap_len = 0;
     int pending_seed_ppos = 0;
     int pending_last_cap_rows = 0;

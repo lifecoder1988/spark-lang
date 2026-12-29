@@ -171,7 +171,7 @@ static __device__ __forceinline__ void csa2_ldmatrix_x2_trans(
 #endif
 }
 
-bool try_launch_csa2_sparse_attn_prefill_tc(
+bool try_launch_csa2_sparse_attn_tc(
     const __nv_bfloat16* q,
     const __nv_bfloat16* sw_kv,
     const uint8_t* comp_kv_fp4,
@@ -179,11 +179,14 @@ bool try_launch_csa2_sparse_attn_prefill_tc(
     const float* attn_sink,
     const int32_t* topk_idxs,
     __nv_bfloat16* out,
+    float* partial_o,
+    float* partial_ml,
     int seqlen,
     int n_heads,
     int sw_len,
     int comp_len,
     int total_topk,
+    int split_k,
     float softmax_scale,
     cudaStream_t stream);
 

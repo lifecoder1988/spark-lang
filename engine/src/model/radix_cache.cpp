@@ -110,15 +110,15 @@ std::pair<int, std::shared_ptr<const RadixKVSnapshot>> RadixPrefixCache::match_p
     return {0, nullptr};
 }
 
-void RadixPrefixCache::insert_prefix(const std::vector<int32_t>& tokens, RadixKVSnapshot snap) {
+std::shared_ptr<const RadixKVSnapshot> RadixPrefixCache::insert_prefix(const std::vector<int32_t>& tokens, RadixKVSnapshot snap) {
     std::lock_guard<std::mutex> lk(mu_);
     const int plen = snap.prefix_len;
     if (plen <= 0 || plen % block_tokens_ != 0 || static_cast<size_t>(plen) > tokens.size()) {
-        return;
+        return nullptr;
     }
     const size_t snap_sz = snap.approx_bytes();
     if (max_bytes_ == 0 || snap_sz > max_bytes_) {
-        return;
+        return nullptr;
     }
 
     ++clock_;
@@ -197,7 +197,7 @@ void RadixPrefixCache::insert_prefix(const std::vector<int32_t>& tokens, RadixKV
     if (cur->snapshot) {
         if (cur->snapshot->has_mtp_kv && !snap.has_mtp_kv) {
             cur->last_access = clock_;
-            return;
+            return cur->snapshot;
         }
         release_snapshot_bytes(*cur->snapshot);
     } else {
@@ -208,7 +208,9 @@ void RadixPrefixCache::insert_prefix(const std::vector<int32_t>& tokens, RadixKV
     cur->last_access = clock_;
     acquire_snapshot_bytes(*cur->snapshot);
 
+    auto stored = cur->snapshot;
     evict_if_needed(cur);
+    return stored;
 }
 
 void RadixPrefixCache::collect_lru_candidates(Node* node, Node* protected_node, std::vector<Node*>& out) {

@@ -78,8 +78,7 @@ void DeepSeekV41Model::batch_admit_waiting_requests(const std::vector<BatchReque
         a.params.max_new_tokens = std::min(a.params.max_new_tokens,
                                            std::max(1, cfg_.runtime_max_seq_len - a.prompt_len + 1));
         a.use_spec = (req.params.enable_dspark && has_dspark_);
-        a.use_copy_drafter = (req.params.temperature <= 0.0f) &&
-                             (req.params.enable_copy_drafter ||
+        a.use_copy_drafter = (req.params.enable_copy_drafter ||
                               RuntimeConfig::copy_drafter_fast() ||
                               RuntimeConfig::suffix_decoding_fast());
         a.rng = req.params.seed ? req.params.seed : 42ULL;
@@ -420,10 +419,21 @@ void DeepSeekV41Model::batch_advance_prefill_slot(const std::vector<BatchRequest
     a.output.push_back(a.next_tok);
     if (on_slot_token) on_slot_token(a.req_idx, a.next_tok);
     const int aligned_p = (a.prompt_len / ctx.block_toks) * ctx.block_toks;
-    if (a.prefill_use_radix && aligned_p > a.prefill_matched_len) {
+    const int pre_gen_p = (a.prompt_len > 3) ? (((a.prompt_len - 3) / ctx.block_toks) * ctx.block_toks) : 0;
+    if (a.prefill_use_radix) {
         SlotSwapGuard sg(this, batch_slots_[a.slot_idx]);
-        radix_cache_->insert_prefix(requests[static_cast<size_t>(a.req_idx)].prompt_tokens,
-                                    capture_kv_snapshot(aligned_p, nullptr, false, a.matched_snap.get()));
+        if (pre_gen_p > a.prefill_matched_len) {
+            auto st = radix_cache_->insert_prefix(
+                requests[static_cast<size_t>(a.req_idx)].prompt_tokens,
+                capture_kv_snapshot(pre_gen_p, nullptr, false, a.matched_snap.get()));
+            if (st) a.matched_snap = std::move(st);
+        }
+        if (aligned_p > std::max(a.prefill_matched_len, pre_gen_p)) {
+            auto st = radix_cache_->insert_prefix(
+                requests[static_cast<size_t>(a.req_idx)].prompt_tokens,
+                capture_kv_snapshot(aligned_p, nullptr, false, a.matched_snap.get()));
+            if (st) a.matched_snap = std::move(st);
+        }
     }
     const bool done = (static_cast<int>(a.output.size()) >= a.params.max_new_tokens ||
                        a.cur_pos >= cfg_.runtime_max_seq_len || a.next_tok == cfg_.eos_token_id ||

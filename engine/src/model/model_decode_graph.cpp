@@ -112,19 +112,23 @@ int bucket_comp_topk(int comp_len, int index_topk) noexcept {
 }  // namespace
 
 struct DeepSeekV41Model::SuperGraphCache {
-    static constexpr size_t kMaxSpanEntries = 64;
+    static constexpr size_t kMaxSpanEntries = 512;
     std::unordered_map<SuperGraphKey, C2cGraphEntry, SuperGraphKeyHash> spans;
     C2cGraphEntry dspark_whole;
     const void* dspark_kv0_ptr = nullptr;
     const void* dspark_logits_ptr = nullptr;
 
-    void release_all(Communicator* comm) noexcept {
+    void release_spans(Communicator* comm) noexcept {
         for (auto& kv : spans) {
             if (kv.second.gexec) { cudaGraphExecDestroy(kv.second.gexec); kv.second.gexec = nullptr; }
             if (comm && kv.second.c2c_plan_id != 0) comm->destroy_c2c_graph_plan(kv.second.c2c_plan_id);
             kv.second.c2c_plan_id = 0;
         }
         spans.clear();
+    }
+
+    void release_all(Communicator* comm) noexcept {
+        release_spans(comm);
         if (dspark_whole.gexec) { cudaGraphExecDestroy(dspark_whole.gexec); dspark_whole.gexec = nullptr; }
         if (comm && dspark_whole.c2c_plan_id != 0) comm->destroy_c2c_graph_plan(dspark_whole.c2c_plan_id);
         dspark_whole.c2c_plan_id = 0;
@@ -200,8 +204,10 @@ void DeepSeekV41Model::update_dspark_timing_ema(int verify_m, double elapsed_ms)
     if (verify_m <= 1) {
         dspark_ema_base_ms_ = dspark_ema_has_base_ ? (0.85f * dspark_ema_base_ms_ + 0.15f * ms) : ms;
         dspark_ema_has_base_ = true;
-    } else if (dspark_ema_has_base_ && verify_m >= 2) {
-        const float slope = std::clamp((ms - dspark_ema_base_ms_) / static_cast<float>(verify_m - 1), 0.4f, 15.0f);
+    } else if (verify_m >= 2) {
+        const bool is_tp_moe = (!layer_moe_part_.empty() && layer_moe_part_[0].is_tp);
+        const float base_ref = dspark_ema_has_base_ ? dspark_ema_base_ms_ : (is_tp_moe ? 25.0f : 30.0f);
+        const float slope = std::clamp((ms - base_ref) / static_cast<float>(verify_m - 1), 1.5f, 10.0f);
         dspark_ema_slope_ms_ = dspark_ema_has_slope_ ? (0.85f * dspark_ema_slope_ms_ + 0.15f * slope) : slope;
         dspark_ema_has_slope_ = true;
     }
@@ -210,8 +216,8 @@ void DeepSeekV41Model::update_dspark_timing_ema(int verify_m, double elapsed_ms)
 void DeepSeekV41Model::get_dspark_optimal_stop_params(float& out_base_ms, float& out_slope_ms) const noexcept {
     const bool is_tp_moe = (!layer_moe_part_.empty() && layer_moe_part_[0].is_tp);
     out_base_ms = dspark_ema_has_base_ ? std::clamp(dspark_ema_base_ms_, 5.0f, 120.0f)
-                                       : (is_tp_moe ? 22.0f : 30.0f);
-    out_slope_ms = dspark_ema_has_slope_ ? std::clamp(dspark_ema_slope_ms_, 0.5f, 12.0f)
+                                       : (is_tp_moe ? 25.0f : 30.0f);
+    out_slope_ms = dspark_ema_has_slope_ ? std::clamp(dspark_ema_slope_ms_, 1.0f, 10.0f)
                                          : (is_tp_moe ? 3.5f : 5.5f);
 }
 
@@ -386,7 +392,8 @@ int DeepSeekV41Model::try_run_decode_super_graph_span(int l_start,
     };
     if (super_graphs_->spans.size() >= SuperGraphCache::kMaxSpanEntries &&
         super_graphs_->spans.find(key) == super_graphs_->spans.end()) {
-        super_graphs_->release_all(comm_.get());
+        SPARK_CUDA_CHECK(cudaStreamSynchronize(stream_));
+        super_graphs_->release_spans(comm_.get());
     }
     auto& entry = super_graphs_->spans[key];
 

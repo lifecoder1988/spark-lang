@@ -108,7 +108,8 @@ public:
         int mtp_sliding_window = 0);
 
     // Insert (or refresh) a snapshot at `snap.prefix_len` tokens (must be a multiple of block_tokens_).
-    void insert_prefix(const std::vector<int32_t>& tokens, RadixKVSnapshot snap);
+    // Returns the stored snapshot handle (or nullptr if rejected by alignment/budget) for block-sharing chains.
+    std::shared_ptr<const RadixKVSnapshot> insert_prefix(const std::vector<int32_t>& tokens, RadixKVSnapshot snap);
 
     RadixCacheStats stats() const;
 

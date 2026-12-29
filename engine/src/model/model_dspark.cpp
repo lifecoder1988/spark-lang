@@ -20,6 +20,7 @@ struct DeepSeekV41Model::DSparkDraftWorkspace {
     int total_k = 0;
     bool all_mtp_seg_ok = false;
     bool can_graph = false;
+    bool use_fused_mtp_post = false;
 
     __nv_bfloat16* mx_norm = nullptr;
     __nv_bfloat16* emb0_dev = nullptr;
@@ -251,6 +252,7 @@ void DeepSeekV41Model::dspark_assign_draft_buffers(bool fixed_bufs_ok,
                     !mtp_window_kv_.empty() && mtp_window_kv_[0].data() == dspark_captured_kv0_ptr_ &&
                     static_cast<int>(dspark_attn_graphs_.size()) == cfg_.num_nextn_predict_layers &&
                     static_cast<int>(dspark_ffn_graphs_.size()) == cfg_.num_nextn_predict_layers);
+    ws.use_fused_mtp_post = ws.can_graph;
 
     ws.attn_pre  = fixed_bufs_ok ? decode_attn_pre_.as<float>()  : scratch_.alloc<float>(static_cast<size_t>(ws.B) * ws.hc);
     ws.attn_post = fixed_bufs_ok ? decode_attn_post_.as<float>() : scratch_.alloc<float>(static_cast<size_t>(ws.B) * ws.hc);
@@ -290,7 +292,7 @@ void DeepSeekV41Model::dspark_run_mtp_attn_stage(int m,
         if (ws.can_graph && m == 0) {
             kernels::launch_dspark_broadcast_hc_init(ws.emb0_dev, noise_emb_dev_.as<__nv_bfloat16>(), ws.h_d, ws.pre_d, ws.B, ws.D, ws.hc, stream_);
         }
-        if (ws.can_graph && m > 0) {
+        if (ws.use_fused_mtp_post && m > 0) {
             if (use_bf16_rdma_ || comm_->world_size() == 1) {
                 kernels::launch_hc_post_bf16_pre_rmsnorm(
                     ws.sub_out, ws.h_next, ws.ffn_post, ws.ffn_comb, ws.h_d, ws.pre_d, ws.ffn_pre,
@@ -458,13 +460,13 @@ void DeepSeekV41Model::dspark_run_mtp_ffn_stage(int m, DSparkDraftWorkspace& ws)
         }
         if (use_bf16_rdma_) {
             comm_->all_reduce_sum_bf16(reinterpret_cast<uint16_t*>(ws.sub_out), static_cast<size_t>(ws.B) * ws.D, stream_);
-            if (!ws.can_graph) {
+            if (!ws.use_fused_mtp_post) {
                 kernels::launch_hc_post_bf16_update(
                     ws.sub_out, ws.h_next, ws.ffn_post, ws.ffn_comb, ws.h_d, ws.pre_d, ws.ffn_pre, ws.B, ws.D, ws.hc, stream_);
             }
         } else {
             comm_->all_reduce_sum_f32(ws.y_acc_f32, static_cast<size_t>(ws.B) * ws.D, stream_);
-            if (!ws.can_graph) {
+            if (!ws.use_fused_mtp_post) {
                 kernels::launch_hc_post_f32_update(
                     ws.y_acc_f32, ws.h_next, ws.ffn_post, ws.ffn_comb, ws.h_d, ws.pre_d, ws.ffn_pre, ws.B, ws.D, ws.hc, stream_);
             }
@@ -476,7 +478,7 @@ void DeepSeekV41Model::dspark_run_mtp_ffn_stage(int m, DSparkDraftWorkspace& ws)
     const size_t moe_mark = scratch_.mark();
     run_moe(cfg_.num_hidden_layers + m, ws.x_norm, ws.sub_out, ws.B, true, m);
     scratch_.restore(moe_mark);
-    if (!ws.can_graph) {
+    if (!ws.use_fused_mtp_post) {
         kernels::launch_hc_post_bf16_update(
             ws.sub_out, ws.h_next, ws.ffn_post, ws.ffn_comb, ws.h_d, ws.pre_d, ws.ffn_pre, ws.B, ws.D, ws.hc, stream_);
     }
@@ -719,6 +721,15 @@ std::vector<int32_t> DeepSeekV41Model::run_dspark_draft_dev(int32_t last_tok,
                                    for (int m = 0; m < cfg_.num_nextn_predict_layers; ++m) {
                                        dspark_run_mtp_attn_stage(m, cur_pos, true, ws);
                                        dspark_run_mtp_ffn_stage(m, ws);
+                                   }
+                                   if (ws.use_fused_mtp_post && cfg_.num_nextn_predict_layers > 0) {
+                                       if (use_bf16_rdma_ || comm_->world_size() == 1) {
+                                           kernels::launch_hc_post_bf16_update(
+                                               ws.sub_out, ws.h_next, ws.ffn_post, ws.ffn_comb, ws.h_d, ws.pre_d, ws.ffn_pre, ws.B, ws.D, ws.hc, stream_);
+                                       } else {
+                                           kernels::launch_hc_post_f32_update(
+                                               ws.y_acc_f32, ws.h_next, ws.ffn_post, ws.ffn_comb, ws.h_d, ws.pre_d, ws.ffn_pre, ws.B, ws.D, ws.hc, stream_);
+                                       }
                                    }
                                    kernels::launch_hc_pre(ws.h_d, ws.pre_d, ws.x_col, ws.B, ws.D, ws.hc, stream_);
                                    detail::launch_rmsnorm_tensor(ws.x_col, weights_->get(last_p + "norm.weight"),

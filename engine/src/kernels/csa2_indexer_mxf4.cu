@@ -6,6 +6,7 @@ using namespace detail;
 
 namespace {
 
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 1200
 static __device__ __forceinline__ uint8_t idx_sw_f32_to_e2m1_nib(float v) {
     const uint8_t sign = (v < 0.0f) ? 8u : 0u;
     const float a = fabsf(v);
@@ -20,6 +21,7 @@ static __device__ __forceinline__ uint8_t idx_sw_f32_to_e2m1_nib(float v) {
     else                 mag = 7u;
     return sign | mag;
 }
+#endif
 
 static __device__ __forceinline__ uint8_t idx_hw_f32x2_to_e2m1x2(float a, float b) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
@@ -44,6 +46,7 @@ static __device__ __forceinline__ uint8_t idx_ue8m0_ceil(float x) {
     return static_cast<uint8_t>(exp);
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1200
 static __device__ __forceinline__ float idx_sw_dot_e2m1x8(uint32_t x, uint32_t y) {
     float s = 0.0f;
     #pragma unroll
@@ -55,6 +58,7 @@ static __device__ __forceinline__ float idx_sw_dot_e2m1x8(uint32_t x, uint32_t y
     }
     return s;
 }
+#endif
 
 static __device__ __forceinline__ void idx_mma_mxf4_m16n8k64(
     float& d0, float& d1, float& d2, float& d3,

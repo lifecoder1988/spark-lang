@@ -653,7 +653,7 @@ std::vector<float> DeepSeekV41Model::forward_internal(const std::vector<int32_t>
     const int hc = cfg_.hc_mult;
     const bool capture_main = (capture_main_hidden_dev && has_dspark_ && !cfg_.dspark_target_layer_ids.empty());
     const int n_targets = static_cast<int>(cfg_.dspark_target_layer_ids.size());
-    const int block_pad = radix_cache_ ? radix_cache_->block_tokens() : 4;
+    const int block_pad = std::max((radix_cache_ ? radix_cache_->block_tokens() : 4) + 4, 8);
     const int cap_rows = all_logits ? seqlen : std::min(seqlen, std::max(1, cfg_.sliding_window + block_pad));
     const int cap_start = seqlen - cap_rows;
     if (capture_main) {

@@ -428,6 +428,7 @@ private:
     bool generate_run_plain_step(const GenerationParams& params, const std::function<void(int32_t)>& on_token,
                                  const std::function<void(float*, int)>& logit_processor,
                                  const std::function<bool()>& should_stop, GenerateCtx& ctx);
+    void seed_dspark_after_decode_step(int old_cur_pos, int advance, bool will_continue, GenerateCtx& ctx);
 
     void dspark_prepare_draft_workspace(int32_t last_tok, const __nv_bfloat16* mh_last_dev, int cur_pos,
                                         bool main_kv_already_seeded, DSparkDraftWorkspace& ws);

@@ -136,9 +136,29 @@ static __device__ __forceinline__ void csa2_prefill_store_head_row(
     }
 }
 
-// High-occupancy Q-in-register BF16 Tensor Core MQA CSA2 sparse prefill attention
+static __device__ __forceinline__ void csa2_prefill_store_partial_row(
+    float* __restrict__ partial_o, float* __restrict__ partial_ml,
+    const float o_acc[8][4], int row_pair_offset, int s, int gh, int n_heads,
+    int sk, int split_k, int d_base, int t4, float m_val, float l_raw) {
+    constexpr int D = 512;
+    if (gh >= n_heads) return;
+    const size_t slot = (static_cast<size_t>(s) * n_heads + gh) * split_k + sk;
+    if (d_base == 0 && t4 == 0) {
+        partial_ml[slot * 2] = m_val;
+        partial_ml[slot * 2 + 1] = l_raw;
+    }
+    float* po = partial_o + slot * D;
+    #pragma unroll
+    for (int ni = 0; ni < 8; ++ni) {
+        const int d0 = d_base + ni * 8 + t4 * 2;
+        *reinterpret_cast<float2*>(po + d0) =
+            make_float2(o_acc[ni][row_pair_offset], o_acc[ni][row_pair_offset + 1]);
+    }
+}
+
+// High-occupancy Q-in-register BF16 Tensor Core MQA CSA2 sparse attention (prefill & Split-K decode/verify).
 // (HEAD_DIM=512, BH in {16, 24, 32}, BKV=32; 512 threads / 16 warps for BH=24 & 32 -> <= 126 regs, 0-byte PTX spill).
-template <int BH, int THREADS = ((BH >= 24) ? 512 : 256), int MIN_BLOCKS = ((BH == 16) ? 2 : 1)>
+template <int BH, bool SPLIT_K = false, int THREADS = ((BH >= 24) ? 512 : 256), int MIN_BLOCKS = ((BH == 16) ? 2 : 1)>
 __global__ void __launch_bounds__(THREADS, MIN_BLOCKS) csa2_sparse_attn_prefill_tc_kernel(
     const __nv_bfloat16* __restrict__ q,
     const __nv_bfloat16* __restrict__ sw_kv,
@@ -147,11 +167,14 @@ __global__ void __launch_bounds__(THREADS, MIN_BLOCKS) csa2_sparse_attn_prefill_
     const float* __restrict__ attn_sink,
     const int32_t* __restrict__ topk_idxs,
     __nv_bfloat16* __restrict__ out,
+    float* __restrict__ partial_o,
+    float* __restrict__ partial_ml,
     int seqlen,
     int n_heads,
     int sw_len,
     int comp_len,
     int total_topk,
+    int split_k,
     float softmax_scale) {
     static_assert(BH == 16 || BH == 24 || BH == 32, "BH must be 16, 24, or 32");
     constexpr int BH_PAD = (BH == 24) ? 32 : BH;
@@ -225,8 +248,14 @@ __global__ void __launch_bounds__(THREADS, MIN_BLOCKS) csa2_sparse_attn_prefill_
     const int d_base = (wid & 7) * 64;
     const bool has_comp = (comp_kv_fp4 != nullptr && comp_kv_scale != nullptr && comp_len > 0);
 
-    for (int t0 = 0; t0 < total_topk; t0 += BKV) {
-        const int tile_n = min(BKV, total_topk - t0);
+    const int sk = SPLIT_K ? static_cast<int>(blockIdx.z) : 0;
+    const int total_tiles = (total_topk + BKV - 1) / BKV;
+    const int t_beg = SPLIT_K ? ((sk * (total_tiles / split_k) + min(sk, total_tiles % split_k)) * BKV) : 0;
+    const int t_end = SPLIT_K ? min(total_topk, t_beg + ((total_tiles / split_k) + ((sk < (total_tiles % split_k)) ? 1 : 0)) * BKV)
+                              : total_topk;
+
+    for (int t0 = t_beg; t0 < t_end; t0 += BKV) {
+        const int tile_n = min(BKV, t_end - t0);
         const int32_t probe_idx = (lane < tile_n) ? __ldg(idxs + t0 + lane) : -1;
         const bool lane_valid = (probe_idx >= 0) &&
                                 ((probe_idx < sw_len) || (has_comp && (probe_idx - sw_len) < comp_len));
@@ -290,27 +319,39 @@ __global__ void __launch_bounds__(THREADS, MIN_BLOCKS) csa2_sparse_attn_prefill_
 
     const int lh0 = m_off_o + grp;
     const int lh1 = lh0 + 8;
-    if (lh0 < BH) {
-        csa2_prefill_store_head_row(out, attn_sink, o_acc, 0, s, h_base + lh0, n_heads, d_base, t4, s_m[lh0], s_l[lh0]);
-    }
-    if (lh1 < BH) {
-        csa2_prefill_store_head_row(out, attn_sink, o_acc, 2, s, h_base + lh1, n_heads, d_base, t4, s_m[lh1], s_l[lh1]);
+    if constexpr (SPLIT_K) {
+        if (lh0 < BH) {
+            csa2_prefill_store_partial_row(partial_o, partial_ml, o_acc, 0, s, h_base + lh0, n_heads,
+                                           sk, split_k, d_base, t4, s_m[lh0], s_l[lh0]);
+        }
+        if (lh1 < BH) {
+            csa2_prefill_store_partial_row(partial_o, partial_ml, o_acc, 2, s, h_base + lh1, n_heads,
+                                           sk, split_k, d_base, t4, s_m[lh1], s_l[lh1]);
+        }
+    } else {
+        if (lh0 < BH) {
+            csa2_prefill_store_head_row(out, attn_sink, o_acc, 0, s, h_base + lh0, n_heads, d_base, t4, s_m[lh0], s_l[lh0]);
+        }
+        if (lh1 < BH) {
+            csa2_prefill_store_head_row(out, attn_sink, o_acc, 2, s, h_base + lh1, n_heads, d_base, t4, s_m[lh1], s_l[lh1]);
+        }
     }
 }
 
-template <int BH>
+template <int BH, bool SPLIT_K>
 bool launch_csa2_prefill_tc_specialized(
     const __nv_bfloat16* q, const __nv_bfloat16* sw_kv,
     const uint8_t* comp_kv_fp4, const uint8_t* comp_kv_scale,
     const float* attn_sink, const int32_t* topk_idxs, __nv_bfloat16* out,
-    int seqlen, int n_heads, int sw_len, int comp_len, int total_topk,
+    float* partial_o, float* partial_ml,
+    int seqlen, int n_heads, int sw_len, int comp_len, int total_topk, int split_k,
     float softmax_scale, cudaStream_t stream) {
     constexpr size_t kSmem = csa2_prefill_dyn_smem_bytes<BH>();
     constexpr int kThreads = (BH >= 24) ? 512 : 256;
     static bool smem_ok = []() {
         if constexpr (kSmem <= 49152) return true;
         cudaError_t err = cudaFuncSetAttribute(
-            csa2_sparse_attn_prefill_tc_kernel<BH>,
+            csa2_sparse_attn_prefill_tc_kernel<BH, SPLIT_K>,
             cudaFuncAttributeMaxDynamicSharedMemorySize,
             static_cast<int>(kSmem));
         if (err != cudaSuccess) {
@@ -322,13 +363,15 @@ bool launch_csa2_prefill_tc_specialized(
     if (!smem_ok) return false;
     for (int s0 = 0; s0 < seqlen; s0 += 65535) {
         const int cs = std::min(seqlen - s0, 65535);
-        dim3 grid((n_heads + BH - 1) / BH, cs);
-        csa2_sparse_attn_prefill_tc_kernel<BH><<<grid, kThreads, kSmem, stream>>>(
+        dim3 grid((n_heads + BH - 1) / BH, cs, SPLIT_K ? split_k : 1);
+        csa2_sparse_attn_prefill_tc_kernel<BH, SPLIT_K><<<grid, kThreads, kSmem, stream>>>(
             q + static_cast<size_t>(s0) * n_heads * 512,
             sw_kv, comp_kv_fp4, comp_kv_scale, attn_sink,
             topk_idxs + static_cast<size_t>(s0) * total_topk,
             out + static_cast<size_t>(s0) * n_heads * 512,
-            cs, n_heads, sw_len, comp_len, total_topk, softmax_scale);
+            partial_o ? (partial_o + static_cast<size_t>(s0) * n_heads * split_k * 512) : nullptr,
+            partial_ml ? (partial_ml + static_cast<size_t>(s0) * n_heads * split_k * 2) : nullptr,
+            cs, n_heads, sw_len, comp_len, total_topk, split_k, softmax_scale);
         SPARK_KERNEL_CHECK();
     }
     return true;
@@ -338,7 +381,7 @@ bool launch_csa2_prefill_tc_specialized(
 
 namespace detail {
 
-bool try_launch_csa2_sparse_attn_prefill_tc(
+bool try_launch_csa2_sparse_attn_tc(
     const __nv_bfloat16* q,
     const __nv_bfloat16* sw_kv,
     const uint8_t* comp_kv_fp4,
@@ -346,29 +389,49 @@ bool try_launch_csa2_sparse_attn_prefill_tc(
     const float* attn_sink,
     const int32_t* topk_idxs,
     __nv_bfloat16* out,
+    float* partial_o,
+    float* partial_ml,
     int seqlen,
     int n_heads,
     int sw_len,
     int comp_len,
     int total_topk,
+    int split_k,
     float softmax_scale,
     cudaStream_t stream) {
     const bool q_aligned16 = ((reinterpret_cast<uintptr_t>(q) & 15u) == 0u) &&
                              (!sw_kv || ((reinterpret_cast<uintptr_t>(sw_kv) & 15u) == 0u));
-    if (!q_aligned16 || !topk_idxs || seqlen < 16 || total_topk < 16) return false;
+    if (!q_aligned16 || !topk_idxs || seqlen <= 0 || total_topk < 16) return false;
+    if (split_k > 1) {
+        if (!partial_o || !partial_ml || n_heads < 16 || total_topk < 128) return false;
+        if (n_heads <= 16) {
+            return launch_csa2_prefill_tc_specialized<16, true>(
+                q, sw_kv, comp_kv_fp4, comp_kv_scale, attn_sink, topk_idxs, out, partial_o, partial_ml,
+                seqlen, n_heads, sw_len, comp_len, total_topk, split_k, softmax_scale, stream);
+        }
+        if (n_heads <= 24) {
+            return launch_csa2_prefill_tc_specialized<24, true>(
+                q, sw_kv, comp_kv_fp4, comp_kv_scale, attn_sink, topk_idxs, out, partial_o, partial_ml,
+                seqlen, n_heads, sw_len, comp_len, total_topk, split_k, softmax_scale, stream);
+        }
+        return launch_csa2_prefill_tc_specialized<32, true>(
+            q, sw_kv, comp_kv_fp4, comp_kv_scale, attn_sink, topk_idxs, out, partial_o, partial_ml,
+            seqlen, n_heads, sw_len, comp_len, total_topk, split_k, softmax_scale, stream);
+    }
+    if (seqlen < 16) return false;
     if (n_heads <= 16) {
-        return launch_csa2_prefill_tc_specialized<16>(
-            q, sw_kv, comp_kv_fp4, comp_kv_scale, attn_sink, topk_idxs, out,
-            seqlen, n_heads, sw_len, comp_len, total_topk, softmax_scale, stream);
+        return launch_csa2_prefill_tc_specialized<16, false>(
+            q, sw_kv, comp_kv_fp4, comp_kv_scale, attn_sink, topk_idxs, out, nullptr, nullptr,
+            seqlen, n_heads, sw_len, comp_len, total_topk, 1, softmax_scale, stream);
     }
     if (n_heads <= 24) {
-        return launch_csa2_prefill_tc_specialized<24>(
-            q, sw_kv, comp_kv_fp4, comp_kv_scale, attn_sink, topk_idxs, out,
-            seqlen, n_heads, sw_len, comp_len, total_topk, softmax_scale, stream);
+        return launch_csa2_prefill_tc_specialized<24, false>(
+            q, sw_kv, comp_kv_fp4, comp_kv_scale, attn_sink, topk_idxs, out, nullptr, nullptr,
+            seqlen, n_heads, sw_len, comp_len, total_topk, 1, softmax_scale, stream);
     }
-    return launch_csa2_prefill_tc_specialized<32>(
-        q, sw_kv, comp_kv_fp4, comp_kv_scale, attn_sink, topk_idxs, out,
-        seqlen, n_heads, sw_len, comp_len, total_topk, softmax_scale, stream);
+    return launch_csa2_prefill_tc_specialized<32, false>(
+        q, sw_kv, comp_kv_fp4, comp_kv_scale, attn_sink, topk_idxs, out, nullptr, nullptr,
+        seqlen, n_heads, sw_len, comp_len, total_topk, 1, softmax_scale, stream);
 }
 
 }  // namespace detail

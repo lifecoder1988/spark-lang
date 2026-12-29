@@ -886,7 +886,7 @@ bool launch_linear_mxfp8_prequant(
     bool accumulate,
     cudaStream_t stream) {
     if (!x_fp8 || !x_sc || weight.dtype != TensorDType::MXFP8_UE8M0) return false;
-    if (M <= 64 || (K % 64) != 0 || N < 128 || ((M + 63) / 64 > 65535)) return false;
+    if (M <= 0 || (K % 64) != 0 || N < 128 || ((M + 63) / 64 > 65535)) return false;
     if (((reinterpret_cast<uintptr_t>(x_fp8) | reinterpret_cast<uintptr_t>(weight.data)) & 15u) != 0u) return false;
     const auto* wd = static_cast<const uint8_t*>(weight.data);
     const auto* ws = static_cast<const uint8_t*>(weight.scale);
@@ -911,7 +911,7 @@ bool launch_linear_mxfp8_prequant_f32_out(
     bool accumulate,
     cudaStream_t stream) {
     if (!x_fp8 || !x_sc || weight.dtype != TensorDType::MXFP8_UE8M0) return false;
-    if (M <= 64 || (K % 64) != 0 || N < 128 || ((M + 63) / 64 > 65535)) return false;
+    if (M <= 0 || (K % 64) != 0 || N < 128 || ((M + 63) / 64 > 65535)) return false;
     if (((reinterpret_cast<uintptr_t>(x_fp8) | reinterpret_cast<uintptr_t>(weight.data)) & 15u) != 0u) return false;
     const auto* wd = static_cast<const uint8_t*>(weight.data);
     const auto* ws = static_cast<const uint8_t*>(weight.scale);

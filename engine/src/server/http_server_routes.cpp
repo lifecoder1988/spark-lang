@@ -469,7 +469,7 @@ bool OpenAIServer::parse_common_sampling_params(int client_fd,
         if (!v->is_bool()) return fail("'enable_dspark' must be a boolean");
         pr.params.enable_dspark = v->bool_val;
     }
-    pr.params.enable_copy_drafter = (pr.params.temperature <= 0.0f) || RuntimeConfig::global().copy_drafter;
+    pr.params.enable_copy_drafter = true;
     if (const auto* v = root.find("enable_copy_drafter"); v && !v->is_null()) {
         if (!v->is_bool()) return fail("'enable_copy_drafter' must be a boolean");
         pr.params.enable_copy_drafter = v->bool_val;

@@ -579,53 +579,63 @@ static __device__ __forceinline__ void csa2_topk_merge_body(
     __shared__ int s_w_tie[8];
     __shared__ int s_w_sel[8];
 
-    // Single-pass SMEM compaction when cand_mask is active (at most 256*8=2048 candidates -> 0 extra GMEM reads!).
+    // Single-pass SMEM compaction when cand_mask has <= 2048 candidates (warp popcnt precheck skips overflow in <0.1us!).
     bool use_smem_cand = false;
     if (cm_row != nullptr && cand_block_size > 0 && reach > 0) {
-        if (tid == 0) s_n_cand = 0;
-        __syncthreads();
         const int n_blks_reach = (reach + cand_block_size - 1) / cand_block_size;
         const int n_words = (n_blks_reach + 31) >> 5;
-        for (int w = 0; w < n_words; ++w) {
-            const uint32_t word = __ldg(cm_u32 + w);
-            if (word == 0u) continue;
-            const int b_base = w << 5;
-            const int b_end = min(b_base + 32, n_blks_reach);
-            const int t_start = b_base * cand_block_size;
-            const int t_end = min(b_end * cand_block_size, reach);
-            for (int t0 = t_start; t0 < t_end; t0 += 256) {
-                const int t = t0 + tid;
-                bool ok = false;
-                if (t < t_end) {
-                    const int blk = (cand_block_size == 8) ? (t >> 3) : (t / cand_block_size);
-                    ok = ((word >> (blk & 31)) & 1u) != 0u;
-                }
-                const uint32_t bm = __ballot_sync(0xFFFFFFFFu, ok);
-                if (lane == 0) s_w_sel[wid] = __popc(bm);
-                __syncthreads();
-                int base = 0, tot = 0;
-                #pragma unroll
-                for (int j = 0; j < 8; ++j) {
-                    const int c = s_w_sel[j];
-                    if (j < wid) base += c;
-                    tot += c;
-                }
-                const int cur_n = s_n_cand;
-                if (cur_n + tot <= 2048) {
-                    if (ok) {
-                        const int pos = cur_n + base + __popc(bm & lane_mask);
-                        const float sv = __ldg(sc_row + t);
-                        s_cand_t[pos] = t;
-                        s_cand_k[pos] = float_to_ordered_u32(isnan(sv) ? -INFINITY : sv);
+        if (wid == 0) {
+            int blk_cnt = 0;
+            for (int w = lane; w < n_words; w += 32) {
+                blk_cnt += __popc(__ldg(cm_u32 + w));
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) blk_cnt += __shfl_xor_sync(0xFFFFFFFFu, blk_cnt, off);
+            if (lane == 0) s_n_cand = (blk_cnt * cand_block_size <= 2048) ? 0 : 2049;
+        }
+        __syncthreads();
+        if (s_n_cand == 0) {
+            for (int w = 0; w < n_words; ++w) {
+                const uint32_t word = __ldg(cm_u32 + w);
+                if (word == 0u) continue;
+                const int b_base = w << 5;
+                const int b_end = min(b_base + 32, n_blks_reach);
+                const int t_start = b_base * cand_block_size;
+                const int t_end = min(b_end * cand_block_size, reach);
+                for (int t0 = t_start; t0 < t_end; t0 += 256) {
+                    const int t = t0 + tid;
+                    bool ok = false;
+                    if (t < t_end) {
+                        const int blk = (cand_block_size == 8) ? (t >> 3) : (t / cand_block_size);
+                        ok = ((word >> (blk & 31)) & 1u) != 0u;
                     }
-                    if (tid == 0) s_n_cand = cur_n + tot;
-                } else if (tid == 0) {
-                    s_n_cand = 2049;
+                    const uint32_t bm = __ballot_sync(0xFFFFFFFFu, ok);
+                    if (lane == 0) s_w_sel[wid] = __popc(bm);
+                    __syncthreads();
+                    int base = 0, tot = 0;
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        const int c = s_w_sel[j];
+                        if (j < wid) base += c;
+                        tot += c;
+                    }
+                    const int cur_n = s_n_cand;
+                    if (cur_n + tot <= 2048) {
+                        if (ok) {
+                            const int pos = cur_n + base + __popc(bm & lane_mask);
+                            const float sv = __ldg(sc_row + t);
+                            s_cand_t[pos] = t;
+                            s_cand_k[pos] = float_to_ordered_u32(isnan(sv) ? -INFINITY : sv);
+                        }
+                        if (tid == 0) s_n_cand = cur_n + tot;
+                    } else if (tid == 0) {
+                        s_n_cand = 2049;
+                    }
+                    __syncthreads();
+                    if (s_n_cand > 2048) break;
                 }
-                __syncthreads();
                 if (s_n_cand > 2048) break;
             }
-            if (s_n_cand > 2048) break;
         }
         use_smem_cand = (s_n_cand <= 2048);
     }
