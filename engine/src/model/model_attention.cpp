@@ -219,7 +219,8 @@ void DeepSeekV41Model::attn_update_kv_source_compressor(int layer_id, const __nv
 
     const int base_g = kc.comp_len;
     const auto* idx_wk = weights_->find(pfx + "indexer.wk.weight");
-    detail::check_comp_kv_capacity(kc, cfg_, idx_wk != nullptr, base_g, new_groups, "run_attention_kv_slice");
+    detail::ensure_comp_kv_capacity(kc, cfg_, ratio, rope_len_, idx_wk != nullptr,
+                                    base_g, new_groups, stream_, "run_attention_kv_slice");
 
     auto* lat_norm = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(new_groups) * cfg_.head_dim);
     detail::launch_rmsnorm_tensor(comp_lat, weights_->get(pfx + "compressor.norm.weight"),
@@ -290,22 +291,27 @@ bool DeepSeekV41Model::attn_select_sparse_candidates(
         }
 
         const bool build_cand = (need_cand && layer_id == cfg_.candidate_source_layer_id);
+        const size_t cm_row_bytes = detail::cand_mask_row_bytes(comp_len, cfg_.candidate_block_size);
         uint8_t* base_cand_mask = nullptr;
         if (build_cand) {
-            const size_t need_cm = static_cast<size_t>(full_end) * comp_len;
+            const size_t need_cm = static_cast<size_t>(full_end) * cm_row_bytes;
             if (shared_cand_mask_dev_.bytes() < need_cm) shared_cand_mask_dev_.allocate(need_cm);
             shared_candidates_width_ = comp_len;
             shared_cand_seqlen_ = full_end;
-            base_cand_mask = shared_cand_mask_dev_.as<uint8_t>() + static_cast<size_t>(row_off) * comp_len;
+            base_cand_mask = shared_cand_mask_dev_.as<uint8_t>() + static_cast<size_t>(row_off) * cm_row_bytes;
         } else if (need_cand && cfg_.candidate_source_layer_id >= 0 &&
                    layer_id > cfg_.candidate_source_layer_id &&
                    shared_candidates_width_ == comp_len && shared_cand_seqlen_ == full_end) {
-            base_cand_mask = shared_cand_mask_dev_.as<uint8_t>() + static_cast<size_t>(row_off) * comp_len;
+            base_cand_mask = shared_cand_mask_dev_.as<uint8_t>() + static_cast<size_t>(row_off) * cm_row_bytes;
         }
 
-        constexpr size_t kMaxIdxScFloats = 8ULL * 1024 * 1024;  // 32 MiB strip cap
-        int strip_rows = static_cast<int>(std::max<size_t>(32, (kMaxIdxScFloats / static_cast<size_t>(comp_len)) & ~size_t(31)));
-        strip_rows = std::min(seqlen, strip_rows);
+        const size_t scratch_free = (scratch_.capacity() > scratch_.used()) ? (scratch_.capacity() - scratch_.used()) : 0;
+        const size_t max_idx_floats = std::min<size_t>(
+            8ULL * 1024 * 1024, std::max<size_t>(static_cast<size_t>(comp_len), scratch_free / (2 * sizeof(float))));
+        size_t max_rows_fit = max_idx_floats / static_cast<size_t>(comp_len);
+        if (max_rows_fit >= 32) max_rows_fit &= ~size_t(31);
+        else if (max_rows_fit >= 8) max_rows_fit &= ~size_t(7);
+        int strip_rows = std::min(seqlen, static_cast<int>(std::max<size_t>(1, max_rows_fit)));
         auto* idx_sc = scratch_.alloc<float>(static_cast<size_t>(strip_rows) * comp_len);
         const float hw_scale = 1.0f / (std::sqrt(static_cast<float>(cfg_.index_head_dim)) *
                                        std::sqrt(static_cast<float>(cfg_.index_n_heads)));
@@ -320,7 +326,7 @@ bool DeepSeekV41Model::attn_select_sparse_candidates(
             if (need_sc_ar) {
                 comm_->all_reduce_sum_f32(idx_sc, static_cast<size_t>(cs) * comp_len, stream_);
             }
-            uint8_t* strip_cm = base_cand_mask ? (base_cand_mask + static_cast<size_t>(s0) * comp_len) : nullptr;
+            uint8_t* strip_cm = base_cand_mask ? (base_cand_mask + static_cast<size_t>(s0) * cm_row_bytes) : nullptr;
             if (build_cand) {
                 kernels::launch_csa2_gpu_cand_blocks(idx_sc, strip_cm, cs, comp_len, start_pos + s0, ratio,
                                                      cfg_.candidate_block_size, cfg_.candidate_topk_blocks, stream_);
@@ -328,7 +334,8 @@ bool DeepSeekV41Model::attn_select_sparse_candidates(
             kernels::launch_csa2_gpu_topk_merge(
                 idx_sc, strip_cm, topk_out + static_cast<size_t>(s0) * total_topk,
                 cs, start_pos + s0, cfg_.sliding_window, sw_len, sw_topk, comp_len, comp_topk,
-                ratio, /*mode=*/0, stream_, (sw_hist_len >= 0) ? (sw_hist_len + s0) : -1, 0);
+                ratio, /*mode=*/0, stream_, (sw_hist_len >= 0) ? (sw_hist_len + s0) : -1, 0,
+                cfg_.candidate_block_size);
         }
         merge_mode = 0;
         shared_topk_seqlen_ = full_end;

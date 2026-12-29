@@ -103,8 +103,8 @@ struct ModelConfig {
     int vision_min_pixels = 295936;  // 544 * 544
     float vision_max_wh_ratio = 0.0f;
 
-    // Runtime sizing
-    int runtime_max_seq_len = 32768;
+    // Runtime sizing (compressed KV starts at 32K slots and grows dynamically up to 1M)
+    int runtime_max_seq_len = 1048576;
     int runtime_max_batch = 4;
 
     bool is_kv_source(int layer_id) const;

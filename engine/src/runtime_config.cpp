@@ -102,6 +102,11 @@ RuntimeConfig RuntimeConfig::from_env() {
     c.radix_cache_mb         = static_cast<size_t>(parse_long_env("SPARK_RADIX_CACHE_MB", 2048, 0, 32768));
     c.engram_cache_mb        = static_cast<size_t>(parse_long_env("SPARK_ENGRAM_CACHE_MB", 512, 1, 16384));
     c.allow_synthetic_engram = parse_bool_env("SPARK_ALLOW_SYNTHETIC_ENGRAM", false);
+    c.max_seq_len            = static_cast<int>(parse_long_env("SPARK_MAX_SEQ_LEN", 0, 0, 1048576));
+    if (c.max_seq_len > 0 && c.max_seq_len < 128) {
+        throw std::invalid_argument("Out-of-range value for SPARK_MAX_SEQ_LEN: " +
+                                    std::to_string(c.max_seq_len) + " (expected 0 or [128, 1048576])");
+    }
     if (const char* pc_env = std::getenv("SPARK_PREFILL_CHUNK"); pc_env && pc_env[0] != '\0') {
         c.prefill_chunk_explicit = true;
     }
@@ -184,6 +189,7 @@ uint64_t RuntimeConfig::cluster_consistency_hash() const {
     fnv1a_val(h, static_cast<uint8_t>(disable_radix_cache));
     fnv1a_val(h, static_cast<uint64_t>(radix_cache_mb));
     fnv1a_val(h, static_cast<uint8_t>(allow_synthetic_engram));
+    fnv1a_val(h, static_cast<int32_t>(max_seq_len));
     fnv1a_val(h, static_cast<int32_t>(prefill_chunk));
     fnv1a_val(h, static_cast<uint8_t>(disable_pyramid_prefill));
     fnv1a_val(h, static_cast<uint8_t>(fp4_tc_prefill));
@@ -215,6 +221,7 @@ std::string RuntimeConfig::summary() const {
         << ", pdl=" << (!disable_pdl ? "on" : "off")
         << ", radix_cache=" << (!disable_radix_cache ? std::to_string(radix_cache_mb) + "MiB" : "off")
         << ", engram_cache=" << engram_cache_mb << "MiB"
+        << ", max_seq_len=" << (max_seq_len > 0 ? std::to_string(max_seq_len) : "auto")
         << ", prefill_chunk=" << prefill_chunk
         << ", pyramid_prefill=" << (!disable_pyramid_prefill ? "on" : "off")
         << ", fp4_tc_prefill=" << (fp4_tc_prefill ? "on" : "off")

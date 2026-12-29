@@ -679,7 +679,7 @@ void launch_csa2_indexer_scores(
     int start_pos = -1,
     int ratio = 0);
 
-// 100% GPU Level-1 Candidate Block Selection (zero host sync!)
+// 100% GPU Level-1 Candidate Block Selection (4B-aligned bitpacked uint32 block mask, zero host sync!)
 void launch_csa2_gpu_cand_blocks(
     const float* scores,
     uint8_t* cand_mask_out,
@@ -692,6 +692,8 @@ void launch_csa2_gpu_cand_blocks(
     cudaStream_t stream);
 
 // 100% GPU Sliding-Window + Level-2 Sparse Top-K Merge (linear [hist|cur] when sw_hist_len >= 0).
+// When cand_block_size > 0, `cand_mask` is a 4B-aligned bitpacked block mask from launch_csa2_gpu_cand_blocks;
+// when cand_block_size <= 0, `cand_mask` is a legacy [seqlen, comp_len] byte mask.
 void launch_csa2_gpu_topk_merge(
     const float* scores,
     const uint8_t* cand_mask,
@@ -707,7 +709,8 @@ void launch_csa2_gpu_topk_merge(
     int mode,
     cudaStream_t stream,
     int sw_hist_len = -1,
-    int sw_len_delta = 0);
+    int sw_len_delta = 0,
+    int cand_block_size = 0);
 
 // Tree-DSpark 2-branch causal Top-K merge (Trunk+BranchA in [0..len_a-1], divergent BranchB in [len_a..total_seqlen-1]).
 void launch_csa2_tree_2branch_topk_merge(
@@ -766,7 +769,7 @@ struct alignas(16) BatchAttnTokenDesc {
     const uint8_t* comp_kv_fp4;
     const uint8_t* comp_kv_scale;
     const float* idx_scores;   // [comp_len] row for this token (or nullptr)
-    const uint8_t* cand_mask;  // [comp_len] row for this token (or nullptr)
+    const uint8_t* cand_mask;  // bitpacked block mask row (or legacy [comp_len] byte row / nullptr)
     int32_t* topk_idxs;        // [sw_topk + comp_topk] row in slot's shared_topk_idxs_dev
     int32_t local_s;           // 0 .. slice_seqlen - 1
     int32_t start_pos;         // slice start_pos
@@ -811,7 +814,8 @@ void launch_csa2_batched_topk_merge(
     int total_tokens,
     int win,
     int ratio,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    int cand_block_size = 0);
 
 void launch_csa2_batched_sparse_attn(
     const __nv_bfloat16* q,

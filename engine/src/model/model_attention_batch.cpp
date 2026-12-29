@@ -20,7 +20,7 @@ void update_slot_cand_mask_and_merge_mode(const ModelConfig& cfg, int layer_id, 
                       layer_id > cfg.candidate_source_layer_id &&
                       cand_width == comp_len && cand_seqlen == seqlen);
     if (is_cand_src && need_cand) {
-        const size_t need_cm = static_cast<size_t>(seqlen) * comp_len;
+        const size_t need_cm = static_cast<size_t>(seqlen) * detail::cand_mask_row_bytes(comp_len, cfg.candidate_block_size);
         if (cand_mask_buf.bytes() < need_cm) cand_mask_buf.allocate(need_cm);
         kernels::launch_csa2_gpu_cand_blocks(idx_sc, cand_mask_buf.as<uint8_t>(), seqlen, comp_len,
                                              start_pos, ratio, cfg.candidate_block_size,
@@ -143,7 +143,10 @@ void DeepSeekV41Model::attn_batch_scatter_comp_groups(
         auto& kc = batch_slots_[sl.slot_idx].kv_caches[layer_id];
         const int ng = (ratio == 1) ? len : (((sl.start_pos + len) / 2) - (sl.start_pos / 2));
         const int base_g = kc.comp_len;
-        if (ng > 0) detail::check_comp_kv_capacity(kc, cfg_, idx_wk != nullptr, base_g, ng, "run_attention_kv_batch");
+        if (ng > 0) {
+            detail::ensure_comp_kv_capacity(kc, cfg_, ratio, rope_len_, idx_wk != nullptr,
+                                            base_g, ng, stream_, "run_attention_kv_batch");
+        }
         for (int g = 0; g < ng; ++g) {
             const int dst_g = base_g + g;
             h_gpos[g_cur] = dst_g * ratio;
@@ -321,11 +324,12 @@ void DeepSeekV41Model::attn_batch_dispatch_sparse(
         if (slot.shared_topk_idxs_dev.bytes() < need_topk_bytes) slot.shared_topk_idxs_dev.allocate(need_topk_bytes);
         int32_t* slot_topk_base = slot.shared_topk_idxs_dev.as<int32_t>();
 
+        const size_t cm_row_bytes = detail::cand_mask_row_bytes(comp_len, cfg_.candidate_block_size);
         for (int s = 0; s < len; ++s) {
             h_tok_descs[off + s] = kernels::BatchAttnTokenDesc{
                 sw_kv_ptr, comp_fp4_ptr, comp_sc_ptr,
                 slice_idx_sc ? (slice_idx_sc + static_cast<size_t>(s) * comp_len) : nullptr,
-                slice_cand_mask ? (slice_cand_mask + static_cast<size_t>(s) * comp_len) : nullptr,
+                slice_cand_mask ? (slice_cand_mask + static_cast<size_t>(s) * cm_row_bytes) : nullptr,
                 slot_topk_base + static_cast<size_t>(s) * slot_total_topk,
                 s, sl.start_pos, sw_len, sw_topk, comp_len, comp_topk, sw_hist_len, merge_mode};
         }
@@ -333,7 +337,7 @@ void DeepSeekV41Model::attn_batch_dispatch_sparse(
 
     SPARK_CUDA_CHECK(cudaMemcpyAsync(d_st, h_st, sw_bytes + tok_bytes, cudaMemcpyHostToDevice, stream_));
     kernels::launch_csa2_batched_sw_kv(kv_norm, d_sw_descs, n_active, cfg_.head_dim, win, win_cap, stream_);
-    kernels::launch_csa2_batched_topk_merge(d_tok_descs, total_tokens, win, ratio, stream_);
+    kernels::launch_csa2_batched_topk_merge(d_tok_descs, total_tokens, win, ratio, stream_, cfg_.candidate_block_size);
 
     const auto* sink_t = weights_->find(pfx + "attn_sink");
     kernels::launch_csa2_batched_sparse_attn(

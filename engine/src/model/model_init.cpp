@@ -41,6 +41,9 @@ DeepSeekV41Model::DeepSeekV41Model(std::shared_ptr<WeightStore> weights,
                                    std::shared_ptr<Communicator> comm)
     : weights_(std::move(weights)), comm_(std::move(comm)), cfg_(weights_->config()) {
     const auto& rcfg = RuntimeConfig::global();
+    if (rcfg.max_seq_len > 0) {
+        cfg_.runtime_max_seq_len = std::min(rcfg.max_seq_len, std::max(1, cfg_.max_position_embeddings));
+    }
     if (rcfg.disable_decode_graph) use_decode_graph_ = false;
     if (rcfg.disable_radix_cache) use_radix_cache_ = false;
     if (rcfg.rdma_fp32) use_bf16_rdma_ = false;
@@ -185,7 +188,7 @@ void DeepSeekV41Model::init_rope_and_kv_caches() {
         kc.window_kv.zero(stream_);
         if (cfg_.is_kv_source(l)) {
             const int ratio = std::max(1, cfg_.compress_ratio(l));
-            const int comp_slots = std::max(1, (rope_len_ + ratio - 1) / ratio);
+            const int comp_slots = detail::initial_comp_kv_slots(rope_len_, ratio, cfg_.dspark_block_size);
             kc.comp_kv_fp4.allocate(static_cast<size_t>(comp_slots) * (cfg_.head_dim / 2));
             kc.comp_kv_scale.allocate(static_cast<size_t>(comp_slots) * (cfg_.head_dim / 16));
             kc.index_k.allocate(static_cast<size_t>(comp_slots) * cfg_.index_head_dim * sizeof(__nv_bfloat16));
@@ -596,6 +599,7 @@ void DeepSeekV41Model::reset_kv_cache() {
     }
     for (auto& mkv : mtp_window_kv_) mkv.zero(stream_);
     SPARK_CUDA_CHECK(cudaStreamSynchronize(stream_));
+    detail::shrink_oversized_kv_buffers(kv_caches_, shared_cand_mask_dev_, cfg_, rope_len_);
 }
 
 void DeepSeekV41Model::clear_radix_cache() {
@@ -732,6 +736,8 @@ void DeepSeekV41Model::restore_kv_snapshot(const RadixKVSnapshot& snap,
             kc.comp_score_ring_dev.zero(stream_);
         }
         if (cfg_.is_kv_source(l) && src.comp_len > 0) {
+            detail::ensure_comp_kv_capacity(kc, cfg_, cfg_.compress_ratio(l), rope_len_,
+                                            !src.index_k.empty(), 0, src.comp_len, stream_, "restore_kv_snapshot");
             SPARK_CUDA_CHECK(cudaMemcpyAsync(kc.comp_kv_fp4.data(), src.comp_kv_fp4.data(),
                                              src.comp_kv_fp4.size(), cudaMemcpyHostToDevice, stream_));
             SPARK_CUDA_CHECK(cudaMemcpyAsync(kc.comp_kv_scale.data(), src.comp_kv_scale.data(),

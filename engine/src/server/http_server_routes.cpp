@@ -236,7 +236,8 @@ bool parse_tools_and_choice_opts(const JsonValue& root, ChatRenderOptions& rende
 std::string OpenAIServer::handle_models() const {
     std::ostringstream oss;
     oss << "{\"object\":\"list\",\"data\":[{\"id\":\"" << json_escape(served_model_name_)
-        << "\",\"object\":\"model\",\"owned_by\":\"spark-lang\"}]}";
+        << "\",\"object\":\"model\",\"owned_by\":\"spark-lang\",\"max_model_len\":"
+        << model_.config().runtime_max_seq_len << "}]}";
     return oss.str();
 }
 

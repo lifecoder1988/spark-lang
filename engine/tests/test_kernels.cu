@@ -3641,7 +3641,71 @@ int test_wave6_large_m_and_ldmatrix_kernels() {
         cudaFreeHost(m_tx_seq); cudaFreeHost(m_rx_seq);
         cudaFreeHost(m_cnt); cudaFreeHost(m_abort);
     }
-    std::cout << "[PASS] test_wave6_large_m_and_ldmatrix_kernels (128x128 ldmatrix MXFP8 + prequant 0-ULP, Large-M MoE w13/y_strip w2, 64x64 Causal Indexer, Multi-CTA C2C)\n";
+    // 5. Bitpacked uint32 Level-1 cand_blocks + cand_block_size>0 topk_merge exact parity vs expanded byte mask
+    {
+        const int S = 3, comp_len = 520, blk_sz = 8, topk_b = 12, win = 8, sw_len = 32, sw_topk = 8, comp_topk = 16;
+        const int start_pos = 517;  // reach = 518, 519, 520 -> nblk=65 spans 3 uint32 words (1-bit tail word)
+        const int nblk = (comp_len + blk_sz - 1) / blk_sz;
+        const int n_words = (nblk + 31) / 32;
+        std::vector<float> hsc(static_cast<size_t>(S) * comp_len);
+        for (int s = 0; s < S; ++s) {
+            for (int t = 0; t < comp_len; ++t) {
+                hsc[static_cast<size_t>(s) * comp_len + t] = std::sin(t * 0.37f + s * 1.13f) + 0.0005f * t;
+            }
+        }
+        GpuBuffer dsc(hsc.size() * sizeof(float));
+        GpuBuffer dmask_bits(static_cast<size_t>(S) * n_words * sizeof(uint32_t));
+        GpuBuffer dmask_bytes(static_cast<size_t>(S) * comp_len);
+        GpuBuffer dout_bits(static_cast<size_t>(S) * (sw_topk + comp_topk) * sizeof(int32_t));
+        GpuBuffer dout_bytes(static_cast<size_t>(S) * (sw_topk + comp_topk) * sizeof(int32_t));
+        SPARK_CUDA_CHECK(cudaMemcpy(dsc.data(), hsc.data(), hsc.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+        // Fast path: keep_b >= nblk_reach -> exact nblk_reach low bits set, remaining tail bits 0
+        kernels::launch_csa2_gpu_cand_blocks(dsc.as<float>(), dmask_bits.as<uint8_t>(), S, comp_len,
+                                             start_pos, 1, blk_sz, 100, nullptr);
+        SPARK_CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<uint32_t> hbits(static_cast<size_t>(S) * n_words);
+        SPARK_CUDA_CHECK(cudaMemcpy(hbits.data(), dmask_bits.data(), hbits.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+        for (int s = 0; s < S; ++s) {
+            ASSERT_TRUE(hbits[s * n_words + 0] == 0xFFFFFFFFu &&
+                        hbits[s * n_words + 1] == 0xFFFFFFFFu &&
+                        hbits[s * n_words + 2] == 0x00000001u,
+                        "Bitpacked cand_blocks full-reach mask mismatch");
+        }
+
+        // General radix-select path: bitpacked mask expanded to bytes must produce bit-exact topk_merge output
+        kernels::launch_csa2_gpu_cand_blocks(dsc.as<float>(), dmask_bits.as<uint8_t>(), S, comp_len,
+                                             start_pos, 1, blk_sz, topk_b, nullptr);
+        SPARK_CUDA_CHECK(cudaDeviceSynchronize());
+        SPARK_CUDA_CHECK(cudaMemcpy(hbits.data(), dmask_bits.data(), hbits.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+        std::vector<uint8_t> hbytes(static_cast<size_t>(S) * comp_len, 0);
+        for (int s = 0; s < S; ++s) {
+            int set_blks = 0;
+            for (int b = 0; b < nblk; ++b) {
+                const bool on = ((hbits[s * n_words + (b >> 5)] >> (b & 31)) & 1u) != 0u;
+                if (on) ++set_blks;
+                for (int t = b * blk_sz; t < std::min((b + 1) * blk_sz, comp_len); ++t) {
+                    hbytes[static_cast<size_t>(s) * comp_len + t] = on ? 1u : 0u;
+                }
+            }
+            ASSERT_TRUE(set_blks == topk_b && (hbits[s * n_words + 2] & ~1u) == 0u,
+                        "Bitpacked cand_blocks selected block count or unused tail bits mismatch");
+        }
+        SPARK_CUDA_CHECK(cudaMemcpy(dmask_bytes.data(), hbytes.data(), hbytes.size(), cudaMemcpyHostToDevice));
+        kernels::launch_csa2_gpu_topk_merge(dsc.as<float>(), dmask_bits.as<uint8_t>(), dout_bits.as<int32_t>(),
+                                            S, start_pos, win, sw_len, sw_topk, comp_len, comp_topk,
+                                            1, 0, nullptr, -1, 0, blk_sz);
+        kernels::launch_csa2_gpu_topk_merge(dsc.as<float>(), dmask_bytes.as<uint8_t>(), dout_bytes.as<int32_t>(),
+                                            S, start_pos, win, sw_len, sw_topk, comp_len, comp_topk,
+                                            1, 0, nullptr, -1, 0, 0);
+        SPARK_CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<int32_t> gob(static_cast<size_t>(S) * (sw_topk + comp_topk));
+        std::vector<int32_t> goy(gob.size());
+        SPARK_CUDA_CHECK(cudaMemcpy(gob.data(), dout_bits.data(), gob.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+        SPARK_CUDA_CHECK(cudaMemcpy(goy.data(), dout_bytes.data(), goy.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+        ASSERT_TRUE(gob == goy, "Bitpacked vs legacy byte cand_mask topk_merge mismatch");
+    }
+    std::cout << "[PASS] test_wave6_large_m_and_ldmatrix_kernels (128x128 ldmatrix MXFP8 + prequant 0-ULP, Large-M MoE w13/y_strip w2, 64x64 Causal Indexer, Multi-CTA C2C, Bitpacked L1 CandMask)\n";
     return 0;
 }
 

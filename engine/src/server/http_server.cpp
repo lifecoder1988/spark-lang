@@ -646,7 +646,9 @@ void OpenAIServer::serve(const std::string& host, int port) {
     bound_port_.store(actual_port);
 
     SPARK_LOG_INFO("OpenAI API listening on http://" << host << ":" << actual_port
-                   << "/v1 (model=" << served_model_name_ << ", max_batch=" << max_batch_
+                   << "/v1 (model=" << served_model_name_
+                   << ", max_seq_len=" << model_.config().runtime_max_seq_len
+                   << ", max_batch=" << max_batch_
                    << ", auth=" << (api_key_.empty() ? "off" : "bearer") << ")");
 
     std::thread accept_th;

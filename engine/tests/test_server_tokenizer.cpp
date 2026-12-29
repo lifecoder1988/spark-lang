@@ -785,6 +785,13 @@ int test_runtime_config() {
         std::cerr << "FAIL: invalid SPARK_PREFILL_CHUNK was not rejected\n";
         return 1;
     }
+    ::setenv("SPARK_MAX_SEQ_LEN", "131072", 1);
+    RuntimeConfig c_128k = RuntimeConfig::from_env();
+    ::unsetenv("SPARK_MAX_SEQ_LEN");
+    if (c_128k.max_seq_len != 131072 || c_128k.cluster_consistency_hash() == c_base.cluster_consistency_hash()) {
+        std::cerr << "FAIL: SPARK_MAX_SEQ_LEN=131072 failed parse or cluster hash check\n";
+        return 1;
+    }
     std::cout << "[PASS] test_runtime_config\n";
     return 0;
 }

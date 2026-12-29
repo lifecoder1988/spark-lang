@@ -439,21 +439,26 @@ __global__ void csa2_gpu_cand_blocks_kernel(
     int lane = tid & 31;
     uint32_t lane_mask = (1u << lane) - 1u;
     int reach = (ratio > 0) ? min((start_pos + s + 1) / ratio, comp_len) : 0;
-    int nblk = (comp_len + block_size - 1) / block_size;
-    int nblk_reach = (reach > 0) ? ((reach + block_size - 1) / block_size) : 0;
-    int keep_b = min(topk_blocks, nblk);
-    int last_b = (reach > 0) ? ((reach - 1) / block_size) : -1;
+    const int nblk = (comp_len + block_size - 1) / block_size;
+    const int n_words = (nblk + 31) / 32;
+    const int nblk_reach = (reach > 0) ? ((reach + block_size - 1) / block_size) : 0;
+    const int keep_b = min(topk_blocks, nblk);
+    const int last_b = (reach > 0) ? ((reach - 1) / block_size) : -1;
 
     const float* sc_row = scores + static_cast<size_t>(s) * comp_len;
-    uint8_t* mask_row = cand_mask_out + static_cast<size_t>(s) * comp_len;
+    uint32_t* mask_u32 = reinterpret_cast<uint32_t*>(cand_mask_out) + static_cast<size_t>(s) * n_words;
 
     if (keep_b <= 0 || reach <= 0) {
-        for (int t = tid; t < comp_len; t += 256) mask_row[t] = 0;
+        for (int w = tid; w < n_words; w += 256) mask_u32[w] = 0u;
         return;
     }
     if (keep_b >= nblk_reach) {
-        const int mask_end = min(nblk_reach * block_size, comp_len);
-        for (int t = tid; t < comp_len; t += 256) mask_row[t] = (t < mask_end) ? 1 : 0;
+        for (int w = tid; w < n_words; w += 256) {
+            const int b_base = w * 32;
+            mask_u32[w] = (b_base + 32 <= nblk_reach)
+                              ? 0xFFFFFFFFu
+                              : ((b_base < nblk_reach) ? ((1u << (nblk_reach - b_base)) - 1u) : 0u);
+        }
         return;
     }
 
@@ -475,11 +480,8 @@ __global__ void csa2_gpu_cand_blocks_kernel(
         block_score_u32,
         thresh, rem_ties);
 
-    __shared__ int s_tie_used;
     __shared__ int s_w_tie[8];
-    if (tid == 0) s_tie_used = 0;
-    __syncthreads();
-
+    int tie_used = 0;
     for (int b0 = 0; b0 < nblk; b0 += 256) {
         int b = b0 + tid;
         bool is_gt = false, is_tie = false;
@@ -499,14 +501,12 @@ __global__ void csa2_gpu_cand_blocks_kernel(
             if (w < wid) tie_base += wc;
             tie_tot += wc;
         }
-        const uint8_t sel = (is_gt || (is_tie && (s_tie_used + tie_base + tie_in_warp < rem_ties))) ? 1 : 0;
-        if (tid == 0) s_tie_used += tie_tot;
+        const bool sel = (b < nblk) && (is_gt || (is_tie && (tie_used + tie_base + tie_in_warp < rem_ties)));
+        const uint32_t sel_word = __ballot_sync(0xFFFFFFFFu, sel);
+        tie_used += tie_tot;
+        const int w_idx = (b0 >> 5) + wid;
+        if (lane == 0 && w_idx < n_words) mask_u32[w_idx] = sel_word;
         __syncthreads();
-        if (b < nblk) {
-            int beg = b * block_size;
-            int end = min(beg + block_size, comp_len);
-            for (int t = beg; t < end; ++t) mask_row[t] = sel;
-        }
     }
 }
 
@@ -524,7 +524,8 @@ static __device__ __forceinline__ void csa2_topk_merge_body(
     int ratio,
     int mode,
     int sw_hist_len,
-    int sw_len_delta = 0) {
+    int sw_len_delta = 0,
+    int cand_block_size = 0) {
     int tid = threadIdx.x;
 
     int cur_pos = start_pos + s;
@@ -578,13 +579,21 @@ static __device__ __forceinline__ void csa2_topk_merge_body(
     const int lane = tid & 31;
     const uint32_t lane_mask = (1u << lane) - 1u;
 
+    const uint32_t* cm_u32 = (cand_block_size > 0) ? reinterpret_cast<const uint32_t*>(cm_row) : nullptr;
+    auto is_cand_ok = [&](int t) -> bool {
+        if (!cm_row) return true;
+        if (cand_block_size <= 0) return cm_row[t] != 0;
+        const int blk = (cand_block_size == 8) ? (t >> 3) : (t / cand_block_size);
+        return ((__ldg(cm_u32 + (blk >> 5)) >> (blk & 31)) & 1u) != 0u;
+    };
+
     __shared__ int s_hist[256];
     uint32_t thresh = 0u;
     int rem_ties = 0;
     if (reach > 0) {
         csa2_radix_select_kth_u32(
             reach, comp_topk, tid, s_hist,
-            [&](int t) { return !cm_row || cm_row[t] != 0; },
+            [&](int t) { return is_cand_ok(t); },
             [&](int t) {
                 const float sv = __ldg(sc_row + t);
                 return float_to_ordered_u32(isnan(sv) ? -INFINITY : sv);
@@ -605,7 +614,7 @@ static __device__ __forceinline__ void csa2_topk_merge_body(
     for (int t0 = 0; t0 < reach; t0 += 256) {
         const int t = t0 + tid;
         bool is_gt = false, is_tie = false;
-        const bool valid = (t < reach) && (!cm_row || cm_row[t] != 0);
+        const bool valid = (t < reach) && is_cand_ok(t);
         if (valid) {
             const float sv = __ldg(sc_row + t);
             const uint32_t u = float_to_ordered_u32(isnan(sv) ? -INFINITY : sv);
@@ -663,24 +672,29 @@ __global__ void csa2_gpu_topk_merge_kernel(
     int ratio,
     int mode,
     int sw_hist_len,
-    int sw_len_delta) {
+    int sw_len_delta,
+    int cand_block_size) {
     const int s = blockIdx.x;
     const int total_topk = sw_topk + comp_topk;
     const float* sc_row = scores ? (scores + static_cast<size_t>(s) * comp_len) : nullptr;
-    const uint8_t* cm_row = cand_mask ? (cand_mask + static_cast<size_t>(s) * comp_len) : nullptr;
+    const size_t cm_row_bytes = (cand_block_size > 0)
+        ? (static_cast<size_t>(((comp_len + cand_block_size - 1) / cand_block_size + 31) / 32) * sizeof(uint32_t))
+        : static_cast<size_t>(comp_len);
+    const uint8_t* cm_row = cand_mask ? (cand_mask + static_cast<size_t>(s) * cm_row_bytes) : nullptr;
     csa2_topk_merge_body(sc_row, cm_row, out_idxs + static_cast<size_t>(s) * total_topk,
                          s, start_pos, win, sw_len, sw_topk, comp_len, comp_topk, ratio,
-                         mode, sw_hist_len, sw_len_delta);
+                         mode, sw_hist_len, sw_len_delta, cand_block_size);
 }
 
 __global__ void csa2_batched_topk_merge_kernel(
     const BatchAttnTokenDesc* __restrict__ descs,
     int win,
-    int ratio) {
+    int ratio,
+    int cand_block_size) {
     const BatchAttnTokenDesc d = descs[blockIdx.x];
     csa2_topk_merge_body(d.idx_scores, d.cand_mask, d.topk_idxs,
                          d.local_s, d.start_pos, win, d.sw_len, d.sw_topk,
-                         d.comp_len, d.comp_topk, ratio, d.merge_mode, d.sw_hist_len);
+                         d.comp_len, d.comp_topk, ratio, d.merge_mode, d.sw_hist_len, 0, cand_block_size);
 }
 
 __global__ void compressor_pool_r2_kernel(
@@ -896,6 +910,9 @@ void launch_csa2_gpu_cand_blocks(
     if (block_size <= 0) {
         throw std::invalid_argument("launch_csa2_gpu_cand_blocks: block_size must be > 0");
     }
+    if ((reinterpret_cast<uintptr_t>(cand_mask_out) & 3u) != 0u) {
+        throw std::invalid_argument("launch_csa2_gpu_cand_blocks: cand_mask_out must be 4-byte aligned");
+    }
     if (seqlen <= 0 || comp_len <= 0) return;
     csa2_gpu_cand_blocks_kernel<<<seqlen, 256, 0, stream>>>(
         scores, cand_mask_out, comp_len, start_pos, ratio, block_size, topk_blocks);
@@ -917,11 +934,12 @@ void launch_csa2_gpu_topk_merge(
     int mode,
     cudaStream_t stream,
     int sw_hist_len,
-    int sw_len_delta) {
+    int sw_len_delta,
+    int cand_block_size) {
     if (seqlen <= 0) return;
     csa2_gpu_topk_merge_kernel<<<seqlen, 256, 0, stream>>>(
         scores, cand_mask, out_idxs, start_pos, win, sw_len, sw_topk, comp_len, comp_topk,
-        ratio, mode, sw_hist_len, sw_len_delta);
+        ratio, mode, sw_hist_len, sw_len_delta, cand_block_size);
     SPARK_KERNEL_CHECK();
 }
 
@@ -930,9 +948,10 @@ void launch_csa2_batched_topk_merge(
     int total_tokens,
     int win,
     int ratio,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    int cand_block_size) {
     if (total_tokens <= 0) return;
-    csa2_batched_topk_merge_kernel<<<total_tokens, 256, 0, stream>>>(descs, win, ratio);
+    csa2_batched_topk_merge_kernel<<<total_tokens, 256, 0, stream>>>(descs, win, ratio, cand_block_size);
     SPARK_KERNEL_CHECK();
 }
 

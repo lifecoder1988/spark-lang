@@ -1156,6 +1156,42 @@ int test_pyramid_prefill_and_post_ttft_radix_parity() {
         }
     }
 
+    // Verify SPARK_MAX_SEQ_LEN overrides .spkw runtime_max_seq_len and dynamically grows compressed KV past 32K slots
+    {
+        ::setenv("SPARK_MAX_SEQ_LEN", "36000", 1);
+        RuntimeConfig::reload_from_env();
+        DeepSeekV41Model model_ov(ws, comm);
+        ::unsetenv("SPARK_MAX_SEQ_LEN");
+        RuntimeConfig::reload_from_env();
+        if (model_ov.config().runtime_max_seq_len != 36000) {
+            std::cerr << "FAIL: SPARK_MAX_SEQ_LEN=36000 did not override runtime_max_seq_len (got "
+                      << model_ov.config().runtime_max_seq_len << ")\n";
+            return 1;
+        }
+        model_ov.reset_kv_cache();
+        std::vector<int32_t> chunk_toks(4096);
+        int pos = 0;
+        for (int ci = 0; ci < 8; ++ci) {
+            for (int i = 0; i < 4096; ++i) chunk_toks[static_cast<size_t>(i)] = ((pos + i) * 13 + 7) % (c.vocab_size - 2) + 2;
+            (void)model_ov.forward_logits(chunk_toks, pos);
+            pos += 4096;
+        }
+        std::vector<int32_t> tail_toks(768);
+        for (int i = 0; i < 768; ++i) tail_toks[static_cast<size_t>(i)] = ((pos + i) * 13 + 7) % (c.vocab_size - 2) + 2;
+        auto tail_logits = model_ov.forward_logits(tail_toks, pos);
+        pos += 768;
+        auto dec_logits = model_ov.forward_logits({11}, pos);
+        bool finite_ok = !tail_logits.empty() && !dec_logits.empty();
+        for (float v : dec_logits) {
+            if (!std::isfinite(v)) { finite_ok = false; break; }
+        }
+        if (!finite_ok) {
+            std::cerr << "FAIL: dynamic compressed KV growth past 32K produced non-finite logits\n";
+            return 1;
+        }
+        model_ov.reset_kv_cache();
+    }
+
     std::cout << "[PASS] test_pyramid_prefill_and_post_ttft_radix_parity (7L Light-Cone Pyramid + cand_mask+row_off + sw_len_delta + Odd/Even Post-TTFT Radix = 0.000000 BIT_EXACT)\n";
     return 0;
 }

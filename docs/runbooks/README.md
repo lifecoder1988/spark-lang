@@ -70,6 +70,7 @@ curl -sf http://127.0.0.1:8888/metrics
 | `SPARK_DISABLE_PDL` | `0` | **是** | 设为 `1` 禁用 Blackwell Programmatic Dependent Launch（PDL 尾头重叠） |
 | `SPARK_DISABLE_RADIX_CACHE` | `0` | **是** | 设为 `1` 禁用 RadixAttention 前缀复用 |
 | `SPARK_ALLOW_SYNTHETIC_ENGRAM` | `0` | **是** | 仅调试用：允许生产大模型缺失 `engram_meta.bin` 时降级 |
+| `SPARK_MAX_SEQ_LEN` | `0`（沿用模型默认 `1048576`） | **是** | 覆盖运行期上下文上限（`0` 或 `[128, 1048576]`，自动裁剪不超过模型 `max_position_embeddings`；压缩 KV 初始仅分配 32K 槽位，超 32K 按需倍增至 1M 并在 `reset_kv_cache` 自动回缩） |
 | `SPARK_PREFILL_CHUNK` | `4096` | **是** | Prefill 分块长度 `[64, 32768]`（Native TP=3 且全节点 `MemAvailable >= 12 GiB` 时自动升至 `16384` 单块执行） |
 | `SPARK_DISABLE_PYRAMID_PREFILL` | `0` | **是** | 设为 `1` 禁用解码尾层（L21–L39）因果光锥金字塔无损裁剪 |
 | `SPARK_FP4_TC_PREFILL` | `0` | **是** | 设为 `1` 启用 GB10 原生 `mxf4.m16n8k64`（`FP4 × FP4`，446.8 TFLOPS）MoE Prefill 加速模式 |

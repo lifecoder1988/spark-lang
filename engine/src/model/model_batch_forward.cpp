@@ -44,7 +44,7 @@ void DeepSeekV41Model::ensure_batch_slot(int slot_idx) {
         kc.window_kv.zero(stream_);
         if (cfg_.is_kv_source(l)) {
             const int ratio = std::max(1, cfg_.compress_ratio(l));
-            const int comp_slots = std::max(1, (eff_rope_len + ratio - 1) / ratio);
+            const int comp_slots = detail::initial_comp_kv_slots(eff_rope_len, ratio, cfg_.dspark_block_size);
             kc.comp_kv_fp4.allocate(static_cast<size_t>(comp_slots) * (cfg_.head_dim / 2));
             kc.comp_kv_scale.allocate(static_cast<size_t>(comp_slots) * (cfg_.head_dim / 16));
             kc.index_k.allocate(static_cast<size_t>(comp_slots) * cfg_.index_head_dim * sizeof(__nv_bfloat16));

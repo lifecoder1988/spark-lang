@@ -150,6 +150,33 @@ void test_runtime_config_and_redaction() {
     CHECK_TRUE(threw, "out-of-range SPARK_PREFILL_CHUNK rejected");
     ::unsetenv("SPARK_PREFILL_CHUNK");
     ::unsetenv("SPARK_API_KEY");
+
+    // SPARK_MAX_SEQ_LEN validation, summary, cluster hash & 1M ModelConfig default/clamp
+    CHECK_TRUE(ModelConfig{}.runtime_max_seq_len == 1048576, "default ModelConfig runtime_max_seq_len is 1M");
+    CHECK_TRUE(ModelConfig::from_json_string("{\"max_position_embeddings\":4096}").runtime_max_seq_len == 4096,
+               "ModelConfig clamps default runtime_max_seq_len to max_position_embeddings");
+    CHECK_TRUE(ModelConfig::from_json_string("{\"max_position_embeddings\":1048576}").runtime_max_seq_len == 1048576,
+               "ModelConfig preserves 1M runtime_max_seq_len when max_position_embeddings=1M");
+    RuntimeConfig c_auto = RuntimeConfig::from_env();
+    CHECK_TRUE(c_auto.max_seq_len == 0 && c_auto.summary().find("max_seq_len=auto") != std::string::npos,
+               "default SPARK_MAX_SEQ_LEN=0 auto");
+    ::setenv("SPARK_MAX_SEQ_LEN", "262144", 1);
+    RuntimeConfig c_256k = RuntimeConfig::from_env();
+    CHECK_TRUE(c_256k.max_seq_len == 262144 && c_256k.summary().find("max_seq_len=262144") != std::string::npos,
+               "SPARK_MAX_SEQ_LEN=262144 parsed");
+    CHECK_TRUE(c_256k.cluster_consistency_hash() != c_auto.cluster_consistency_hash(),
+               "SPARK_MAX_SEQ_LEN perturbs cluster consistency hash");
+    for (const char* bad_v : {"64", "1048577", "-1"}) {
+        ::setenv("SPARK_MAX_SEQ_LEN", bad_v, 1);
+        bool bad_threw = false;
+        try {
+            (void)RuntimeConfig::from_env();
+        } catch (const std::invalid_argument&) {
+            bad_threw = true;
+        }
+        CHECK_TRUE(bad_threw, "out-of-range SPARK_MAX_SEQ_LEN rejected");
+    }
+    ::unsetenv("SPARK_MAX_SEQ_LEN");
 }
 
 void test_tokenizer_injection_and_utf8_stream(const Tokenizer& tok) {

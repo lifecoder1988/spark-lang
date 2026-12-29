@@ -176,18 +176,84 @@ inline void update_adaptive_dspark_thresh(float& ema_accept_rate,
     }
 }
 
-inline void check_comp_kv_capacity(const LayerKVCache& kc, const ModelConfig& cfg, bool has_idx_wk,
-                                   int base_g, int new_groups, const char* caller) {
-    const size_t fp4_row_b = static_cast<size_t>(cfg.head_dim / 2);
-    const size_t sc_row_b = static_cast<size_t>(cfg.head_dim / 16);
-    const size_t idx_row_b = static_cast<size_t>(cfg.index_head_dim) * sizeof(__nv_bfloat16);
-    size_t comp_slots = (fp4_row_b > 0 && sc_row_b > 0)
-                            ? std::min(kc.comp_kv_fp4.bytes() / fp4_row_b, kc.comp_kv_scale.bytes() / sc_row_b)
-                            : 0;
-    if (has_idx_wk && idx_row_b > 0) comp_slots = std::min(comp_slots, kc.index_k.bytes() / idx_row_b);
-    if (base_g < 0 || static_cast<size_t>(base_g + new_groups) > comp_slots) {
+inline size_t cand_mask_row_bytes(int comp_len, int block_size) noexcept {
+    if (comp_len <= 0) return 0;
+    if (block_size <= 0) return static_cast<size_t>(comp_len);
+    const size_t nblk = (static_cast<size_t>(comp_len) + static_cast<size_t>(block_size) - 1u) /
+                        static_cast<size_t>(block_size);
+    return ((nblk + 31u) / 32u) * sizeof(uint32_t);
+}
+
+inline int initial_comp_kv_slots(int rope_len, int ratio, int dspark_block_size) noexcept {
+    const int eff_ratio = std::max(1, ratio);
+    const int pad = std::max(32, dspark_block_size + 8);
+    const int init_seq = std::min(std::max(1, rope_len), 32768 + pad);
+    return std::max(1, (init_seq + eff_ratio - 1) / eff_ratio);
+}
+
+inline void ensure_comp_kv_capacity(LayerKVCache& kc, const ModelConfig& cfg, int ratio, int rope_len,
+                                    bool has_idx_wk, int base_g, int new_groups, cudaStream_t stream,
+                                    const char* caller) {
+    const int eff_ratio = std::max(1, ratio);
+    const int max_slots = std::max(1, (std::max(1, rope_len) + eff_ratio - 1) / eff_ratio);
+    if (base_g < 0 || new_groups < 0 || base_g > max_slots || new_groups > max_slots - base_g) {
         throw std::out_of_range(std::string("CSA2 compressed KV cache capacity exceeded in ") + caller);
     }
+    const size_t need = static_cast<size_t>(base_g) + static_cast<size_t>(new_groups);
+    const size_t fp4_rb = static_cast<size_t>(cfg.head_dim / 2);
+    const size_t sc_rb = static_cast<size_t>(cfg.head_dim / 16);
+    const size_t idx_rb = static_cast<size_t>(cfg.index_head_dim) * sizeof(__nv_bfloat16);
+    size_t cur = (fp4_rb > 0 && sc_rb > 0)
+                     ? std::min(kc.comp_kv_fp4.requested_bytes() / fp4_rb,
+                                kc.comp_kv_scale.requested_bytes() / sc_rb)
+                     : 0;
+    if (has_idx_wk && idx_rb > 0) cur = std::min(cur, kc.index_k.requested_bytes() / idx_rb);
+    if (need <= cur) return;
+
+    const size_t target = std::min(static_cast<size_t>(max_slots),
+                                   std::max(need, std::max<size_t>(1, cur) * 2u));
+    GpuBuffer new_fp4(target * fp4_rb);
+    GpuBuffer new_sc(target * sc_rb);
+    GpuBuffer new_idx;
+    if (idx_rb > 0) new_idx.allocate(target * idx_rb);
+    if (base_g > 0) {
+        const size_t bg = static_cast<size_t>(base_g);
+        if (kc.comp_kv_fp4.requested_bytes() >= bg * fp4_rb) {
+            SPARK_CUDA_CHECK(cudaMemcpyAsync(new_fp4.data(), kc.comp_kv_fp4.data(),
+                                             bg * fp4_rb, cudaMemcpyDeviceToDevice, stream));
+        }
+        if (kc.comp_kv_scale.requested_bytes() >= bg * sc_rb) {
+            SPARK_CUDA_CHECK(cudaMemcpyAsync(new_sc.data(), kc.comp_kv_scale.data(),
+                                             bg * sc_rb, cudaMemcpyDeviceToDevice, stream));
+        }
+        if (idx_rb > 0 && kc.index_k.requested_bytes() >= bg * idx_rb) {
+            SPARK_CUDA_CHECK(cudaMemcpyAsync(new_idx.data(), kc.index_k.data(),
+                                             bg * idx_rb, cudaMemcpyDeviceToDevice, stream));
+        }
+    }
+    SPARK_CUDA_CHECK(cudaStreamSynchronize(stream));
+    kc.comp_kv_fp4 = std::move(new_fp4);
+    kc.comp_kv_scale = std::move(new_sc);
+    if (idx_rb > 0) kc.index_k = std::move(new_idx);
+}
+
+inline void shrink_oversized_kv_buffers(std::vector<LayerKVCache>& kv_caches, GpuBuffer& shared_cand_mask,
+                                        const ModelConfig& cfg, int rope_len) {
+    const int pad = std::max(32, cfg.dspark_block_size + 8);
+    const size_t fp4_rb = static_cast<size_t>(cfg.head_dim / 2);
+    for (int l : cfg.kv_source_layer_ids) {
+        if (l < 0 || l >= static_cast<int>(kv_caches.size()) || fp4_rb == 0) continue;
+        const int eff_ratio = std::max(1, cfg.compress_ratio(l));
+        const int init_slots = initial_comp_kv_slots(rope_len, eff_ratio, cfg.dspark_block_size);
+        const int keep_slots = std::max(init_slots, (131072 + pad + eff_ratio - 1) / eff_ratio);
+        auto& kc = kv_caches[static_cast<size_t>(l)];
+        if (kc.comp_kv_fp4.requested_bytes() / fp4_rb > static_cast<size_t>(keep_slots)) {
+            kc.comp_kv_fp4.allocate(static_cast<size_t>(init_slots) * fp4_rb);
+            kc.comp_kv_scale.allocate(static_cast<size_t>(init_slots) * (cfg.head_dim / 16));
+            kc.index_k.allocate(static_cast<size_t>(init_slots) * cfg.index_head_dim * sizeof(__nv_bfloat16));
+        }
+    }
+    if (shared_cand_mask.requested_bytes() > (64ULL << 20)) shared_cand_mask.release();
 }
 
 inline void project_indexer_qw(const ModelConfig& cfg, const MappedTensor& idx_wqb, const MappedTensor& idx_wp,

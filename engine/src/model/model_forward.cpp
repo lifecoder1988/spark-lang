@@ -279,7 +279,9 @@ void DeepSeekV41Model::validate_and_record_images(const std::vector<int32_t>& to
     if (images && !images->empty()) {
         if ((!vision_encoder_ || !vision_encoder_->is_available()) &&
             weights_->has("vision.patch_embed.proj.weight") && weights_->has("aligner.w2.weight")) {
+            const int keep_max_seq = cfg_.runtime_max_seq_len;
             cfg_ = weights_->config();
+            cfg_.runtime_max_seq_len = keep_max_seq;
             vision_encoder_ = std::make_unique<VisionEncoder>(*weights_, cfg_);
         }
         const int vp = cfg_.vision_patch_size;

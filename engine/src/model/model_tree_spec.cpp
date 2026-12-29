@@ -186,9 +186,8 @@ void DeepSeekV41Model::tree_update_kv_source_compressor(int layer_id,
     const auto* idx_wk = weights_->find(pfx + "indexer.wk.weight");
     const size_t fp4_rb = static_cast<size_t>(cfg_.head_dim / 2);
     const size_t sc_rb = static_cast<size_t>(cfg_.head_dim / 16);
-    if (static_cast<size_t>(base_g + total_ng) * fp4_rb > kc.comp_kv_fp4.bytes()) {
-        throw std::out_of_range("Tree-DSpark compressed KV capacity exceeded");
-    }
+    detail::ensure_comp_kv_capacity(kc, cfg_, ratio, rope_len_, idx_wk != nullptr,
+                                    base_g, total_ng, stream_, "tree_update_kv_source_compressor");
 
     auto* lat_norm = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(total_ng) * cfg_.head_dim);
     detail::launch_rmsnorm_tensor(comp_lat, weights_->get(pfx + "compressor.norm.weight"),

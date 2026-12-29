@@ -29,6 +29,7 @@ struct RuntimeConfig {
     size_t radix_cache_mb = 2048;        // SPARK_RADIX_CACHE_MB
     size_t engram_cache_mb = 512;        // SPARK_ENGRAM_CACHE_MB
     bool allow_synthetic_engram = false; // SPARK_ALLOW_SYNTHETIC_ENGRAM
+    int max_seq_len = 0;                 // SPARK_MAX_SEQ_LEN (0 = model default, else [128, 1048576])
     int prefill_chunk = 4096;            // SPARK_PREFILL_CHUNK [64, 32768]
     bool prefill_chunk_explicit = false; // True when SPARK_PREFILL_CHUNK was explicitly set in env
     bool disable_pyramid_prefill = false; // SPARK_DISABLE_PYRAMID_PREFILL

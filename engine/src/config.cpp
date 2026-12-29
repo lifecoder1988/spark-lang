@@ -268,6 +268,9 @@ ModelConfig ModelConfig::from_json_string(const std::string& json) {
     }
     parse_text_config_fields(text_json, c);
     parse_vision_config_fields(json, vision_json, c);
+    if (c.max_position_embeddings > 0 && c.runtime_max_seq_len > c.max_position_embeddings) {
+        c.runtime_max_seq_len = c.max_position_embeddings;
+    }
     return c;
 }
 
