@@ -373,7 +373,35 @@ void DeepSeekV41Model::run_attention_kv_batch(
     if (total_tokens <= 0 || slices.empty()) return;
     const int n_active = attn_batch_check_fast_path(layer_id, total_tokens, slices, offsets);
     if (n_active <= 0) {
-        for (size_t si = 0; si < slices.size(); ++si) {
+        // Sarathi mixed prefill+decode fast path: batch contiguous leading decode slices (len < 16) together!
+        size_t dec_end_si = 0;
+        int dec_tokens = 0;
+        while (dec_end_si < slices.size() && slices[dec_end_si].tokens.size() < 16) {
+            dec_tokens += static_cast<int>(slices[dec_end_si].tokens.size());
+            ++dec_end_si;
+        }
+        size_t fallback_start = 0;
+        if (dec_end_si >= 2 && dec_tokens > 0 && dec_end_si < slices.size()) {
+            std::vector<BatchSlice> dec_slices(slices.begin(), slices.begin() + dec_end_si);
+            std::vector<int> dec_offs(offsets.begin(), offsets.begin() + dec_end_si);
+            const int dec_n_act = attn_batch_check_fast_path(layer_id, dec_tokens, dec_slices, dec_offs);
+            if (dec_n_act >= 2) {
+                const size_t dec_mark = scratch_.mark();
+                const int ratio = cfg_.compress_ratio(layer_id);
+                const float* cos_tbl = (ratio > 0) ? rope_cos_comp_.as<float>() : rope_cos_sw_.as<float>();
+                const float* sin_tbl = (ratio > 0) ? rope_sin_comp_.as<float>() : rope_sin_sw_.as<float>();
+                if (ratio > 0 && cfg_.is_kv_source(layer_id)) {
+                    int ng = 0;
+                    auto* lat = attn_batch_compute_comp_latents(layer_id, dec_tokens, dec_n_act, ratio, x_norm, dec_slices, dec_offs, ng);
+                    attn_batch_scatter_comp_groups(layer_id, ng, ratio, lat, cos_tbl, sin_tbl, dec_slices);
+                }
+                float* idx_sc = attn_batch_compute_indexer_scores(layer_id, dec_tokens, x_norm, qr_norm, pos_dev, cos_tbl, sin_tbl, dec_slices, dec_offs);
+                attn_batch_dispatch_sparse(layer_id, dec_tokens, dec_n_act, q, kv_norm, idx_sc, attn_o, dec_slices, dec_offs);
+                scratch_.restore(dec_mark);
+                fallback_start = dec_end_si;
+            }
+        }
+        for (size_t si = fallback_start; si < slices.size(); ++si) {
             const auto& sl = slices[si];
             const int len = static_cast<int>(sl.tokens.size());
             if (len == 0) continue;

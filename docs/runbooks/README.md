@@ -87,7 +87,7 @@ curl -sf http://127.0.0.1:8888/metrics
 | `SPARK_RDMA_ASYNC_DOORBELL` | `1` | **是** | 启用 ConnectX-7 NVLink-C2C 零主机阻塞异步 GPU 门铃代理与 GPU 端等待归约 |
 | `SPARK_KEEP_FULL_ENGRAM_WKV` | `0` | **是** | 设为 `1` 禁止 2× Spark 对 `engram.wkv` 列分片 |
 | `SPARK_KEEP_FULL_ATTN` | `0` | **是** | 设为 `1` 禁止 2× Spark 在线对注意力投影张量按头分片 |
-| `SPARK_ATTN_SMALL_RANK` | `-1` | **是** | 调试小秩注意力头数上限 `[-1, 15]`（`-1` 为不限制） |
+| `SPARK_ATTN_SMALL_RANK` | `-1` | **是** | TP=3 非均分注意力（`24/24/16` 头）中指定分配较小组（`16` 头）的 rank 索引 `[-1, 15]`（`-1` 默认放在最高 rank；建议指向负载最重节点消除木桶拖尾） |
 | `SPARK_KEEP_BF16_HEAD` | `0` | **是** | 设为 `1` 保留 `head.weight` 为 BF16（禁止 2× 自动 MXFP8 转换） |
 | `SPARK_MXFP8_HEAD` | `0` | **是** | 设为 `1` 强制在线将 `head.weight` 转换为 MXFP8 块缩放格式 |
 | `SPARK_PROFILE` | `0` | 否 | 启用 Decode / 端到端逐阶段 CUDA 耗时剖析输出 |

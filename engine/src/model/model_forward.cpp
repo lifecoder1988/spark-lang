@@ -430,7 +430,7 @@ std::future<void> DeepSeekV41Model::start_single_engram_prefetch(
                 const int in_dim = local_cols * cfg_.engram_head_dim;
                 const int lid = (ei < cfg_.engram_layer_ids.size()) ? cfg_.engram_layer_ids[ei] : -1;
                 const auto* wkv_ptr = (lid >= 0) ? weights_->find("layers." + std::to_string(lid) + ".engram.wkv.weight") : nullptr;
-                const bool use_raw_mxfp8 = (seqlen > 64 && wkv_ptr && wkv_ptr->dtype == TensorDType::MXFP8_UE8M0 &&
+                const bool use_raw_mxfp8 = (seqlen >= 32 && wkv_ptr && wkv_ptr->dtype == TensorDType::MXFP8_UE8M0 &&
                                             engram_tables_[ei]->is_mxfp8() && (in_dim % 64) == 0 && out_dim >= 128 &&
                                             (use_bf16_rdma_ || !wkv_sharded || comm_->world_size() == 1));
                 EngramPrefetchResult res;
@@ -470,7 +470,12 @@ const uint8_t* DeepSeekV41Model::embed_and_splice_vision(const std::vector<int32
     }
     auto* tok_dev = scratch_.alloc<int32_t>(seqlen);
     auto* emb_dev = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(seqlen) * D);
-    SPARK_CUDA_CHECK(cudaMemcpyAsync(tok_dev, tokens.data(), seqlen * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
+    {
+        const size_t tb = static_cast<size_t>(seqlen) * sizeof(int32_t);
+        auto* tok_pin = reinterpret_cast<int32_t*>(alloc_batch_host_staging(tb));
+        std::memcpy(tok_pin, tokens.data(), tb);
+        SPARK_CUDA_CHECK(cudaMemcpyAsync(tok_dev, tok_pin, tb, cudaMemcpyHostToDevice, stream_));
+    }
 
     int v_count = 0;
     ModelConfig::shard_range(cfg_.vocab_size, comm_->rank(), comm_->world_size(), out_v_start, v_count);
@@ -626,7 +631,8 @@ std::vector<float> DeepSeekV41Model::forward_internal(const std::vector<int32_t>
                                                       const std::vector<ImageInput>* images,
                                                       int gpu_topk,
                                                       std::vector<kernels::TopKPair>* out_topk_pairs,
-                                                      bool compute_logits) {
+                                                      bool compute_logits,
+                                                      bool skip_decoder_layers) {
     if (start_pos < 0 || start_pos > rope_len_) {
         throw std::invalid_argument("DeepSeekV41Model::forward_internal: start_pos out of [0, rope_len_] bounds");
     }
@@ -652,8 +658,7 @@ std::vector<float> DeepSeekV41Model::forward_internal(const std::vector<int32_t>
     const uint8_t* active_img_mask_dev = embed_and_splice_vision(
         tokens, start_pos, has_chunk_images, images, chunk_img_mask, v_start);
 
-    const int D = cfg_.hidden_size;
-    const int hc = cfg_.hc_mult;
+    const int D = cfg_.hidden_size, hc = cfg_.hc_mult;
     const bool capture_main = (capture_main_hidden_dev && has_dspark_ && !cfg_.dspark_target_layer_ids.empty());
     const int n_targets = static_cast<int>(cfg_.dspark_target_layer_ids.size());
     const int block_pad = std::max((radix_cache_ ? radix_cache_->block_tokens() : 4) + 4, 8);
@@ -663,25 +668,24 @@ std::vector<float> DeepSeekV41Model::forward_internal(const std::vector<int32_t>
         const size_t need_mh = static_cast<size_t>(cap_rows) * n_targets * D * sizeof(__nv_bfloat16);
         if (main_hidden_dev_.bytes() < need_mh) { invalidate_decode_graphs(); main_hidden_dev_.allocate(need_mh); }
     }
-
-    if (pos_dev_.bytes() < static_cast<size_t>(seqlen) * sizeof(int32_t)) {
-        invalidate_decode_graphs();
-        pos_dev_.allocate(static_cast<size_t>(seqlen) * sizeof(int32_t));
-    }
+    const size_t pb = static_cast<size_t>(seqlen) * sizeof(int32_t);
+    if (pos_dev_.bytes() < pb) { invalidate_decode_graphs(); pos_dev_.allocate(pb); }
     {
         std::vector<int32_t> pos_h;
         fill_active_positions(start_pos, seqlen, pos_h);
-        SPARK_CUDA_CHECK(cudaMemcpyAsync(pos_dev_.data(), pos_h.data(),
-                                         static_cast<size_t>(seqlen) * sizeof(int32_t),
-                                         cudaMemcpyHostToDevice, stream_));
+        auto* pos_pin = reinterpret_cast<int32_t*>(alloc_batch_host_staging(pb));
+        std::memcpy(pos_pin, pos_h.data(), pb);
+        SPARK_CUDA_CHECK(cudaMemcpyAsync(pos_dev_.data(), pos_pin, pb, cudaMemcpyHostToDevice, stream_));
     }
 
     const int last_full_layer = compute_last_full_pyramid_layer(cfg_);
     const int tail_keep = cfg_.sliding_window + std::max(4, block_pad);
-    const bool can_pyramid = (!all_logits && !is_tree_spec_active() &&
-                              !RuntimeConfig::disable_pyramid_prefill_fast() &&
-                              cfg_.sliding_window > 0 && seqlen > tail_keep &&
+    const bool no_pyr_off = (!all_logits && !is_tree_spec_active() && !RuntimeConfig::disable_pyramid_prefill_fast());
+    const bool can_pyramid = (no_pyr_off && cfg_.sliding_window > 0 && seqlen > tail_keep &&
                               last_full_layer < cfg_.num_hidden_layers - 1);
+    const int layer_limit = (skip_decoder_layers && no_pyr_off && !compute_logits && !capture_main &&
+                             last_full_layer >= 0 && last_full_layer < cfg_.num_hidden_layers - 1)
+                                ? (last_full_layer + 1) : cfg_.num_hidden_layers;
     const bool use_prefill_xnorm_pipe =
         (seqlen > kMaxGraphM || !use_decode_graph_ || profile_enabled_ || active_img_mask_dev != nullptr);
     __nv_bfloat16* shared_x_norm = nullptr;
@@ -692,7 +696,7 @@ std::vector<float> DeepSeekV41Model::forward_internal(const std::vector<int32_t>
         shared_x_norm = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(seqlen) * D);
         layer_base_mark = scratch_.mark();
     }
-    for (int l = 0; l < cfg_.num_hidden_layers; ) {
+    for (int l = 0; l < layer_limit; ) {
         if (!use_prefill_xnorm_pipe && !can_pyramid) {
             const int ran = try_run_decode_super_graph_span(l, seqlen, start_pos, capture_main, n_targets);
             if (ran > 0) {

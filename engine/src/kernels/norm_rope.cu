@@ -851,29 +851,30 @@ void launch_argmax_f32_doorbell(
     SPARK_KERNEL_CHECK();
 }
 
+namespace detail {
+void launch_topk_stage1_radix_f32(
+    const float* logits, TopKPair* stage1_out, int rows, int local_vocab,
+    int vocab_start, int k, int num_chunks, cudaStream_t stream);
+}  // namespace detail
+
 void launch_topk_f32(
-    const float* logits,
-    TopKPair* out_pairs,
-    TopKPair* stage1_scratch,
-    int rows,
-    int local_vocab,
-    int vocab_start,
-    int k,
-    cudaStream_t stream) {
+    const float* logits, TopKPair* out_pairs, TopKPair* stage1_scratch,
+    int rows, int local_vocab, int vocab_start, int k, cudaStream_t stream) {
     if (rows <= 0 || local_vocab <= 0 || k <= 0) return;
     const int num_chunks = (local_vocab + kTopKChunkElems - 1) / kTopKChunkElems;
-    if (num_chunks == 1) {
-        topk_stage1_f32_kernel<<<dim3(1, rows), 256, 0, stream>>>(
-            logits, out_pairs, local_vocab, vocab_start, k, 1);
+    const bool use_radix = (k > 4 && k <= 256);
+    TopKPair* s1_dst = (num_chunks == 1) ? out_pairs : stage1_scratch;
+    if (use_radix) {
+        detail::launch_topk_stage1_radix_f32(logits, s1_dst, rows, local_vocab, vocab_start, k, num_chunks, stream);
+    } else {
+        topk_stage1_f32_kernel<<<dim3(num_chunks, rows), 256, 0, stream>>>(
+            logits, s1_dst, local_vocab, vocab_start, k, num_chunks);
         SPARK_KERNEL_CHECK();
-        return;
     }
-    topk_stage1_f32_kernel<<<dim3(num_chunks, rows), 256, 0, stream>>>(
-        logits, stage1_scratch, local_vocab, vocab_start, k, num_chunks);
-    SPARK_KERNEL_CHECK();
-    topk_stage2_f32_kernel<<<rows, 256, 0, stream>>>(
-        stage1_scratch, out_pairs, num_chunks * k, k);
-    SPARK_KERNEL_CHECK();
+    if (num_chunks > 1) {
+        topk_stage2_f32_kernel<<<rows, 256, 0, stream>>>(stage1_scratch, out_pairs, num_chunks * k, k);
+        SPARK_KERNEL_CHECK();
+    }
 }
 
 void launch_parallel_embedding(

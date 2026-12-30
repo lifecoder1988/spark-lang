@@ -172,7 +172,7 @@ static __device__ __forceinline__ void hc_rmsnorm_apply_gmem_vec8(
     }
 }
 
-void launch_hc_mixes_proj_multi(
+int launch_hc_mixes_proj_multi(
     const __nv_bfloat16* x,
     const float* hc_fn,
     float* raw_mix,

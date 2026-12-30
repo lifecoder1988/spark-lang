@@ -186,5 +186,55 @@ void launch_c2c_wait_doorbell_rel(
     uint64_t rel_offset,
     cudaStream_t stream);
 
+// Wave 11C: Fused single-launch C2C doorbell wait + deterministic BF16 2/3-rank dual-rail reduction.
+// Eliminates 80 standalone wait_doorbell launches/step on Decode (<= 256 KiB) with PDL chaining.
+void launch_c2c_wait_add2_dual_bf16_rel(
+    __nv_bfloat16* dst,
+    const __nv_bfloat16* rx0,
+    size_t c0,
+    const __nv_bfloat16* rx1,
+    size_t c1,
+    const uint64_t* rx_seq_dev,
+    const uint64_t* base_seq_dev,
+    uint64_t rel_offset,
+    cudaStream_t stream);
+
+void launch_c2c_wait_add3_dual_bf16_rel(
+    __nv_bfloat16* dst,
+    const __nv_bfloat16* lo0,
+    const __nv_bfloat16* hi0,
+    size_t c0,
+    const __nv_bfloat16* lo1,
+    const __nv_bfloat16* hi1,
+    size_t c1,
+    int dst_rank_pos,
+    const uint64_t* rx_seq_dev,
+    const uint64_t* base_seq_dev,
+    uint64_t rel_offset,
+    cudaStream_t stream);
+
+void launch_c2c_wait_add2_dual_bf16_abs(
+    __nv_bfloat16* dst,
+    const __nv_bfloat16* rx0,
+    size_t c0,
+    const __nv_bfloat16* rx1,
+    size_t c1,
+    const uint64_t* rx_seq_dev,
+    uint64_t target_seq,
+    cudaStream_t stream);
+
+void launch_c2c_wait_add3_dual_bf16_abs(
+    __nv_bfloat16* dst,
+    const __nv_bfloat16* lo0,
+    const __nv_bfloat16* hi0,
+    size_t c0,
+    const __nv_bfloat16* lo1,
+    const __nv_bfloat16* hi1,
+    size_t c1,
+    int dst_rank_pos,
+    const uint64_t* rx_seq_dev,
+    uint64_t target_seq,
+    cudaStream_t stream);
+
 }  // namespace kernels
 }  // namespace spark

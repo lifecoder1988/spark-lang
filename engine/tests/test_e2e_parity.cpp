@@ -1332,7 +1332,57 @@ int test_pyramid_prefill_and_post_ttft_radix_parity() {
         }
     }
 
-    std::cout << "[PASS] test_pyramid_prefill_and_post_ttft_radix_parity (7L Light-Cone Pyramid + cand_mask+row_off + sw_len_delta + Odd/Even Post-TTFT Radix = 0.000000 BIT_EXACT)\n";
+    // Wave 11A + 12B + 12C E2E Parity:
+    // 1. skip_decoder_layers chunked prefill (chunk=64, plen=160 -> final chunk 32 > cone_first_dec=24) bit-exact vs non-skip.
+    // 2. Long-ctx SuperGraph (comp_len=80 > index_topk=8 with decoder index_source L4/L6) bit-exact vs eager decode.
+    // 3. Sarathi mixed prefill+decode (C=3 staggered: 24, 30, 140) bit-exact vs single-stream generate.
+    {
+        ::setenv("SPARK_PREFILL_CHUNK", "64", 1);
+        RuntimeConfig::reload_from_env();
+        DeepSeekV41Model model_w12(ws, comm);
+        ::setenv("SPARK_DISABLE_DECODE_GRAPH", "1", 1);
+        ::setenv("SPARK_DISABLE_PYRAMID_PREFILL", "1", 1);
+        RuntimeConfig::reload_from_env();
+        DeepSeekV41Model model_ref(ws, comm);
+        ::unsetenv("SPARK_DISABLE_DECODE_GRAPH");
+        ::unsetenv("SPARK_DISABLE_PYRAMID_PREFILL");
+        ::unsetenv("SPARK_PREFILL_CHUNK");
+        RuntimeConfig::reload_from_env();
+
+        std::vector<int32_t> p_long(160), p_s0(24), p_s1(30), p_s2(140);
+        for (int i = 0; i < 160; ++i) p_long[static_cast<size_t>(i)] = (i * 19 + 7) % (c.vocab_size - 2) + 2;
+        for (int i = 0; i < 24; ++i) p_s0[static_cast<size_t>(i)] = (i * 13 + 5) % (c.vocab_size - 2) + 2;
+        for (int i = 0; i < 30; ++i) p_s1[static_cast<size_t>(i)] = (i * 23 + 11) % (c.vocab_size - 2) + 2;
+        for (int i = 0; i < 140; ++i) p_s2[static_cast<size_t>(i)] = (i * 29 + 3) % (c.vocab_size - 2) + 2;
+
+        GenerationParams gp_w12;
+        gp_w12.max_new_tokens = 8;
+        gp_w12.temperature = 0.0f;
+        gp_w12.enable_radix_cache = false;
+        gp_w12.enable_dspark = true;
+        gp_w12.dspark_adaptive = false;
+        gp_w12.dspark_conf_threshold = 0.0f;
+
+        auto out_w12 = model_w12.generate(p_long, gp_w12, nullptr);
+        auto out_ref = model_ref.generate(p_long, gp_w12, nullptr);
+        if (out_w12 != out_ref) {
+            std::cerr << "FAIL: Wave 11A skip_decoder_layers / Wave 12B Long-Ctx SuperGraph mismatch vs eager ref!\n";
+            return 1;
+        }
+
+        GenerationParams gp_b = gp_w12;
+        gp_b.enable_dspark = false;
+        auto r0 = model_ref.generate(p_s0, gp_b, nullptr);
+        auto r1 = model_ref.generate(p_s1, gp_b, nullptr);
+        auto r2 = model_ref.generate(p_s2, gp_b, nullptr);
+        auto bres = model_w12.generate_batch({BatchRequest{p_s0, gp_b}, BatchRequest{p_s1, gp_b}, BatchRequest{p_s2, gp_b}}, 3, nullptr);
+        if (bres.size() != 3 || bres[0].output_tokens != r0 || bres[1].output_tokens != r1 || bres[2].output_tokens != r2) {
+            std::cerr << "FAIL: Wave 12C Sarathi mixed prefill+decode (C=3) mismatch vs single-stream ref!\n";
+            return 1;
+        }
+    }
+
+    std::cout << "[PASS] test_pyramid_prefill_and_post_ttft_radix_parity (7L Light-Cone Pyramid + cand_mask+row_off + sw_len_delta + Odd/Even Post-TTFT Radix + Wave 11-12 SkipDec/LongCtxSG/Sarathi = BIT_EXACT)\n";
     return 0;
 }
 

@@ -102,7 +102,8 @@ __global__ void hc_mixes_proj_batched_kernel(
     }
 }
 
-// High-throughput 2-BF16 residual-split Tensor Core mHC projection for large n_tokens (> 32, hc_mult == 4, (dim & 15) == 0).
+// High-throughput 2-BF16 residual-split Tensor Core mHC projection (adaptive SPLIT_K eliminates 8x raw_mix traffic at large M!).
+template <int SPLIT_K>
 __global__ void hc_mixes_proj_tc_kernel(
     const __nv_bfloat16* __restrict__ x,
     const float* __restrict__ hc_fn,
@@ -126,7 +127,7 @@ __global__ void hc_mixes_proj_tc_kernel(
     const int t4 = lane & 3;
 
     const int n_k64 = hc_dim >> 6;
-    const int chunk = (n_k64 + kHcSplitK - 1) / kHcSplitK;
+    const int chunk = (n_k64 + SPLIT_K - 1) / SPLIT_K;
     const int kb_beg = ksplit * chunk;
     const int kb_end = min(n_k64, kb_beg + chunk);
 
@@ -248,24 +249,24 @@ __global__ void hc_mixes_proj_tc_kernel(
         sq[ri] += __shfl_xor_sync(0xffffffff, sq[ri], 2);
     }
     if (t4 == 0) {
-        if (gt0 < n_tokens) raw_mix_out[(static_cast<size_t>(gt0) * 65 + 64) * kHcSplitK + ksplit] = sq[0];
-        if (gt1 < n_tokens) raw_mix_out[(static_cast<size_t>(gt1) * 65 + 64) * kHcSplitK + ksplit] = sq[1];
+        if (gt0 < n_tokens) raw_mix_out[(static_cast<size_t>(gt0) * 65 + 64) * SPLIT_K + ksplit] = sq[0];
+        if (gt1 < n_tokens) raw_mix_out[(static_cast<size_t>(gt1) * 65 + 64) * SPLIT_K + ksplit] = sq[1];
     }
 
     if (gt0 < n_tokens) {
-        float* dst = raw_mix_out + static_cast<size_t>(gt0) * 65 * kHcSplitK + ksplit;
+        float* dst = raw_mix_out + static_cast<size_t>(gt0) * 65 * SPLIT_K + ksplit;
         #pragma unroll
         for (int ni = 0; ni < 3; ++ni) {
-            dst[(ni * 8 + t4 * 2 + 0) * kHcSplitK] = acc_hi[ni][0] + acc_lo[ni][0];
-            dst[(ni * 8 + t4 * 2 + 1) * kHcSplitK] = acc_hi[ni][1] + acc_lo[ni][1];
+            dst[(ni * 8 + t4 * 2 + 0) * SPLIT_K] = acc_hi[ni][0] + acc_lo[ni][0];
+            dst[(ni * 8 + t4 * 2 + 1) * SPLIT_K] = acc_hi[ni][1] + acc_lo[ni][1];
         }
     }
     if (gt1 < n_tokens) {
-        float* dst = raw_mix_out + static_cast<size_t>(gt1) * 65 * kHcSplitK + ksplit;
+        float* dst = raw_mix_out + static_cast<size_t>(gt1) * 65 * SPLIT_K + ksplit;
         #pragma unroll
         for (int ni = 0; ni < 3; ++ni) {
-            dst[(ni * 8 + t4 * 2 + 0) * kHcSplitK] = acc_hi[ni][2] + acc_lo[ni][2];
-            dst[(ni * 8 + t4 * 2 + 1) * kHcSplitK] = acc_hi[ni][3] + acc_lo[ni][3];
+            dst[(ni * 8 + t4 * 2 + 0) * SPLIT_K] = acc_hi[ni][2] + acc_lo[ni][2];
+            dst[(ni * 8 + t4 * 2 + 1) * SPLIT_K] = acc_hi[ni][3] + acc_lo[ni][3];
         }
     }
     pdl_trigger_next();
@@ -581,7 +582,7 @@ __global__ void hc_post_bf16_update_kernel(
 
 namespace detail {
 
-void launch_hc_mixes_proj_multi(
+int launch_hc_mixes_proj_multi(
     const __nv_bfloat16* x,
     const float* hc_fn,
     float* raw_mix,
@@ -592,10 +593,20 @@ void launch_hc_mixes_proj_multi(
     bool aligned16,
     cudaStream_t stream) {
     if (n_tokens > 32 && hc_mult == 4 && (dim & 15) == 0 && aligned16) {
-        dim3 pgrid((n_tokens + 63) / 64, kHcSplitK);
-        launch_pdl(hc_mixes_proj_tc_kernel, pgrid, dim3(128), 0, stream,
+        const int gx = (n_tokens + 63) / 64;
+        if (n_tokens >= 3072) {
+            launch_pdl(hc_mixes_proj_tc_kernel<1>, dim3(gx, 1), dim3(128), 0, stream,
+                x, hc_fn, raw_mix, n_tokens, hc_mult * dim);
+            return 1;
+        }
+        if (n_tokens >= 1024) {
+            launch_pdl(hc_mixes_proj_tc_kernel<2>, dim3(gx, 2), dim3(128), 0, stream,
+                x, hc_fn, raw_mix, n_tokens, hc_mult * dim);
+            return 2;
+        }
+        launch_pdl(hc_mixes_proj_tc_kernel<kHcSplitK>, dim3(gx, kHcSplitK), dim3(128), 0, stream,
             x, hc_fn, raw_mix, n_tokens, hc_mult * dim);
-        return;
+        return kHcSplitK;
     }
     if (n_tokens <= 6) {
         hc_mixes_proj_batched_kernel<6><<<mix_hc * kHcSplitK, 128, 0, stream>>>(
@@ -609,6 +620,7 @@ void launch_hc_mixes_proj_multi(
             x, hc_fn, raw_mix, n_tokens, dim, hc_mult, mix_hc);
     }
     SPARK_KERNEL_CHECK();
+    return kHcSplitK;
 }
 
 }  // namespace detail

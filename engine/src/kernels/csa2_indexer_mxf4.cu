@@ -186,13 +186,15 @@ __global__ void __launch_bounds__(128, 4) csa2_indexer_scores_mxf4_decode_tc_ker
     const __nv_bfloat16* __restrict__ weights,
     float* __restrict__ scores_out,
     int seqlen,
-    int comp_len,
+    int comp_len_arg,
     int n_local_heads,
     float head_weight_scale,
     const uint8_t* __restrict__ cand_mask,
     int cand_block_size,
     size_t cand_mask_row_bytes,
-    bool zero_skipped) {
+    bool zero_skipped,
+    const int32_t* __restrict__ comp_len_dev,
+    int score_stride) {
     constexpr int BN = 32, BH = 16, ROW_B = kIndexMxf4RowBytes;
     const int tid = threadIdx.x;
     const int wid = tid >> 5;
@@ -200,6 +202,8 @@ __global__ void __launch_bounds__(128, 4) csa2_indexer_scores_mxf4_decode_tc_ker
     const int grp = lane >> 2;
     const int t4 = lane & 3;
     const int sf_row_off = (t4 & 1) ? (grp + 8) : grp;
+    const int comp_len = comp_len_dev ? comp_len_dev[0] : comp_len_arg;
+    const int sc_stride = (score_stride > 0) ? score_stride : comp_len;
     const int tb = blockIdx.x * BN;
     if (tb >= comp_len) return;
 
@@ -218,7 +222,7 @@ __global__ void __launch_bounds__(128, 4) csa2_indexer_scores_mxf4_decode_tc_ker
         if (s_any == 0u) {
             if (zero_skipped) {
                 for (int s = 0; s < seqlen; ++s) {
-                    if (tid < BN && tb + tid < comp_len) scores_out[static_cast<size_t>(s) * comp_len + tb + tid] = 0.0f;
+                    if (tid < BN && tb + tid < comp_len) scores_out[static_cast<size_t>(s) * sc_stride + tb + tid] = 0.0f;
                 }
             }
             return;
@@ -310,8 +314,8 @@ __global__ void __launch_bounds__(128, 4) csa2_indexer_scores_mxf4_decode_tc_ker
         s_tot1 += __shfl_xor_sync(0xFFFFFFFFu, s_tot1, 16);
         if (grp == 0) {
             const int gt0 = tb + wid * 8 + t4 * 2;
-            if (gt0 < comp_len)     scores_out[static_cast<size_t>(s) * comp_len + gt0]     = s_tot0;
-            if (gt0 + 1 < comp_len) scores_out[static_cast<size_t>(s) * comp_len + gt0 + 1] = s_tot1;
+            if (gt0 < comp_len)     scores_out[static_cast<size_t>(s) * sc_stride + gt0]     = s_tot0;
+            if (gt0 + 1 < comp_len) scores_out[static_cast<size_t>(s) * sc_stride + gt0 + 1] = s_tot1;
         }
     }
 }
@@ -555,13 +559,14 @@ void launch_csa2_indexer_scores_mxf4(
     const uint8_t* q_idx80, const uint8_t* k_idx80, const __nv_bfloat16* weights, float* scores_out,
     int seqlen, int comp_len, int n_local_heads, float head_weight_scale, cudaStream_t stream,
     int start_pos, int ratio, const uint8_t* cand_mask, int cand_block_size,
-    size_t cand_mask_row_bytes, bool zero_skipped) {
-    if (seqlen <= 0 || comp_len <= 0 || n_local_heads <= 0) return;
-    if (seqlen < 8) {
-        dim3 grid((comp_len + 31) / 32, 1);
+    size_t cand_mask_row_bytes, bool zero_skipped, const int32_t* comp_len_dev, int score_stride) {
+    const int grid_comp = (score_stride > 0) ? score_stride : comp_len;
+    if (seqlen <= 0 || (grid_comp <= 0 && !comp_len_dev) || n_local_heads <= 0) return;
+    if (seqlen < 8 || comp_len_dev != nullptr) {
+        dim3 grid((grid_comp + 31) / 32, 1);
         csa2_indexer_scores_mxf4_decode_tc_kernel<<<grid, 128, 0, stream>>>(
             q_idx80, k_idx80, weights, scores_out, seqlen, comp_len, n_local_heads, head_weight_scale,
-            cand_mask, cand_block_size, cand_mask_row_bytes, zero_skipped);
+            cand_mask, cand_block_size, cand_mask_row_bytes, zero_skipped, comp_len_dev, score_stride);
         SPARK_KERNEL_CHECK();
         return;
     }

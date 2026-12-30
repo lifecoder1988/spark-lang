@@ -203,7 +203,7 @@ std::future<void> DeepSeekV41Model::batch_start_engram_prefetch(
                 const int in_dim = local_cols * cfg_.engram_head_dim;
                 const int lid = (ei < cfg_.engram_layer_ids.size()) ? cfg_.engram_layer_ids[ei] : -1;
                 const auto* wkv_ptr = (lid >= 0) ? weights_->find("layers." + std::to_string(lid) + ".engram.wkv.weight") : nullptr;
-                const bool use_raw_mxfp8 = (total_tokens > 64 && wkv_ptr && wkv_ptr->dtype == TensorDType::MXFP8_UE8M0 &&
+                const bool use_raw_mxfp8 = (total_tokens >= 32 && wkv_ptr && wkv_ptr->dtype == TensorDType::MXFP8_UE8M0 &&
                                             engram_tables_[ei]->is_mxfp8() && (in_dim % 64) == 0 && out_dim >= 128 &&
                                             (use_bf16_rdma_ || !wkv_sharded || comm_->world_size() == 1));
                 EngramPrefetchResult res;
@@ -244,11 +244,20 @@ void DeepSeekV41Model::batch_inject_engram_layer(
     const int out_dim = (hc + 1) * D;
     const int in_dim = local_cols * cfg_.engram_head_dim;
     auto* eng_kv = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(total_tokens) * out_dim);
+    auto copy_h2d_staged = [&](void* dst, const void* src, size_t bytes) {
+        if (bytes <= (2ULL * 1024ULL * 1024ULL)) {
+            uint8_t* pin = alloc_batch_host_staging(bytes);
+            std::memcpy(pin, src, bytes);
+            SPARK_CUDA_CHECK(cudaMemcpyAsync(dst, pin, bytes, cudaMemcpyHostToDevice, stream_));
+        } else {
+            SPARK_CUDA_CHECK(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, stream_));
+        }
+    };
     if (res.is_mxfp8) {
         auto* d_fp8 = scratch_.alloc<uint8_t>(res.fp8.size());
         auto* d_sc  = scratch_.alloc<uint8_t>(res.sc.size());
-        SPARK_CUDA_CHECK(cudaMemcpyAsync(d_fp8, res.fp8.data(), res.fp8.size(), cudaMemcpyHostToDevice, stream_));
-        SPARK_CUDA_CHECK(cudaMemcpyAsync(d_sc, res.sc.data(), res.sc.size(), cudaMemcpyHostToDevice, stream_));
+        copy_h2d_staged(d_fp8, res.fp8.data(), res.fp8.size());
+        copy_h2d_staged(d_sc, res.sc.data(), res.sc.size());
         if (!kernels::launch_linear_mxfp8_prequant(d_fp8, d_sc, wkv_t, eng_kv, total_tokens, out_dim, in_dim, false, stream_)) {
             throw std::runtime_error("batch_inject_engram_layer: launch_linear_mxfp8_prequant failed");
         }
@@ -257,7 +266,7 @@ void DeepSeekV41Model::batch_inject_engram_layer(
         }
     } else {
         auto* eng_in = scratch_.alloc<__nv_bfloat16>(res.bf16.size());
-        SPARK_CUDA_CHECK(cudaMemcpyAsync(eng_in, res.bf16.data(), res.bf16.size() * sizeof(uint16_t), cudaMemcpyHostToDevice, stream_));
+        copy_h2d_staged(eng_in, res.bf16.data(), res.bf16.size() * sizeof(uint16_t));
         if (wkv_sharded && comm_->world_size() > 1) {
             if (use_bf16_rdma_) {
                 kernels::launch_linear(eng_in, wkv_t, eng_kv, total_tokens, out_dim, in_dim, false, stream_);
@@ -318,11 +327,23 @@ void DeepSeekV41Model::batch_run_eager_layer(int layer_id,
     auto* kv_norm = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(M) * cfg_.head_dim);
     auto* attn_o  = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(M) * n_local_heads_ * cfg_.head_dim);
 
-    kernels::launch_linear(x_norm, weights_->get(ap + "wq_a.weight"), qr, M, cfg_.q_lora_rank, D, false, stream_);
+    const auto& wq_a = weights_->get(ap + "wq_a.weight");
+    const auto& wkv = weights_->get(ap + "wkv.weight");
+    uint8_t *x_fp8 = nullptr, *x_sc = nullptr;
+    if (M >= 64 && wq_a.dtype == TensorDType::MXFP8_UE8M0 && wkv.dtype == TensorDType::MXFP8_UE8M0 && (D % 64) == 0) {
+        x_fp8 = scratch_.alloc<uint8_t>(static_cast<size_t>(M) * D);
+        x_sc = scratch_.alloc<uint8_t>(static_cast<size_t>(M) * (D / 32));
+        kernels::launch_quant_bf16_to_mxfp8_gemm_act(x_norm, x_fp8, x_sc, M, D, stream_);
+    }
+    if (!x_fp8 || !kernels::launch_linear_mxfp8_prequant(x_fp8, x_sc, wq_a, qr, M, cfg_.q_lora_rank, D, false, stream_)) {
+        kernels::launch_linear(x_norm, wq_a, qr, M, cfg_.q_lora_rank, D, false, stream_);
+    }
     detail::launch_rmsnorm_tensor(qr, weights_->get(ap + "q_norm.weight"), qr_norm, M, cfg_.q_lora_rank, cfg_.rms_norm_eps, stream_);
     kernels::launch_linear(qr_norm, weights_->get(ap + "wq_b.weight"), q, M, n_local_heads_ * cfg_.head_dim, cfg_.q_lora_rank, false, stream_);
     kernels::launch_apply_rope_tail(q, cos_tbl, sin_tbl, pos_dev, M, n_local_heads_, cfg_.head_dim, cfg_.qk_rope_head_dim, false, stream_, rope_len_);
-    kernels::launch_linear(x_norm, weights_->get(ap + "wkv.weight"), kv, M, cfg_.head_dim, D, false, stream_);
+    if (!x_fp8 || !kernels::launch_linear_mxfp8_prequant(x_fp8, x_sc, wkv, kv, M, cfg_.head_dim, D, false, stream_)) {
+        kernels::launch_linear(x_norm, wkv, kv, M, cfg_.head_dim, D, false, stream_);
+    }
     detail::launch_rmsnorm_rope_fp8_tensor(kv, weights_->get(ap + "kv_norm.weight"),
                                            cos_tbl, sin_tbl, pos_dev, kv_norm, M,
                                            cfg_.head_dim, cfg_.qk_rope_head_dim, cfg_.rms_norm_eps,
@@ -335,33 +356,50 @@ void DeepSeekV41Model::batch_run_eager_layer(int layer_id,
     const int group_in_dim = (n_local_heads_ * cfg_.head_dim) / n_local_groups_;
     auto* wo_mid = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(M) * n_local_groups_ * cfg_.o_lora_rank);
     kernels::launch_grouped_wo_a_tensor(attn_o, weights_->get(ap + "wo_a.weight"), wo_mid, M, n_local_groups_, cfg_.o_lora_rank, group_in_dim, stream_);
-    const auto& wo_b = weights_->get(ap + "wo_b.weight");
-    if (tp_attn_ && !use_bf16_rdma_) {
-        auto* pf32 = scratch_.alloc<float>(static_cast<size_t>(M) * D);
-        kernels::launch_linear_f32_out(wo_mid, wo_b, pf32, M, D, n_local_groups_ * cfg_.o_lora_rank, false, stream_);
-        comm_->all_reduce_sum_f32(pf32, static_cast<size_t>(M) * D, stream_);
-        kernels::launch_copy_f32_to_bf16(sub_out, pf32, static_cast<size_t>(M) * D, stream_);
-    } else {
-        kernels::launch_linear(wo_mid, wo_b, sub_out, M, D, n_local_groups_ * cfg_.o_lora_rank, false, stream_);
-        if (tp_attn_) {
-            comm_->all_reduce_sum_bf16(reinterpret_cast<uint16_t*>(sub_out), static_cast<size_t>(M) * D, stream_);
-        }
-    }
-    kernels::launch_hc_post_bf16_update(sub_out, h_stream, attn_post, attn_comb, h_next, nullptr, nullptr, M, D, hc, stream_);
-
     auto* ffn_pre  = scratch_.alloc<float>(static_cast<size_t>(M) * hc);
     auto* ffn_post = scratch_.alloc<float>(static_cast<size_t>(M) * hc);
     auto* ffn_comb = scratch_.alloc<float>(static_cast<size_t>(M) * hc * hc);
-    kernels::launch_hc_mixes_sinkhorn(
-        h_next,
-        static_cast<const float*>(weights_->get(lp + "hc_ffn_fn").data),
-        static_cast<const float*>(weights_->get(lp + "hc_ffn_scale").data),
-        static_cast<const float*>(weights_->get(lp + "hc_ffn_base").data),
-        ffn_pre, ffn_post, ffn_comb, M, D, hc, cfg_.hc_sinkhorn_iters, cfg_.rms_norm_eps, cfg_.hc_eps, stream_);
-    detail::launch_hc_pre_rmsnorm_tensor(h_next, attn_pre, weights_->get(lp + "ffn_norm.weight"),
-                                         x_norm, M, D, hc, cfg_.rms_norm_eps, stream_);
-    run_moe(layer_id, x_norm, sub_out, M);
-    kernels::launch_hc_post_bf16_update(sub_out, h_next, ffn_post, ffn_comb, h_stream, pre_mix, ffn_pre, M, D, hc, stream_);
+    const bool overlap_strips = (M >= 128 && tp_attn_ && use_bf16_rdma_ && comm_->world_size() > 1 && !profile_enabled_);
+    if (overlap_strips) {
+        run_attn_mhc_ffn_transition(layer_id, M, wo_mid, sub_out, h_stream, attn_pre, attn_post, attn_comb,
+                                    h_next, x_norm, ffn_pre, ffn_post, ffn_comb);
+    } else {
+        const auto& wo_b = weights_->get(ap + "wo_b.weight");
+        const auto& fnw = weights_->get(lp + "ffn_norm.weight");
+        if (tp_attn_ && !use_bf16_rdma_) {
+            auto* pf32 = scratch_.alloc<float>(static_cast<size_t>(M) * D);
+            kernels::launch_linear_f32_out(wo_mid, wo_b, pf32, M, D, n_local_groups_ * cfg_.o_lora_rank, false, stream_);
+            comm_->all_reduce_sum_f32(pf32, static_cast<size_t>(M) * D, stream_);
+            kernels::launch_hc_post_f32_pre_rmsnorm(
+                pf32, h_stream, attn_post, attn_comb, h_next, nullptr, nullptr, attn_pre,
+                detail::as_bf16_weight(fnw), detail::as_f32_weight(fnw), x_norm, M, D, hc, cfg_.rms_norm_eps, stream_);
+        } else {
+            kernels::launch_linear(wo_mid, wo_b, sub_out, M, D, n_local_groups_ * cfg_.o_lora_rank, false, stream_);
+            if (tp_attn_) {
+                comm_->all_reduce_sum_bf16(reinterpret_cast<uint16_t*>(sub_out), static_cast<size_t>(M) * D, stream_);
+            }
+            kernels::launch_hc_post_bf16_pre_rmsnorm(
+                sub_out, h_stream, attn_post, attn_comb, h_next, nullptr, nullptr, attn_pre,
+                detail::as_bf16_weight(fnw), detail::as_f32_weight(fnw), x_norm, M, D, hc, cfg_.rms_norm_eps, stream_);
+        }
+        kernels::launch_hc_mixes_sinkhorn(
+            h_next,
+            static_cast<const float*>(weights_->get(lp + "hc_ffn_fn").data),
+            static_cast<const float*>(weights_->get(lp + "hc_ffn_scale").data),
+            static_cast<const float*>(weights_->get(lp + "hc_ffn_base").data),
+            ffn_pre, ffn_post, ffn_comb, M, D, hc, cfg_.hc_sinkhorn_iters, cfg_.rms_norm_eps, cfg_.hc_eps, stream_);
+    }
+
+    if (overlap_strips) {
+        const int moe_strip = std::max(128, (((M + 3) / 4) + 127) & ~127);
+        std::vector<Communicator::AsyncCommHandle> moe_ar_handles;
+        run_moe(layer_id, x_norm, sub_out, M, false, 0, nullptr, &moe_ar_handles, moe_strip);
+        run_moe_mhc_post_transition(layer_id, M, moe_strip, moe_ar_handles, sub_out, h_next,
+                                    ffn_pre, ffn_post, ffn_comb, h_stream, pre_mix, nullptr, false);
+    } else {
+        run_moe(layer_id, x_norm, sub_out, M);
+        kernels::launch_hc_post_bf16_update(sub_out, h_next, ffn_post, ffn_comb, h_stream, pre_mix, ffn_pre, M, D, hc, stream_);
+    }
 }
 
 std::vector<float> DeepSeekV41Model::batch_run_lm_head(int M,
@@ -387,15 +425,12 @@ std::vector<float> DeepSeekV41Model::batch_run_lm_head(int M,
         }
         auto* gather_h = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(n_out) * hc * D);
         auto* gather_pm = scratch_.alloc<float>(static_cast<size_t>(n_out) * hc);
-        for (int i = 0; i < n_out; ++i) {
-            const int src_r = (*logit_rows)[static_cast<size_t>(i)];
-            SPARK_CUDA_CHECK(cudaMemcpyAsync(
-                gather_h + static_cast<size_t>(i) * hc * D, h_stream + static_cast<size_t>(src_r) * hc * D,
-                static_cast<size_t>(hc) * D * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream_));
-            SPARK_CUDA_CHECK(cudaMemcpyAsync(
-                gather_pm + static_cast<size_t>(i) * hc, pre_mix + static_cast<size_t>(src_r) * hc,
-                static_cast<size_t>(hc) * sizeof(float), cudaMemcpyDeviceToDevice, stream_));
-        }
+        auto* ridx_dev = scratch_.alloc<int32_t>(n_out);
+        const size_t ridx_b = static_cast<size_t>(n_out) * sizeof(int32_t);
+        auto* ridx_pin = reinterpret_cast<int32_t*>(alloc_batch_host_staging(ridx_b));
+        for (int i = 0; i < n_out; ++i) ridx_pin[i] = static_cast<int32_t>((*logit_rows)[static_cast<size_t>(i)]);
+        SPARK_CUDA_CHECK(cudaMemcpyAsync(ridx_dev, ridx_pin, ridx_b, cudaMemcpyHostToDevice, stream_));
+        kernels::launch_gather_bf16_f32_rows(h_stream, pre_mix, ridx_dev, gather_h, gather_pm, n_out, hc * D, hc, stream_);
         auto* normed = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(n_out) * D);
         detail::launch_hc_pre_rmsnorm_tensor(gather_h, gather_pm, weights_->get("norm.weight"),
                                              normed, n_out, D, hc, cfg_.rms_norm_eps, stream_);
@@ -481,12 +516,17 @@ std::vector<float> DeepSeekV41Model::forward_batch_tokens(const std::vector<Batc
         invalidate_decode_graphs();
         pos_dev_.allocate(static_cast<size_t>(M) * sizeof(int32_t));
     }
-    SPARK_CUDA_CHECK(cudaMemcpyAsync(pos_dev_.data(), flat_pos.data(), static_cast<size_t>(M) * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
+    const size_t m_i32_b = static_cast<size_t>(M) * sizeof(int32_t);
+    auto* pos_pin = reinterpret_cast<int32_t*>(alloc_batch_host_staging(m_i32_b));
+    std::memcpy(pos_pin, flat_pos.data(), m_i32_b);
+    SPARK_CUDA_CHECK(cudaMemcpyAsync(pos_dev_.data(), pos_pin, m_i32_b, cudaMemcpyHostToDevice, stream_));
 
     scratch_.reset();
     auto* tok_dev = scratch_.alloc<int32_t>(M);
     auto* emb_dev = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(M) * D);
-    SPARK_CUDA_CHECK(cudaMemcpyAsync(tok_dev, flat_toks.data(), static_cast<size_t>(M) * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
+    auto* tok_pin = reinterpret_cast<int32_t*>(alloc_batch_host_staging(m_i32_b));
+    std::memcpy(tok_pin, flat_toks.data(), m_i32_b);
+    SPARK_CUDA_CHECK(cudaMemcpyAsync(tok_dev, tok_pin, m_i32_b, cudaMemcpyHostToDevice, stream_));
     int v_start = 0, v_count = 0;
     ModelConfig::shard_range(cfg_.vocab_size, comm_->rank(), comm_->world_size(), v_start, v_count);
     const auto& emb_w = weights_->get("embed.weight");

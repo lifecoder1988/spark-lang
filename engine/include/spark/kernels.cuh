@@ -213,7 +213,14 @@ bool launch_moe_prefill_mxf4_tc(const __nv_bfloat16* x, const ExpertWeightDesc* 
                                 int exp_start, int n_local_experts, int topk, int hidden_size,
                                 int inter_dim, float swiglu_limit, int M, cudaStream_t stream,
                                 int n_total_experts = 0, __nv_bfloat16* out_bf16 = nullptr,
-                                bool* out_wrote_bf16 = nullptr);
+                                bool* out_wrote_bf16 = nullptr,
+                                const uint8_t* prequant_x_fp4 = nullptr,
+                                const uint8_t* prequant_x_fp4_sc = nullptr);
+
+void launch_quant_bf16_to_mxfp8_and_mxfp4_row32(const __nv_bfloat16* x, uint8_t* out_fp8,
+                                                uint8_t* out_fp8_sc, uint8_t* out_fp4,
+                                                uint8_t* out_fp4_sc, int M, int K,
+                                                cudaStream_t stream);
 
 void launch_moe_decode_w13_swiglu(const __nv_bfloat16* x, const ExpertWeightDesc* local_experts,
                                   const int32_t* topk_indices, const float* topk_weights,
@@ -320,17 +327,24 @@ void launch_csa2_indexer_scores_mxf4(const uint8_t* q_idx80, const uint8_t* k_id
                                      int comp_len, int n_local_heads, float head_weight_scale,
                                      cudaStream_t stream, int start_pos = -1, int ratio = 0,
                                      const uint8_t* cand_mask = nullptr, int cand_block_size = 0,
-                                     size_t cand_mask_row_bytes = 0, bool zero_skipped = false);
+                                     size_t cand_mask_row_bytes = 0, bool zero_skipped = false,
+                                     const int32_t* comp_len_dev = nullptr, int score_stride = 0);
 
 void launch_csa2_gpu_cand_blocks(const float* scores, uint8_t* cand_mask_out, int seqlen,
                                  int comp_len, int start_pos, int ratio, int block_size,
-                                 int topk_blocks, cudaStream_t stream);
+                                 int topk_blocks, cudaStream_t stream,
+                                 const int32_t* pos_dev = nullptr,
+                                 const int32_t* comp_len_dev = nullptr,
+                                 int score_stride = 0, size_t cand_mask_row_bytes = 0);
 
 void launch_csa2_gpu_topk_merge(const float* scores, const uint8_t* cand_mask, int32_t* out_idxs,
                                 int seqlen, int start_pos, int win, int sw_len, int sw_topk,
                                 int comp_len, int comp_topk, int ratio, int mode,
                                 cudaStream_t stream, int sw_hist_len = -1, int sw_len_delta = 0,
-                                int cand_block_size = 0);
+                                int cand_block_size = 0,
+                                const int32_t* pos_dev = nullptr,
+                                const int32_t* comp_len_dev = nullptr,
+                                int score_stride = 0, size_t cand_mask_row_bytes = 0);
 
 void launch_csa2_tree_2branch_topk_merge(const float* scores, int32_t* out_idxs, int total_seqlen,
                                          int start_pos, int len_a, int shared_p, int win, int sw_len,
@@ -430,13 +444,45 @@ struct alignas(16) DSparkStepOut {
     uint64_t seq;
 };
 
+struct alignas(16) DSparkBatchStepOut {
+    static constexpr int kMaxBatch = 32;
+    float best_vals[kMaxBatch];
+    int32_t best_idxs[kMaxBatch];
+    float clogits[kMaxBatch];
+    uint32_t done_cnt;
+    uint32_t pad;
+    uint64_t seq;
+};
+
 void launch_parallel_embedding_scalar(int32_t token_id, const __nv_bfloat16* embed_weight,
                                       __nv_bfloat16* out, int dim, int vocab_start, int vocab_count,
                                       cudaStream_t stream);
 
+void launch_parallel_embedding_scalar_dev(const int32_t* token_id_dev, const __nv_bfloat16* embed_weight,
+                                          __nv_bfloat16* out, int dim, int vocab_start, int vocab_count,
+                                          cudaStream_t stream);
+
 void launch_dspark_broadcast_hc_init(const __nv_bfloat16* emb0, const __nv_bfloat16* noise_emb,
                                      __nv_bfloat16* h_out, float* pre_mix_out, int block_size,
                                      int dim, int hc_mult, cudaStream_t stream);
+
+void launch_dspark_batch_broadcast_hc_init(const __nv_bfloat16* c_emb, const __nv_bfloat16* noise_emb,
+                                           __nv_bfloat16* h_out, float* pre_mix_out, int C,
+                                           int block_size, int dim, int hc_mult, cudaStream_t stream);
+
+void launch_transpose_bf16_rows(const __nv_bfloat16* src, __nv_bfloat16* dst, int C, int src_stride_b,
+                                int max_b, int dim, cudaStream_t stream);
+
+void launch_gather_bf16_f32_rows(const __nv_bfloat16* h_src, const float* pm_src,
+                                 const int32_t* row_idxs, __nv_bfloat16* h_dst, float* pm_dst,
+                                 int n_out, int hc_dim, int hc, cudaStream_t stream);
+
+void launch_dspark_batch_conf_argmax_f32(const float* logits_step, int C, int local_vocab,
+                                         int vocab_start, const __nv_bfloat16* x_col_base, int B,
+                                         int step_i, const __nv_bfloat16* mk_e, int dim,
+                                         int markov_rank, const MappedTensor* conf_proj,
+                                         DSparkBatchStepOut* out_dev, uint64_t target_seq,
+                                         cudaStream_t stream);
 
 void launch_concat_bf16_rows(const __nv_bfloat16* a, int a_elems, const __nv_bfloat16* b,
                              int b_elems, __nv_bfloat16* out, cudaStream_t stream);

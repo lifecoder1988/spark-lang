@@ -148,8 +148,8 @@ inline void post_send_only_wr(PeerRailQp& pq,
                               bool selective_sig,
                               const std::atomic<bool>* stop_flag,
                               const char* tag) {
-    // Bound in-flight WRs so ring slots can never be overwritten before HCA DMA finishes.
-    const uint32_t max_pend = selective_sig ? 1u : 1u;
+    // Bound in-flight WRs below large-ring capacity (4 slots) so lookahead-1 RSAG overlaps on wire safely.
+    const uint32_t max_pend = selective_sig ? 2u : 2u;
     if (pq.pending_send_cq > max_pend) {
         reap_send_cq_qp(pq, max_pend, stop_flag, tag);
     }

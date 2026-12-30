@@ -23,10 +23,16 @@ struct SuperGraphKey {
     int comp_topk = 0;
     int comp_mode = 0;
     int active_src = -1;
+    int comp_stride = 0;
     uint8_t capture_main = 0;
+    uint8_t cand_active = 0;
+    size_t cand_row_bytes = 0;
     const void* kv0_ptr = nullptr;
     const void* comp_fp4_ptr = nullptr;
     const void* comp_sc_ptr = nullptr;
+    const void* index_k_ptr = nullptr;
+    const void* idx_sc_ptr = nullptr;
+    const void* cand_mask_ptr = nullptr;
     const void* h_ptr = nullptr;
     const void* mh_ptr = nullptr;
     const void* topk_ptr = nullptr;
@@ -35,10 +41,14 @@ struct SuperGraphKey {
     bool operator==(const SuperGraphKey& o) const noexcept {
         return l_start == o.l_start && l_end == o.l_end && seqlen == o.seqlen &&
                comp_topk == o.comp_topk && comp_mode == o.comp_mode &&
-               active_src == o.active_src && capture_main == o.capture_main &&
+               active_src == o.active_src && comp_stride == o.comp_stride &&
+               capture_main == o.capture_main && cand_active == o.cand_active &&
+               cand_row_bytes == o.cand_row_bytes &&
                kv0_ptr == o.kv0_ptr && comp_fp4_ptr == o.comp_fp4_ptr &&
-               comp_sc_ptr == o.comp_sc_ptr && h_ptr == o.h_ptr &&
-               mh_ptr == o.mh_ptr && topk_ptr == o.topk_ptr && pos_ptr == o.pos_ptr;
+               comp_sc_ptr == o.comp_sc_ptr && index_k_ptr == o.index_k_ptr &&
+               idx_sc_ptr == o.idx_sc_ptr && cand_mask_ptr == o.cand_mask_ptr &&
+               h_ptr == o.h_ptr && mh_ptr == o.mh_ptr && topk_ptr == o.topk_ptr &&
+               pos_ptr == o.pos_ptr;
     }
 };
 
@@ -50,10 +60,15 @@ struct SuperGraphKeyHash {
         h ^= static_cast<size_t>(k.comp_topk) * 193ULL + (h << 6) + (h >> 2);
         h ^= static_cast<size_t>(k.comp_mode) * 389ULL + (h << 6) + (h >> 2);
         h ^= static_cast<size_t>(k.active_src + 2) * 769ULL + (h << 6) + (h >> 2);
-        h ^= static_cast<size_t>(k.capture_main) * 1543ULL + (h << 6) + (h >> 2);
+        h ^= static_cast<size_t>(k.comp_stride) * 3079ULL + (h << 6) + (h >> 2);
+        h ^= static_cast<size_t>(k.capture_main | (k.cand_active << 1)) * 1543ULL + (h << 6) + (h >> 2);
+        h ^= k.cand_row_bytes * 6151ULL + (h << 6) + (h >> 2);
         h ^= reinterpret_cast<uintptr_t>(k.kv0_ptr) + (h << 6) + (h >> 2);
         h ^= reinterpret_cast<uintptr_t>(k.comp_fp4_ptr) + (h << 6) + (h >> 2);
         h ^= reinterpret_cast<uintptr_t>(k.comp_sc_ptr) + (h << 6) + (h >> 2);
+        h ^= reinterpret_cast<uintptr_t>(k.index_k_ptr) + (h << 6) + (h >> 2);
+        h ^= reinterpret_cast<uintptr_t>(k.idx_sc_ptr) + (h << 6) + (h >> 2);
+        h ^= reinterpret_cast<uintptr_t>(k.cand_mask_ptr) + (h << 6) + (h >> 2);
         h ^= reinterpret_cast<uintptr_t>(k.h_ptr) + (h << 6) + (h >> 2);
         h ^= reinterpret_cast<uintptr_t>(k.mh_ptr) + (h << 6) + (h >> 2);
         h ^= reinterpret_cast<uintptr_t>(k.topk_ptr) + (h << 6) + (h >> 2);
@@ -158,6 +173,7 @@ void DeepSeekV41Model::init_super_graphs_and_replicated_mk_emb() {
     }
     if (topk_doorbell_pairs_host_) { cudaFreeHost(topk_doorbell_pairs_host_); topk_doorbell_pairs_host_ = nullptr; topk_doorbell_pairs_dev_ = nullptr; }
     if (topk_doorbell_seq_host_) { cudaFreeHost(topk_doorbell_seq_host_); topk_doorbell_seq_host_ = nullptr; topk_doorbell_seq_dev_ = nullptr; }
+    if (dspark_batch_step_host_) { cudaFreeHost(dspark_batch_step_host_); dspark_batch_step_host_ = nullptr; dspark_batch_step_dev_ = nullptr; }
     const size_t max_topk_elems = static_cast<size_t>(kMaxGraphM) * static_cast<size_t>(kMaxGpuSampleTopK);
     SPARK_CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&topk_doorbell_pairs_host_),
                                    max_topk_elems * sizeof(kernels::TopKPair), cudaHostAllocMapped));
@@ -169,6 +185,20 @@ void DeepSeekV41Model::init_super_graphs_and_replicated_mk_emb() {
     SPARK_CUDA_CHECK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&topk_doorbell_seq_dev_),
                                               topk_doorbell_seq_host_, 0));
     topk_doorbell_seq_ = 0;
+    SPARK_CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&dspark_batch_step_host_),
+                                   sizeof(kernels::DSparkBatchStepOut), cudaHostAllocMapped));
+    std::memset(dspark_batch_step_host_, 0, sizeof(kernels::DSparkBatchStepOut));
+    SPARK_CUDA_CHECK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&dspark_batch_step_dev_),
+                                              dspark_batch_step_host_, 0));
+    dspark_batch_step_seq_ = 0;
+    dspark_last_tok_dev_.allocate(sizeof(int32_t));
+    super_comp_len_dev_.allocate(sizeof(int32_t));
+    if (cfg_.index_n_heads > 0 && cfg_.index_head_dim > 0) {
+        const size_t max_ih = static_cast<size_t>(8) * static_cast<size_t>(cfg_.index_n_heads);
+        super_idx_q_.allocate(max_ih * static_cast<size_t>(cfg_.index_head_dim) * sizeof(__nv_bfloat16));
+        super_idx_w_.allocate(max_ih * sizeof(__nv_bfloat16));
+        super_idx_q80_.allocate(max_ih * static_cast<size_t>(kernels::kIndexMxf4RowBytes));
+    }
 
     // Auto-replicate tiny sharded Markov head embedding (~31.5 MiB) once at startup to eliminate 5 RDMA calls/draft step.
     if (has_dspark_ && comm_->world_size() > 1 && cfg_.num_nextn_predict_layers > 0 && cfg_.dspark_markov_rank > 0) {
@@ -205,7 +235,14 @@ void DeepSeekV41Model::destroy_super_graphs() {
     }
     if (topk_doorbell_pairs_host_) { cudaFreeHost(topk_doorbell_pairs_host_); topk_doorbell_pairs_host_ = nullptr; topk_doorbell_pairs_dev_ = nullptr; }
     if (topk_doorbell_seq_host_) { cudaFreeHost(topk_doorbell_seq_host_); topk_doorbell_seq_host_ = nullptr; topk_doorbell_seq_dev_ = nullptr; }
+    if (dspark_batch_step_host_) { cudaFreeHost(dspark_batch_step_host_); dspark_batch_step_host_ = nullptr; dspark_batch_step_dev_ = nullptr; }
     dspark_mk_emb_full_.release();
+    dspark_last_tok_dev_.release();
+    super_comp_len_dev_.release();
+    super_idx_q_.release();
+    super_idx_w_.release();
+    super_idx_q80_.release();
+    super_idx_sc_.release();
 }
 
 void DeepSeekV41Model::update_dspark_timing_ema(int verify_m, double elapsed_ms) noexcept {
@@ -234,10 +271,84 @@ void DeepSeekV41Model::get_dspark_optimal_stop_params(float& out_base_ms, float&
                                          : (is_tp_moe ? 3.5f : 5.5f);
 }
 
-void DeepSeekV41Model::emit_super_graph_layer(int l, int l_start, int l_end, int seqlen, int win, int win_cap,
-                                              int comp_topk, int comp_cap, int comp_mode,
-                                              const uint8_t* comp_fp4_ptr, const uint8_t* comp_sc_ptr,
-                                              bool capture_main, int n_targets) {
+struct DeepSeekV41Model::SuperGraphSpanCfg {
+    int l_start = 0;
+    int l_end = 0;
+    int seqlen = 0;
+    int win = 0;
+    int win_cap = 0;
+    int comp_topk = 0;
+    int comp_cap = 0;
+    int comp_mode = 2;
+    int comp_stride = 0;
+    bool can_super_index = false;
+    bool need_cand = false;
+    size_t cand_row_bytes = 0;
+    const uint8_t* comp_fp4_ptr = nullptr;
+    const uint8_t* comp_sc_ptr = nullptr;
+    const uint8_t* index_k_ptr = nullptr;
+    bool capture_main = false;
+    int n_targets = 0;
+};
+
+void DeepSeekV41Model::emit_super_graph_index_source(int l,
+                                                     const SuperGraphSpanCfg& sc,
+                                                     const float* cos_tbl,
+                                                     const float* sin_tbl,
+                                                     int ratio) {
+    const std::string ap = "layers." + std::to_string(l) + ".attn.";
+    const auto& idx_wqb = weights_->get(ap + "indexer.wq_b.weight");
+    const auto& idx_wp = weights_->get(ap + "indexer.weights_proj.weight");
+    const int n_idx_local_h = static_cast<int>(idx_wp.shape[0]);
+    const int32_t* pos_dev = pos_dev_.as<int32_t>();
+    const int32_t* comp_len_dev = super_comp_len_dev_.as<int32_t>();
+    auto* idx_q = super_idx_q_.as<__nv_bfloat16>();
+    auto* idx_w = super_idx_w_.as<__nv_bfloat16>();
+    auto* idx_q80 = super_idx_q80_.as<uint8_t>();
+    auto* idx_sc = super_idx_sc_.as<float>();
+    detail::project_indexer_qw(cfg_, idx_wqb, idx_wp, decode_x_norm_.as<__nv_bfloat16>(),
+                               seg_qr_norm_.as<__nv_bfloat16>(), cos_tbl, sin_tbl, pos_dev,
+                               idx_q, idx_w, sc.seqlen, n_idx_local_h, rope_len_, stream_,
+                               nullptr, nullptr, /*skip_fp4_inplace=*/true);
+    kernels::launch_pack_mxfp4_index_128(idx_q, idx_q80, sc.seqlen * n_idx_local_h, stream_);
+
+    const bool build_cand = (sc.need_cand && l == cfg_.candidate_source_layer_id);
+    const bool reuse_cand = (!build_cand && sc.need_cand && cfg_.candidate_source_layer_id >= 0 &&
+                             l > cfg_.candidate_source_layer_id);
+    uint8_t* cm_ptr = (build_cand || reuse_cand) ? shared_cand_mask_dev_.as<uint8_t>() : nullptr;
+    const uint8_t* skip_cm = reuse_cand ? cm_ptr : nullptr;
+    const bool need_sc_ar = (tp_attn_ && n_idx_local_h < cfg_.index_n_heads);
+    const float hw_scale = 1.0f / (std::sqrt(static_cast<float>(cfg_.index_head_dim)) *
+                                   std::sqrt(static_cast<float>(cfg_.index_n_heads)));
+    kernels::launch_csa2_indexer_scores_mxf4(
+        idx_q80, sc.index_k_ptr, idx_w, idx_sc, sc.seqlen, sc.comp_stride,
+        n_idx_local_h, hw_scale, stream_, -1, ratio,
+        skip_cm, skip_cm ? cfg_.candidate_block_size : 0, skip_cm ? sc.cand_row_bytes : 0,
+        need_sc_ar, comp_len_dev, sc.comp_stride);
+    if (need_sc_ar) {
+        const size_t total_elems = static_cast<size_t>(sc.seqlen) * static_cast<size_t>(sc.comp_stride);
+        if (total_elems * sizeof(float) <= 256ULL * 1024ULL) {
+            comm_->all_reduce_sum_f32(idx_sc, total_elems, stream_);
+        } else {
+            for (int s = 0; s < sc.seqlen; ++s) {
+                comm_->all_reduce_sum_f32(idx_sc + static_cast<size_t>(s) * sc.comp_stride,
+                                          static_cast<size_t>(sc.comp_stride), stream_);
+            }
+        }
+    }
+    if (build_cand) {
+        kernels::launch_csa2_gpu_cand_blocks(
+            idx_sc, cm_ptr, sc.seqlen, sc.comp_stride, 0, ratio,
+            cfg_.candidate_block_size, cfg_.candidate_topk_blocks, stream_,
+            pos_dev, comp_len_dev, sc.comp_stride, sc.cand_row_bytes);
+    }
+    kernels::launch_csa2_gpu_topk_merge(
+        idx_sc, cm_ptr, shared_topk_idxs_dev_.as<int32_t>(), sc.seqlen, 0,
+        sc.win, sc.win_cap, sc.win, sc.comp_stride, sc.comp_topk, ratio, 0, stream_,
+        -1, 0, cfg_.candidate_block_size, pos_dev, comp_len_dev, sc.comp_stride, sc.cand_row_bytes);
+}
+
+void DeepSeekV41Model::emit_super_graph_layer(int l, const SuperGraphSpanCfg& sc) {
     const int D = cfg_.hidden_size;
     const int hc = cfg_.hc_mult;
     auto* h_stream = h_buf_.as<__nv_bfloat16>();
@@ -254,101 +365,104 @@ void DeepSeekV41Model::emit_super_graph_layer(int l, int l_start, int l_end, int
         return false;
     };
 
-    if (capture_main) {
-        for (int ti = 0; ti < n_targets; ++ti) {
+    if (sc.capture_main) {
+        for (int ti = 0; ti < sc.n_targets; ++ti) {
             if (cfg_.dspark_target_layer_ids[ti] == l) {
                 kernels::launch_hc_mean_capture(
-                    h_stream, main_hidden_dev_.as<__nv_bfloat16>(), seqlen, D, hc, n_targets, ti, stream_);
+                    h_stream, main_hidden_dev_.as<__nv_bfloat16>(), sc.seqlen, D, hc, sc.n_targets, ti, stream_);
             }
         }
     }
     const bool fold_prev = (comm_->world_size() > 1)
                                ? (l > 0 && cfg_.engram_index_for_layer(l) < 0 && !is_dspark_target(l) && layer_has_seg(l - 1))
-                               : (l > l_start && !is_dspark_target(l));
+                               : (l > sc.l_start && !is_dspark_target(l));
     const bool defer_post = (comm_->world_size() > 1)
                                 ? (l + 1 < cfg_.num_hidden_layers && cfg_.engram_index_for_layer(l + 1) < 0 &&
                                    !is_dspark_target(l + 1) && layer_has_seg(l + 1))
-                                : (l < l_end && !is_dspark_target(l + 1));
+                                : (l < sc.l_end && !is_dspark_target(l + 1));
 
-    launch_seg_attn_pre_body(l, seqlen, fold_prev, h_stream, pre_mix);
+    launch_seg_attn_pre_body(l, sc.seqlen, fold_prev, h_stream, pre_mix);
     const int ratio = cfg_.compress_ratio(l);
     const float* cos_tbl = (ratio > 0) ? rope_cos_comp_.as<float>() : rope_cos_sw_.as<float>();
     const float* sin_tbl = (ratio > 0) ? rope_sin_comp_.as<float>() : rope_sin_sw_.as<float>();
     kernels::launch_write_sw_kv_ring(seg_kv_norm_.as<__nv_bfloat16>(), kv_caches_[l].window_kv.as<__nv_bfloat16>(),
-                                     pos_dev, seqlen, win_cap, cfg_.head_dim, stream_);
-    const int l_comp_topk = (ratio > 0 && comp_fp4_ptr) ? comp_topk : 0;
-    const int l_comp_cap = (l_comp_topk > 0) ? comp_cap : 0;
-    kernels::launch_csa2_gpu_topk_merge_posdev(
-        pos_dev, topk_base, seqlen, win, win_cap, win, l_comp_cap, l_comp_topk,
-        ratio, (l_comp_topk > 0) ? comp_mode : 2, stream_);
+                                     pos_dev, sc.seqlen, sc.win_cap, cfg_.head_dim, stream_);
+    const int l_comp_topk = (ratio > 0 && sc.comp_fp4_ptr) ? sc.comp_topk : 0;
+    const int l_comp_cap = (l_comp_topk > 0) ? sc.comp_cap : 0;
+    if (l_comp_topk > 0 && sc.can_super_index && cfg_.is_index_source(l)) {
+        emit_super_graph_index_source(l, sc, cos_tbl, sin_tbl, ratio);
+    } else {
+        kernels::launch_csa2_gpu_topk_merge_posdev(
+            pos_dev, topk_base, sc.seqlen, sc.win, sc.win_cap, sc.win, l_comp_cap, l_comp_topk,
+            ratio, (l_comp_topk > 0) ? sc.comp_mode : 2, stream_);
+    }
 
     const std::string ap = "layers." + std::to_string(l) + ".attn.";
     const auto* sink_t = weights_->find(ap + "attn_sink");
     kernels::launch_csa2_sparse_attn(
         seg_q_.as<__nv_bfloat16>(), kv_caches_[l].window_kv.as<__nv_bfloat16>(),
-        l_comp_topk > 0 ? comp_fp4_ptr : nullptr, l_comp_topk > 0 ? comp_sc_ptr : nullptr,
+        l_comp_topk > 0 ? sc.comp_fp4_ptr : nullptr, l_comp_topk > 0 ? sc.comp_sc_ptr : nullptr,
         sink_t ? static_cast<const float*>(sink_t->data) : nullptr,
-        topk_base, seg_attn_o_.as<__nv_bfloat16>(), seqlen, n_local_heads_, cfg_.head_dim,
-        win_cap, l_comp_cap, win + l_comp_topk, 1.0f / std::sqrt(static_cast<float>(cfg_.head_dim)), stream_);
+        topk_base, seg_attn_o_.as<__nv_bfloat16>(), sc.seqlen, n_local_heads_, cfg_.head_dim,
+        sc.win_cap, l_comp_cap, sc.win + l_comp_topk, 1.0f / std::sqrt(static_cast<float>(cfg_.head_dim)), stream_);
 
     if (tp_attn_) {
         const int group_in_dim = (n_local_heads_ * cfg_.head_dim) / n_local_groups_;
         auto* wo_mid = seg_wo_mid_.as<__nv_bfloat16>();
         kernels::launch_rope_inv_fp8_inplace(seg_attn_o_.as<__nv_bfloat16>(), cos_tbl, sin_tbl, pos_dev,
-                                             seqlen, n_local_heads_, cfg_.head_dim, cfg_.qk_rope_head_dim,
+                                             sc.seqlen, n_local_heads_, cfg_.head_dim, cfg_.qk_rope_head_dim,
                                              true, stream_, rope_len_);
         kernels::launch_grouped_wo_a_tensor(seg_attn_o_.as<__nv_bfloat16>(), weights_->get(ap + "wo_a.weight"),
-                                            wo_mid, seqlen, n_local_groups_, cfg_.o_lora_rank, group_in_dim, stream_);
+                                            wo_mid, sc.seqlen, n_local_groups_, cfg_.o_lora_rank, group_in_dim, stream_);
         const auto& wo_b = weights_->get(ap + "wo_b.weight");
         if (use_bf16_rdma_) {
             kernels::launch_linear(wo_mid, wo_b, decode_sub_out_.as<__nv_bfloat16>(),
-                                   seqlen, D, n_local_groups_ * cfg_.o_lora_rank, false, stream_);
+                                   sc.seqlen, D, n_local_groups_ * cfg_.o_lora_rank, false, stream_);
             comm_->all_reduce_sum_bf16(reinterpret_cast<uint16_t*>(decode_sub_out_.data()),
-                                       static_cast<size_t>(seqlen) * D, stream_);
+                                       static_cast<size_t>(sc.seqlen) * D, stream_);
         } else {
             kernels::launch_linear_f32_out(wo_mid, wo_b, decode_y_acc_f32_.as<float>(),
-                                           seqlen, D, n_local_groups_ * cfg_.o_lora_rank, false, stream_);
-            comm_->all_reduce_sum_f32(decode_y_acc_f32_.as<float>(), static_cast<size_t>(seqlen) * D, stream_);
+                                           sc.seqlen, D, n_local_groups_ * cfg_.o_lora_rank, false, stream_);
+            comm_->all_reduce_sum_f32(decode_y_acc_f32_.as<float>(), static_cast<size_t>(sc.seqlen) * D, stream_);
         }
     }
 
     bool overlap_sh = false, overlap_sh_w2 = false;
-    launch_seg_ffn_pre_and_gate(l, seqlen, h_stream, overlap_sh, overlap_sh_w2);
-    launch_seg_ffn_routed_and_shared_tail(l, seqlen, overlap_sh, overlap_sh_w2);
+    launch_seg_ffn_pre_and_gate(l, sc.seqlen, h_stream, overlap_sh, overlap_sh_w2);
+    launch_seg_ffn_routed_and_shared_tail(l, sc.seqlen, overlap_sh, overlap_sh_w2);
     if (use_bf16_rdma_) {
         if (comm_->world_size() > 1) {
             comm_->all_reduce_sum_bf16(reinterpret_cast<uint16_t*>(decode_sub_out_.data()),
-                                       static_cast<size_t>(seqlen) * D, stream_);
+                                       static_cast<size_t>(sc.seqlen) * D, stream_);
         }
         if (!defer_post) {
             kernels::launch_hc_post_bf16_update(
                 decode_sub_out_.as<__nv_bfloat16>(), decode_h_next_.as<__nv_bfloat16>(),
                 decode_ffn_post_.as<float>(), decode_ffn_comb_.as<float>(),
-                h_stream, pre_mix, decode_ffn_pre_.as<float>(), seqlen, D, hc, stream_);
+                h_stream, pre_mix, decode_ffn_pre_.as<float>(), sc.seqlen, D, hc, stream_);
         }
     } else {
         if (comm_->world_size() > 1) {
-            comm_->all_reduce_sum_f32(decode_y_acc_f32_.as<float>(), static_cast<size_t>(seqlen) * D, stream_);
+            comm_->all_reduce_sum_f32(decode_y_acc_f32_.as<float>(), static_cast<size_t>(sc.seqlen) * D, stream_);
         }
         if (!defer_post) {
             kernels::launch_hc_post_f32_update(
                 decode_y_acc_f32_.as<float>(), decode_h_next_.as<__nv_bfloat16>(),
                 decode_ffn_post_.as<float>(), decode_ffn_comb_.as<float>(),
-                h_stream, pre_mix, decode_ffn_pre_.as<float>(), seqlen, D, hc, stream_);
+                h_stream, pre_mix, decode_ffn_pre_.as<float>(), sc.seqlen, D, hc, stream_);
         }
     }
 }
 
-int DeepSeekV41Model::try_run_decode_super_graph_span(int l_start,
-                                                      int seqlen,
-                                                      int start_pos,
-                                                      bool capture_main,
-                                                      int n_targets) {
-    if (!super_graphs_ || !use_decode_graph_ || profile_enabled_ || is_tree_spec_active()) return 0;
+bool DeepSeekV41Model::build_super_graph_span_cfg(int l_start, int seqlen, int start_pos,
+                                                  bool capture_main, int n_targets,
+                                                  SuperGraphSpanCfg& sc, int& out_src_l,
+                                                  int& out_comp_len, bool& out_has_idx_src,
+                                                  bool& out_builds_cand) {
     const int win = cfg_.sliding_window;
     const int win_cap = window_ring_cap();
-    if (seqlen < 1 || seqlen > std::min(8, std::max(1, win_cap - win + 1)) || start_pos <= 0) return 0;
-    if (comm_->world_size() > 1 && !comm_->has_c2c_graph_capture()) return 0;
+    if (seqlen < 1 || seqlen > std::min(8, std::max(1, win_cap - win + 1)) || start_pos <= 0) return false;
+    if (comm_->world_size() > 1 && !comm_->has_c2c_graph_capture()) return false;
 
     auto layer_has_seg = [&](int l) {
         if (l < 0 || l >= cfg_.num_hidden_layers || layer_expert_descs_[l].bytes() == 0) return false;
@@ -360,25 +474,42 @@ int DeepSeekV41Model::try_run_decode_super_graph_span(int l_start,
     const int comp_len = (src_l >= 0) ? kv_caches_[src_l].comp_len : 0;
     const size_t fp4_rb = static_cast<size_t>(cfg_.head_dim / 2);
     const int comp_cap = (src_l >= 0 && fp4_rb > 0)
-                             ? static_cast<int>(kv_caches_[src_l].comp_kv_fp4.requested_bytes() / fp4_rb)
-                             : 0;
-    int comp_mode = 2;
-    int comp_topk = 0;
-    const uint8_t* comp_fp4_ptr = nullptr;
-    const uint8_t* comp_sc_ptr = nullptr;
+                             ? static_cast<int>(kv_caches_[src_l].comp_kv_fp4.requested_bytes() / fp4_rb) : 0;
+    sc = SuperGraphSpanCfg{};
+    sc.l_start = l_start; sc.seqlen = seqlen; sc.win = win; sc.win_cap = win_cap;
+    sc.comp_cap = comp_cap; sc.capture_main = capture_main; sc.n_targets = n_targets;
+    out_src_l = src_l; out_comp_len = comp_len;
+    out_has_idx_src = false; out_builds_cand = false;
+
     if (src_l >= 0 && comp_len > 0) {
-        comp_fp4_ptr = kv_caches_[src_l].comp_kv_fp4.as<uint8_t>();
-        comp_sc_ptr = kv_caches_[src_l].comp_kv_scale.as<uint8_t>();
+        sc.comp_fp4_ptr = kv_caches_[src_l].comp_kv_fp4.as<uint8_t>();
+        sc.comp_sc_ptr = kv_caches_[src_l].comp_kv_scale.as<uint8_t>();
+        sc.index_k_ptr = kv_caches_[src_l].index_k.as<uint8_t>();
         if (comp_len > cfg_.index_topk) {
-            if (shared_topk_seqlen_ != seqlen || shared_topk_sw_k_ != win ||
-                shared_topk_comp_k_ != cfg_.index_topk || shared_topk_sw_len_ != win_cap) {
-                return 0;
-            }
-            comp_mode = 1;
-            comp_topk = cfg_.index_topk;
+            const int stride = detail::super_graph_comp_stride(comp_len);
+            const int cand_cap = (cfg_.candidate_block_size > 0 && cfg_.candidate_topk_blocks > 0)
+                                     ? (cfg_.candidate_block_size * cfg_.candidate_topk_blocks) : INT32_MAX;
+            const bool need_cand = (comp_len > cand_cap && cfg_.candidate_block_size > 0 && cfg_.candidate_topk_blocks > 0);
+            const size_t cand_rb = need_cand ? detail::cand_mask_row_bytes(stride, cfg_.candidate_block_size) : 0;
+            const bool cand_ok = !need_cand || (cfg_.candidate_source_layer_id >= l_start) ||
+                                 (cfg_.candidate_source_layer_id >= 0 && shared_candidates_width_ == comp_len &&
+                                  shared_cand_seqlen_ == seqlen && shared_candidates_row_bytes_ == cand_rb);
+            const bool c2c_row_ok = (comm_->world_size() == 1 ||
+                                     static_cast<size_t>(stride) * sizeof(float) <= 256ULL * 1024ULL);
+            const bool can_idx = detail::use_mxf4_index_k(cfg_) && sc.index_k_ptr != nullptr &&
+                                 super_comp_len_dev_.bytes() >= sizeof(int32_t) &&
+                                 super_idx_q80_.bytes() > 0 && cand_ok && c2c_row_ok;
+            const bool topk_ready = (shared_topk_seqlen_ == seqlen && shared_topk_sw_k_ == win &&
+                                     shared_topk_comp_k_ == cfg_.index_topk && shared_topk_sw_len_ == win_cap);
+            if (!topk_ready && !(can_idx && cfg_.is_index_source(l_start) && cfg_.compress_ratio(l_start) > 0)) return false;
+            sc.comp_mode = 1; sc.comp_topk = cfg_.index_topk;
+            sc.comp_stride = can_idx ? stride : 0;
+            sc.can_super_index = can_idx;
+            sc.need_cand = can_idx && need_cand;
+            sc.cand_row_bytes = sc.need_cand ? cand_rb : 0;
         } else {
-            comp_mode = 2;
-            comp_topk = bucket_comp_topk(comp_len, cfg_.index_topk);
+            sc.comp_mode = 2;
+            sc.comp_topk = bucket_comp_topk(comp_len, cfg_.index_topk);
         }
     }
 
@@ -387,25 +518,74 @@ int DeepSeekV41Model::try_run_decode_super_graph_span(int l_start,
         if (!layer_has_seg(l) || cfg_.engram_index_for_layer(l) >= 0 || cfg_.is_kv_source(l)) break;
         const int r = cfg_.compress_ratio(l);
         if (r > 0) {
-            if (cfg_.is_index_source(l) && comp_len > cfg_.index_topk) break;
-            if (src_l >= 0 && comp_len > 0 && comp_mode == 2 && comp_len != (start_pos + seqlen) / r) break;
+            if (cfg_.is_index_source(l) && comp_len > cfg_.index_topk) {
+                const std::string ap = "layers." + std::to_string(l) + ".attn.";
+                if (!sc.can_super_index || !weights_->find(ap + "indexer.wq_b.weight") ||
+                    !weights_->find(ap + "indexer.weights_proj.weight")) break;
+                out_has_idx_src = true;
+                if (sc.need_cand && l == cfg_.candidate_source_layer_id) out_builds_cand = true;
+            }
+            if (src_l >= 0 && comp_len > 0 && sc.comp_mode == 2 && comp_len != (start_pos + seqlen) / r) break;
         }
         l_end = l;
     }
     const int span_len = l_end - l_start + 1;
-    if (span_len <= 0 || (comm_->world_size() == 1 && span_len < 2)) return 0;
+    if (span_len <= 0 || (comm_->world_size() == 1 && span_len < 2)) return false;
+    sc.l_end = l_end;
+    if (!out_has_idx_src) {
+        sc.can_super_index = false; sc.comp_stride = 0; sc.need_cand = false; sc.cand_row_bytes = 0;
+    }
+    return true;
+}
 
-    const size_t need_topk_b = static_cast<size_t>(seqlen) * std::max(1, win + comp_topk) * sizeof(int32_t);
+int DeepSeekV41Model::try_run_decode_super_graph_span(int l_start,
+                                                      int seqlen,
+                                                      int start_pos,
+                                                      bool capture_main,
+                                                      int n_targets) {
+    if (!super_graphs_ || !use_decode_graph_ || profile_enabled_ || is_tree_spec_active()) return 0;
+    SuperGraphSpanCfg sc;
+    int src_l = -1, comp_len = 0;
+    bool span_has_idx_src = false, span_builds_cand = false;
+    if (!build_super_graph_span_cfg(l_start, seqlen, start_pos, capture_main, n_targets,
+                                    sc, src_l, comp_len, span_has_idx_src, span_builds_cand)) {
+        return 0;
+    }
+
+    const size_t need_topk_b = static_cast<size_t>(seqlen) * std::max(1, sc.win + sc.comp_topk) * sizeof(int32_t);
     if (shared_topk_idxs_dev_.bytes() < need_topk_b) {
         invalidate_decode_graphs();
         shared_topk_idxs_dev_.allocate(need_topk_b);
     }
+    if (span_has_idx_src) {
+        const size_t need_sc_b = static_cast<size_t>(seqlen) * static_cast<size_t>(sc.comp_stride) * sizeof(float);
+        if (super_idx_sc_.bytes() < need_sc_b) {
+            invalidate_super_graphs();
+            super_idx_sc_.allocate(need_sc_b);
+            super_idx_sc_.zero(stream_);
+        }
+        if (sc.need_cand) {
+            const size_t need_cm_b = static_cast<size_t>(seqlen) * sc.cand_row_bytes;
+            if (shared_cand_mask_dev_.bytes() < need_cm_b) {
+                invalidate_super_graphs();
+                shared_cand_mask_dev_.allocate(need_cm_b);
+            }
+        }
+        auto* cl_pin = reinterpret_cast<int32_t*>(alloc_batch_host_staging(sizeof(int32_t)));
+        *cl_pin = comp_len;
+        SPARK_CUDA_CHECK(cudaMemcpyAsync(super_comp_len_dev_.data(), cl_pin, sizeof(int32_t),
+                                         cudaMemcpyHostToDevice, stream_));
+    }
 
     SuperGraphKey key{
-        l_start, l_end, seqlen, comp_topk, comp_mode, src_l,
-        static_cast<uint8_t>(capture_main ? 1 : 0),
-        kv_caches_[0].window_kv.data(), comp_fp4_ptr, comp_sc_ptr, h_buf_.data(),
-        capture_main ? main_hidden_dev_.data() : nullptr, shared_topk_idxs_dev_.data(), pos_dev_.data()
+        sc.l_start, sc.l_end, seqlen, sc.comp_topk, sc.comp_mode, src_l, sc.comp_stride,
+        static_cast<uint8_t>(capture_main ? 1 : 0), static_cast<uint8_t>(sc.need_cand ? 1 : 0),
+        sc.cand_row_bytes, kv_caches_[0].window_kv.data(), sc.comp_fp4_ptr, sc.comp_sc_ptr,
+        span_has_idx_src ? sc.index_k_ptr : nullptr,
+        span_has_idx_src ? super_idx_sc_.data() : nullptr,
+        sc.need_cand ? shared_cand_mask_dev_.data() : nullptr,
+        h_buf_.data(), capture_main ? main_hidden_dev_.data() : nullptr,
+        shared_topk_idxs_dev_.data(), pos_dev_.data()
     };
     if (super_graphs_->spans.size() >= SuperGraphCache::kMaxSpanEntries &&
         super_graphs_->spans.find(key) == super_graphs_->spans.end()) {
@@ -415,19 +595,21 @@ int DeepSeekV41Model::try_run_decode_super_graph_span(int l_start,
     auto& entry = super_graphs_->spans[key];
 
     run_or_capture_c2c_graph(entry, *comm_, stream_, [&]() {
-        for (int l = l_start; l <= l_end; ++l) {
-            emit_super_graph_layer(l, l_start, l_end, seqlen, win, win_cap, comp_topk, comp_cap,
-                                   comp_mode, comp_fp4_ptr, comp_sc_ptr, capture_main, n_targets);
-        }
+        for (int l = sc.l_start; l <= sc.l_end; ++l) emit_super_graph_layer(l, sc);
     });
 
-    if (comp_mode == 2 && comp_topk > 0) {
+    if ((sc.comp_mode == 2 && sc.comp_topk > 0) || span_has_idx_src) {
         shared_topk_seqlen_ = seqlen;
-        shared_topk_sw_k_ = win;
-        shared_topk_comp_k_ = comp_topk;
-        shared_topk_sw_len_ = win_cap;
+        shared_topk_sw_k_ = sc.win;
+        shared_topk_comp_k_ = sc.comp_topk;
+        shared_topk_sw_len_ = sc.win_cap;
     }
-    return span_len;
+    if (span_builds_cand) {
+        shared_candidates_width_ = comp_len;
+        shared_cand_seqlen_ = seqlen;
+        shared_candidates_row_bytes_ = sc.cand_row_bytes;
+    }
+    return sc.l_end - sc.l_start + 1;
 }
 
 bool DeepSeekV41Model::run_or_capture_dspark_whole_graph(const void* kv0_ptr,
@@ -450,213 +632,6 @@ bool DeepSeekV41Model::run_or_capture_dspark_whole_graph(const void* kv0_ptr,
     }
     run_or_capture_c2c_graph(super_graphs_->dspark_whole, *comm_, stream_, body);
     return true;
-}
-
-std::vector<DeepSeekV41Model::CompressorCheckpoint> DeepSeekV41Model::save_compressor_checkpoints() const {
-    std::vector<CompressorCheckpoint> out;
-    out.reserve(cfg_.kv_source_layer_ids.size());
-    for (int l : cfg_.kv_source_layer_ids) {
-        if (l < 0 || l >= cfg_.num_hidden_layers) continue;
-        CompressorCheckpoint ck;
-        ck.comp_len = kv_caches_[l].comp_len;
-        if (cfg_.compress_ratio(l) > 2 && !kv_caches_[l].comp_kv_state.empty()) {
-            ck.comp_kv_state = kv_caches_[l].comp_kv_state;
-            ck.comp_score_state = kv_caches_[l].comp_score_state;
-        }
-        out.push_back(std::move(ck));
-    }
-    return out;
-}
-
-void DeepSeekV41Model::rollback_compressor_after_verify(const std::vector<CompressorCheckpoint>& saved,
-                                                        int verify_start_pos,
-                                                        int accepted_tokens) {
-    const int new_end_pos = verify_start_pos + accepted_tokens;
-    size_t si = 0;
-    for (int l : cfg_.kv_source_layer_ids) {
-        if (l < 0 || l >= cfg_.num_hidden_layers) continue;
-        const int ratio = std::max(1, cfg_.compress_ratio(l));
-        kv_caches_[l].comp_len = new_end_pos / ratio;
-        if (ratio > 2 && si < saved.size() && !saved[si].comp_kv_state.empty() &&
-            (new_end_pos / ratio) == (verify_start_pos / ratio)) {
-            const int pre_slots = verify_start_pos % ratio;
-            if (pre_slots > 0) {
-                const size_t elems = static_cast<size_t>(pre_slots) * cfg_.head_dim;
-                std::memcpy(kv_caches_[l].comp_kv_state.data(), saved[si].comp_kv_state.data(), elems * sizeof(float));
-                std::memcpy(kv_caches_[l].comp_score_state.data(), saved[si].comp_score_state.data(), elems * sizeof(float));
-            }
-        }
-        ++si;
-    }
-}
-
-RadixKVSnapshot DeepSeekV41Model::capture_kv_snapshot(int prefix_len,
-                                                      const std::vector<uint16_t>* last_main_hidden,
-                                                      bool capture_mtp_kv,
-                                                      const RadixKVSnapshot* base_snap) {
-    RadixKVSnapshot snap;
-    snap.prefix_len = prefix_len;
-    snap.active_kv_source_layer = active_kv_source_layer_;
-    snap.has_mtp_kv = false;
-    snap.layers.resize(cfg_.num_hidden_layers);
-    const int win = cfg_.sliding_window;
-    const int win_cap = window_ring_cap();
-    const int win_rows = std::min(prefix_len, win);
-    const size_t row_bytes = static_cast<size_t>(cfg_.head_dim) * sizeof(__nv_bfloat16);
-    const size_t fp4_rb = static_cast<size_t>(cfg_.head_dim / 2);
-    const size_t sc_rb = static_cast<size_t>(cfg_.head_dim / 16);
-    const size_t idx_rb = detail::index_k_row_bytes(cfg_);
-
-    for (int l = 0; l < cfg_.num_hidden_layers; ++l) {
-        const auto& kc = kv_caches_[l];
-        auto& dst = snap.layers[l];
-        dst.window_rows = win_rows;
-        dst.window_kv_bytes.resize(static_cast<size_t>(win_rows) * row_bytes);
-        if (win_rows > 0) {
-            const int h_start = (prefix_len - win_rows) % win_cap;
-            const int first_chunk = std::min(win_rows, win_cap - h_start);
-            SPARK_CUDA_CHECK(cudaMemcpyAsync(
-                dst.window_kv_bytes.data(),
-                kc.window_kv.as<__nv_bfloat16>() + static_cast<size_t>(h_start) * cfg_.head_dim,
-                static_cast<size_t>(first_chunk) * row_bytes, cudaMemcpyDeviceToHost, stream_));
-            const int rem = win_rows - first_chunk;
-            if (rem > 0) {
-                SPARK_CUDA_CHECK(cudaMemcpyAsync(
-                    dst.window_kv_bytes.data() + static_cast<size_t>(first_chunk) * row_bytes,
-                    kc.window_kv.data(), static_cast<size_t>(rem) * row_bytes, cudaMemcpyDeviceToHost, stream_));
-            }
-        }
-        const int ratio = std::max(1, cfg_.compress_ratio(l));
-        const int snap_comp = std::min(kc.comp_len, prefix_len / ratio);
-        if (cfg_.is_kv_source(l) && snap_comp > 0) {
-            dst.comp_len = snap_comp;
-            const int blk_rows = CompKVBlock::kBlockRows;
-            const int n_blks = (snap_comp + blk_rows - 1) / blk_rows;
-            dst.comp_blocks.resize(static_cast<size_t>(n_blks));
-            const auto* base_blks = (base_snap && l < static_cast<int>(base_snap->layers.size()))
-                                        ? &base_snap->layers[static_cast<size_t>(l)].comp_blocks
-                                        : nullptr;
-            for (int b = 0; b < n_blks; ++b) {
-                const int r0 = b * blk_rows;
-                const int nr = std::min(blk_rows, snap_comp - r0);
-                if (base_blks && b < static_cast<int>(base_blks->size()) && (*base_blks)[b] &&
-                    nr == blk_rows && (*base_blks)[b]->n_rows == blk_rows &&
-                    (*base_blks)[b]->index_k.size() == static_cast<size_t>(nr) * idx_rb) {
-                    dst.comp_blocks[static_cast<size_t>(b)] = (*base_blks)[b];
-                    continue;
-                }
-                auto blk = std::make_shared<CompKVBlock>();
-                blk->n_rows = nr;
-                blk->comp_kv_fp4.resize(static_cast<size_t>(nr) * fp4_rb);
-                blk->comp_kv_scale.resize(static_cast<size_t>(nr) * sc_rb);
-                blk->index_k.resize(static_cast<size_t>(nr) * idx_rb);
-                SPARK_CUDA_CHECK(cudaMemcpyAsync(blk->comp_kv_fp4.data(), kc.comp_kv_fp4.as<uint8_t>() + r0 * fp4_rb,
-                                                 blk->comp_kv_fp4.size(), cudaMemcpyDeviceToHost, stream_));
-                SPARK_CUDA_CHECK(cudaMemcpyAsync(blk->comp_kv_scale.data(), kc.comp_kv_scale.as<uint8_t>() + r0 * sc_rb,
-                                                 blk->comp_kv_scale.size(), cudaMemcpyDeviceToHost, stream_));
-                SPARK_CUDA_CHECK(cudaMemcpyAsync(blk->index_k.data(), kc.index_k.as<uint8_t>() + r0 * idx_rb,
-                                                 blk->index_k.size(), cudaMemcpyDeviceToHost, stream_));
-                dst.comp_blocks[static_cast<size_t>(b)] = std::move(blk);
-            }
-        }
-    }
-    if (capture_mtp_kv && has_dspark_ && !mtp_window_kv_.empty()) {
-        snap.has_mtp_kv = true;
-        snap.mtp_window_kv_bytes.resize(mtp_window_kv_.size());
-        for (size_t m = 0; m < mtp_window_kv_.size(); ++m) {
-            snap.mtp_window_kv_bytes[m].resize(static_cast<size_t>(win_rows) * row_bytes);
-            if (win_rows > 0) {
-                SPARK_CUDA_CHECK(cudaMemcpyAsync(snap.mtp_window_kv_bytes[m].data(), mtp_window_kv_[m].data(),
-                                                 snap.mtp_window_kv_bytes[m].size(), cudaMemcpyDeviceToHost, stream_));
-            }
-        }
-    }
-    SPARK_CUDA_CHECK(cudaStreamSynchronize(stream_));
-    if (last_main_hidden) snap.last_main_hidden_bf16 = *last_main_hidden;
-    return snap;
-}
-
-void DeepSeekV41Model::restore_kv_snapshot(const RadixKVSnapshot& snap,
-                                           const std::vector<int32_t>& prefix_tokens) {
-    token_history_.assign(prefix_tokens.begin(), prefix_tokens.begin() + snap.prefix_len);
-    image_mask_history_.clear();
-    active_kv_source_layer_ = snap.active_kv_source_layer;
-    shared_topk_seqlen_ = 0;
-    shared_topk_sw_k_ = 0;
-    shared_topk_comp_k_ = 0;
-    shared_topk_sw_len_ = 0;
-    shared_cand_seqlen_ = 0;
-    shared_candidates_width_ = 0;
-
-    const int win_cap = window_ring_cap();
-    const size_t row_bytes = static_cast<size_t>(cfg_.head_dim) * sizeof(__nv_bfloat16);
-    for (int l = 0; l < cfg_.num_hidden_layers; ++l) {
-        auto& kc = kv_caches_[l];
-        const auto& src = snap.layers[l];
-        if (!src.window_kv_bytes.empty() && src.window_rows > 0) {
-            const int win_rows = src.window_rows;
-            const int h_start = (snap.prefix_len - win_rows) % win_cap;
-            const int first_chunk = std::min(win_rows, win_cap - h_start);
-            SPARK_CUDA_CHECK(cudaMemcpyAsync(
-                kc.window_kv.as<__nv_bfloat16>() + static_cast<size_t>(h_start) * cfg_.head_dim,
-                src.window_kv_bytes.data(), static_cast<size_t>(first_chunk) * row_bytes,
-                cudaMemcpyHostToDevice, stream_));
-            const int rem = win_rows - first_chunk;
-            if (rem > 0) {
-                SPARK_CUDA_CHECK(cudaMemcpyAsync(
-                    kc.window_kv.data(), src.window_kv_bytes.data() + static_cast<size_t>(first_chunk) * row_bytes,
-                    static_cast<size_t>(rem) * row_bytes, cudaMemcpyHostToDevice, stream_));
-            }
-        }
-        kc.comp_len = src.comp_len;
-        std::fill(kc.comp_kv_state.begin(), kc.comp_kv_state.end(), 0.0f);
-        std::fill(kc.comp_score_state.begin(), kc.comp_score_state.end(), -1e30f);
-        if (kc.comp_kv_ring_dev.bytes() > 0) {
-            kc.comp_kv_ring_dev.zero(stream_);
-            kc.comp_score_ring_dev.zero(stream_);
-        }
-        if (cfg_.is_kv_source(l) && src.comp_len > 0) {
-            const bool has_idx = !src.index_k.empty() || (!src.comp_blocks.empty() && src.comp_blocks[0] && !src.comp_blocks[0]->index_k.empty());
-            if (detail::ensure_comp_kv_capacity(kc, cfg_, cfg_.compress_ratio(l), rope_len_,
-                                                has_idx, 0, src.comp_len, stream_, "restore_kv_snapshot")) {
-                invalidate_decode_graphs();
-            }
-            if (!src.comp_blocks.empty()) {
-                size_t fp4_off = 0, sc_off = 0, idx_off = 0;
-                for (const auto& blk : src.comp_blocks) {
-                    if (!blk || blk->n_rows <= 0) continue;
-                    SPARK_CUDA_CHECK(cudaMemcpyAsync(kc.comp_kv_fp4.as<uint8_t>() + fp4_off, blk->comp_kv_fp4.data(),
-                                                     blk->comp_kv_fp4.size(), cudaMemcpyHostToDevice, stream_));
-                    SPARK_CUDA_CHECK(cudaMemcpyAsync(kc.comp_kv_scale.as<uint8_t>() + sc_off, blk->comp_kv_scale.data(),
-                                                     blk->comp_kv_scale.size(), cudaMemcpyHostToDevice, stream_));
-                    if (!blk->index_k.empty()) {
-                        SPARK_CUDA_CHECK(cudaMemcpyAsync(kc.index_k.as<uint8_t>() + idx_off, blk->index_k.data(),
-                                                         blk->index_k.size(), cudaMemcpyHostToDevice, stream_));
-                    }
-                    fp4_off += blk->comp_kv_fp4.size();
-                    sc_off += blk->comp_kv_scale.size();
-                    idx_off += blk->index_k.size();
-                }
-            } else {
-                SPARK_CUDA_CHECK(cudaMemcpyAsync(kc.comp_kv_fp4.data(), src.comp_kv_fp4.data(),
-                                                 src.comp_kv_fp4.size(), cudaMemcpyHostToDevice, stream_));
-                SPARK_CUDA_CHECK(cudaMemcpyAsync(kc.comp_kv_scale.data(), src.comp_kv_scale.data(),
-                                                 src.comp_kv_scale.size(), cudaMemcpyHostToDevice, stream_));
-                SPARK_CUDA_CHECK(cudaMemcpyAsync(kc.index_k.data(), src.index_k.data(),
-                                                 src.index_k.size(), cudaMemcpyHostToDevice, stream_));
-            }
-        }
-    }
-    if (has_dspark_ && snap.has_mtp_kv && snap.mtp_window_kv_bytes.size() == mtp_window_kv_.size()) {
-        for (size_t m = 0; m < mtp_window_kv_.size(); ++m) {
-            if (!snap.mtp_window_kv_bytes[m].empty()) {
-                SPARK_CUDA_CHECK(cudaMemcpyAsync(mtp_window_kv_[m].data(), snap.mtp_window_kv_bytes[m].data(),
-                                                 snap.mtp_window_kv_bytes[m].size(), cudaMemcpyHostToDevice, stream_));
-            }
-        }
-    } else if (has_dspark_) {
-        for (auto& mkv : mtp_window_kv_) mkv.zero(stream_);
-    }
 }
 
 }  // namespace spark

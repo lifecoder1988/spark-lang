@@ -75,7 +75,12 @@ void RdmaCommunicator::init_overlap_worker() {
     }
 
     auto st = std::unique_ptr<RdmaOverlapState, RdmaOverlapDeleter>(new RdmaOverlapState());
-    if (cudaStreamCreateWithFlags(&st->comm_stream, cudaStreamNonBlocking) != cudaSuccess) {
+    int low_pri = 0, high_pri = 0;
+    cudaError_t pri_err = cudaDeviceGetStreamPriorityRange(&low_pri, &high_pri);
+    cudaError_t sc_err = (pri_err == cudaSuccess && high_pri < low_pri)
+        ? cudaStreamCreateWithPriority(&st->comm_stream, cudaStreamNonBlocking, high_pri)
+        : cudaStreamCreateWithFlags(&st->comm_stream, cudaStreamNonBlocking);
+    if (sc_err != cudaSuccess) {
         cudaGetLastError();
         return;
     }

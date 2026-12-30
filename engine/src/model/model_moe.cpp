@@ -39,6 +39,8 @@ struct DeepSeekV41Model::MoeDispatchCtx {
     float* y_acc_f32 = nullptr;
     uint8_t* prequant_x_fp8 = nullptr;
     uint8_t* prequant_x_sc = nullptr;
+    uint8_t* prequant_x_fp4 = nullptr;
+    uint8_t* prequant_x_fp4_sc = nullptr;
 };
 
 void DeepSeekV41Model::moe_prepare_and_prelaunch_shared(const __nv_bfloat16* x_norm,
@@ -82,8 +84,18 @@ void DeepSeekV41Model::moe_prepare_and_prelaunch_shared(const __nv_bfloat16* x_n
         const size_t x_elems = static_cast<size_t>(ctx.seqlen) * cfg_.hidden_size;
         ctx.prequant_x_fp8 = scratch_.alloc<uint8_t>(x_elems);
         ctx.prequant_x_sc  = scratch_.alloc<uint8_t>((x_elems + 31) / 32);
-        kernels::launch_quant_bf16_to_mxfp8_row32(
-            x_norm, ctx.prequant_x_fp8, ctx.prequant_x_sc, ctx.seqlen, cfg_.hidden_size, stream_);
+        const bool want_fp4 = (RuntimeConfig::fp4_tc_prefill_fast() &&
+                               (cfg_.hidden_size % 64 == 0) && (ctx.local_inter % 64 == 0));
+        if (want_fp4) {
+            ctx.prequant_x_fp4 = scratch_.alloc<uint8_t>(x_elems / 2);
+            ctx.prequant_x_fp4_sc = scratch_.alloc<uint8_t>((x_elems + 31) / 32);
+            kernels::launch_quant_bf16_to_mxfp8_and_mxfp4_row32(
+                x_norm, ctx.prequant_x_fp8, ctx.prequant_x_sc,
+                ctx.prequant_x_fp4, ctx.prequant_x_fp4_sc, ctx.seqlen, cfg_.hidden_size, stream_);
+        } else {
+            kernels::launch_quant_bf16_to_mxfp8_row32(
+                x_norm, ctx.prequant_x_fp8, ctx.prequant_x_sc, ctx.seqlen, cfg_.hidden_size, stream_);
+        }
     }
     ctx.moe_tmp_mark = scratch_.mark();
 
@@ -407,7 +419,8 @@ void DeepSeekV41Model::run_moe(int layer_id, const __nv_bfloat16* x_norm, __nv_b
                 x_norm, ctx.desc_buf->as<kernels::ExpertWeightDesc>(),
                 ctx.topk_i, ctx.topk_w, tc_x2_buf, tc_x2_sc, ctx.y_acc_f32,
                 ctx.exp_start, ctx.exp_count, ctx.topk, cfg_.hidden_size, ctx.local_inter,
-                cfg_.swiglu_limit, seqlen, stream_, ctx.n_experts, lm_bf16_out, &lm_wrote_bf16);
+                cfg_.swiglu_limit, seqlen, stream_, ctx.n_experts, lm_bf16_out, &lm_wrote_bf16,
+                ctx.prequant_x_fp4, ctx.prequant_x_fp4_sc);
         }
         if (!tc_prefill_done) {
             if (want_fp4_tc) tc_x2_buf = scratch_.alloc<uint8_t>(x2_elems);

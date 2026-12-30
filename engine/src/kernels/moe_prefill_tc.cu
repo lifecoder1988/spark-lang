@@ -6,6 +6,27 @@ using namespace detail;
 
 namespace {
 
+__global__ void moe_tc_hist_multi_cta_kernel(
+    const int32_t* __restrict__ topk_indices,
+    int exp_start,
+    int n_local_experts,
+    int n_slots,
+    int32_t* __restrict__ counts) {
+    __shared__ int32_t s_cnt[1024];
+    const int tid = threadIdx.x;
+    for (int e = tid; e < n_local_experts; e += 256) s_cnt[e] = 0;
+    __syncthreads();
+    const int stride = static_cast<int>(gridDim.x) * 256;
+    for (int s = static_cast<int>(blockIdx.x) * 256 + tid; s < n_slots; s += stride) {
+        const int le = topk_indices[s] - exp_start;
+        if (le >= 0 && le < n_local_experts) atomicAdd(&s_cnt[le], 1);
+    }
+    __syncthreads();
+    for (int e = tid; e < n_local_experts; e += 256) {
+        if (s_cnt[e] > 0) atomicAdd(&counts[e], s_cnt[e]);
+    }
+}
+
 template <int BM>
 __global__ void moe_tc_count_and_tiles_kernel(
     const int32_t* __restrict__ topk_indices,
@@ -18,28 +39,35 @@ __global__ void moe_tc_count_and_tiles_kernel(
     int32_t* __restrict__ num_tiles,
     int32_t* __restrict__ tile_e,
     int32_t* __restrict__ tile_m0,
-    int32_t* __restrict__ tile_mc) {
+    int32_t* __restrict__ tile_mc,
+    bool counts_precomputed) {
     const int tid = threadIdx.x;
     __shared__ int32_t s_cnt[1024];
     const bool use_smem = (n_local_experts <= 1024);
     for (int e = tid; e < n_local_experts; e += 256) {
-        if (use_smem) s_cnt[e] = 0;
-        else counts[e] = 0;
+        if (counts_precomputed) {
+            if (use_smem) s_cnt[e] = counts[e];
+        } else {
+            if (use_smem) s_cnt[e] = 0;
+            else counts[e] = 0;
+        }
         cursor[e] = 0;
     }
     __syncthreads();
-    for (int s = tid; s < n_slots; s += 256) {
-        int le = topk_indices[s] - exp_start;
-        if (le >= 0 && le < n_local_experts) {
-            if (use_smem) atomicAdd(&s_cnt[le], 1);
-            else atomicAdd(&counts[le], 1);
+    if (!counts_precomputed) {
+        for (int s = tid; s < n_slots; s += 256) {
+            int le = topk_indices[s] - exp_start;
+            if (le >= 0 && le < n_local_experts) {
+                if (use_smem) atomicAdd(&s_cnt[le], 1);
+                else atomicAdd(&counts[le], 1);
+            }
         }
+        __syncthreads();
+        if (use_smem) {
+            for (int e = tid; e < n_local_experts; e += 256) counts[e] = s_cnt[e];
+        }
+        __syncthreads();
     }
-    __syncthreads();
-    if (use_smem) {
-        for (int e = tid; e < n_local_experts; e += 256) counts[e] = s_cnt[e];
-    }
-    __syncthreads();
     if (tid == 0) {
         int total = 0;
         int nt = 0;
@@ -820,6 +848,14 @@ void launch_moe_tc_bucket_and_scatter(
     int n_slots,
     MoeGroupScratch& sc,
     cudaStream_t stream) {
+    const bool multi_cta_hist = (n_slots > 4096 && n_local_experts <= 1024);
+    if (multi_cta_hist) {
+        SPARK_CUDA_CHECK(cudaMemsetAsync(sc.d_tc_counts, 0, static_cast<size_t>(n_local_experts) * sizeof(int32_t), stream));
+        const int hblks = std::min((n_slots + 1023) / 1024, 64);
+        moe_tc_hist_multi_cta_kernel<<<hblks, 256, 0, stream>>>(
+            topk_indices, exp_start, n_local_experts, n_slots, sc.d_tc_counts);
+        SPARK_KERNEL_CHECK();
+    }
     auto run_count = [&](auto bm_tag) {
         constexpr int BM = decltype(bm_tag)::value;
         moe_tc_count_and_tiles_kernel<BM><<<1, 256, 0, stream>>>(
@@ -827,7 +863,7 @@ void launch_moe_tc_bucket_and_scatter(
             sc.d_tc_counts, sc.d_tc_offsets,
             sc.d_tc_cursor, sc.d_tc_num_tiles,
             sc.d_tc_tile_e, sc.d_tc_tile_m0,
-            sc.d_tc_tile_mc);
+            sc.d_tc_tile_mc, multi_cta_hist);
         SPARK_KERNEL_CHECK();
     };
     if (bm == 128) run_count(std::integral_constant<int, 128>{});

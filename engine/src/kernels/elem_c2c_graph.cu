@@ -145,6 +145,154 @@ __global__ void __launch_bounds__(32, 1) c2c_wait_doorbell_rel_kernel(
     pdl_trigger_next();
 }
 
+static __device__ __forceinline__ float sum3_ordered_rel(float self_v, float p0_v, float p1_v, int dst_rank_pos) {
+    if (dst_rank_pos == 0) return (self_v + p0_v) + p1_v;
+    if (dst_rank_pos == 1) return (p0_v + self_v) + p1_v;
+    return (p0_v + p1_v) + self_v;
+}
+
+static __device__ __forceinline__ bool cta_wait_doorbell_opt_rel(
+    const uint64_t* rx_seq_dev,
+    const uint64_t* base_seq_dev,
+    uint64_t seq_or_rel,
+    uint32_t& s_aborted) {
+    if (threadIdx.x == 0) {
+        uint32_t ab = 0u;
+        if (rx_seq_dev != nullptr) {
+            const uint64_t target = (base_seq_dev != nullptr) ? ((*base_seq_dev) + seq_or_rel) : seq_or_rel;
+            for (;;) {
+                const uint64_t cur = load_acquire_sys_u64_rel(rx_seq_dev);
+                if (cur == UINT64_MAX) { ab = 1u; break; }
+                if (cur >= target) break;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+                asm volatile("nanosleep.u32 64;\n");
+#endif
+            }
+        }
+        s_aborted = ab;
+    }
+    __syncthreads();
+    return s_aborted == 0u;
+}
+
+static __device__ __forceinline__ void add2_bf16_slice(
+    __nv_bfloat16* __restrict__ dst, const __nv_bfloat16* __restrict__ rx, size_t n, size_t tid, size_t stride) {
+    if (n == 0 || !rx) return;
+    if (((reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(rx)) & 15u) == 0u) {
+        const size_t n8 = n >> 3;
+        uint4* d8 = reinterpret_cast<uint4*>(dst);
+        const uint4* s8 = reinterpret_cast<const uint4*>(rx);
+        for (size_t i = tid; i < n8; i += stride) {
+            uint4 dv = d8[i], sv = s8[i];
+            __nv_bfloat162* d2 = reinterpret_cast<__nv_bfloat162*>(&dv);
+            const __nv_bfloat162* s2 = reinterpret_cast<const __nv_bfloat162*>(&sv);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float2 df = __bfloat1622float2(d2[j]);
+                const float2 sf = __bfloat1622float2(s2[j]);
+                d2[j] = __floats2bfloat162_rn(df.x + sf.x, df.y + sf.y);
+            }
+            d8[i] = dv;
+        }
+        if (tid == 0) {
+            for (size_t k = n8 << 3; k < n; ++k) {
+                dst[k] = __float2bfloat16_rn(__bfloat162float(dst[k]) + __bfloat162float(rx[k]));
+            }
+        }
+    } else {
+        for (size_t i = tid; i < n; i += stride) {
+            dst[i] = __float2bfloat16_rn(__bfloat162float(dst[i]) + __bfloat162float(rx[i]));
+        }
+    }
+}
+
+static __device__ __forceinline__ void add3_bf16_slice(
+    __nv_bfloat16* __restrict__ dst, const __nv_bfloat16* __restrict__ lo,
+    const __nv_bfloat16* __restrict__ hi, size_t n, int dst_rank_pos, size_t tid, size_t stride) {
+    if (n == 0 || !lo || !hi) return;
+    if (((reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(lo) |
+          reinterpret_cast<uintptr_t>(hi)) & 15u) == 0u) {
+        const size_t n8 = n >> 3;
+        uint4* d8 = reinterpret_cast<uint4*>(dst);
+        const uint4* a8 = reinterpret_cast<const uint4*>(lo);
+        const uint4* b8 = reinterpret_cast<const uint4*>(hi);
+        for (size_t i = tid; i < n8; i += stride) {
+            uint4 dv = d8[i], av = a8[i], bv = b8[i];
+            __nv_bfloat162* d2 = reinterpret_cast<__nv_bfloat162*>(&dv);
+            const __nv_bfloat162* a2 = reinterpret_cast<const __nv_bfloat162*>(&av);
+            const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&bv);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float2 df = __bfloat1622float2(d2[j]);
+                const float2 af = __bfloat1622float2(a2[j]);
+                const float2 bf = __bfloat1622float2(b2[j]);
+                d2[j] = __floats2bfloat162_rn(
+                    sum3_ordered_rel(df.x, af.x, bf.x, dst_rank_pos),
+                    sum3_ordered_rel(df.y, af.y, bf.y, dst_rank_pos));
+            }
+            d8[i] = dv;
+        }
+        if (tid == 0) {
+            for (size_t k = n8 << 3; k < n; ++k) {
+                dst[k] = __float2bfloat16_rn(sum3_ordered_rel(
+                    __bfloat162float(dst[k]), __bfloat162float(lo[k]), __bfloat162float(hi[k]), dst_rank_pos));
+            }
+        }
+    } else {
+        for (size_t i = tid; i < n; i += stride) {
+            dst[i] = __float2bfloat16_rn(sum3_ordered_rel(
+                __bfloat162float(dst[i]), __bfloat162float(lo[i]), __bfloat162float(hi[i]), dst_rank_pos));
+        }
+    }
+}
+
+__global__ void c2c_wait_add2_dual_bf16_kernel(
+    __nv_bfloat16* __restrict__ dst,
+    const __nv_bfloat16* __restrict__ rx0,
+    size_t c0,
+    const __nv_bfloat16* __restrict__ rx1,
+    size_t c1,
+    const uint64_t* __restrict__ rx_seq_dev,
+    const uint64_t* __restrict__ base_seq_dev,
+    uint64_t seq_or_rel) {
+    __shared__ uint32_t s_aborted;
+    if (!cta_wait_doorbell_opt_rel(rx_seq_dev, base_seq_dev, seq_or_rel, s_aborted)) {
+        pdl_trigger_next();
+        return;
+    }
+    const size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    add2_bf16_slice(dst, rx0, c0, tid, stride);
+    if (c1 > 0 && rx1 != nullptr) add2_bf16_slice(dst + c0, rx1, c1, tid, stride);
+    pdl_trigger_next();
+}
+
+__global__ void c2c_wait_add3_dual_bf16_kernel(
+    __nv_bfloat16* __restrict__ dst,
+    const __nv_bfloat16* __restrict__ lo0,
+    const __nv_bfloat16* __restrict__ hi0,
+    size_t c0,
+    const __nv_bfloat16* __restrict__ lo1,
+    const __nv_bfloat16* __restrict__ hi1,
+    size_t c1,
+    int dst_rank_pos,
+    const uint64_t* __restrict__ rx_seq_dev,
+    const uint64_t* __restrict__ base_seq_dev,
+    uint64_t seq_or_rel) {
+    __shared__ uint32_t s_aborted;
+    if (!cta_wait_doorbell_opt_rel(rx_seq_dev, base_seq_dev, seq_or_rel, s_aborted)) {
+        pdl_trigger_next();
+        return;
+    }
+    const size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    add3_bf16_slice(dst, lo0, hi0, c0, dst_rank_pos, tid, stride);
+    if (c1 > 0 && lo1 != nullptr && hi1 != nullptr) {
+        add3_bf16_slice(dst + c0, lo1, hi1, c1, dst_rank_pos, tid, stride);
+    }
+    pdl_trigger_next();
+}
+
 }  // namespace
 
 void launch_set_u64_device(uint64_t* dst_dev, uint64_t val, cudaStream_t stream) {
@@ -186,6 +334,54 @@ void launch_c2c_wait_doorbell_rel(
     cudaStream_t stream) {
     if (!rx_seq_dev || !base_seq_dev) return;
     launch_pdl(c2c_wait_doorbell_rel_kernel, dim3(1), dim3(32), 0, stream, rx_seq_dev, base_seq_dev, rel_offset);
+    SPARK_ELEM_GRAPH_CHECK();
+}
+
+void launch_c2c_wait_add2_dual_bf16_rel(
+    __nv_bfloat16* dst, const __nv_bfloat16* rx0, size_t c0,
+    const __nv_bfloat16* rx1, size_t c1, const uint64_t* rx_seq_dev,
+    const uint64_t* base_seq_dev, uint64_t rel_offset, cudaStream_t stream) {
+    const size_t tot = c0 + c1;
+    if (tot == 0) return;
+    const unsigned int blks = static_cast<unsigned int>(std::clamp<size_t>((tot + 8191u) / 8192u, 1u, 16u));
+    launch_pdl(c2c_wait_add2_dual_bf16_kernel, dim3(blks), dim3(256), 0, stream,
+               dst, rx0, c0, rx1, c1, rx_seq_dev, base_seq_dev, rel_offset);
+    SPARK_ELEM_GRAPH_CHECK();
+}
+
+void launch_c2c_wait_add3_dual_bf16_rel(
+    __nv_bfloat16* dst, const __nv_bfloat16* lo0, const __nv_bfloat16* hi0, size_t c0,
+    const __nv_bfloat16* lo1, const __nv_bfloat16* hi1, size_t c1, int dst_rank_pos,
+    const uint64_t* rx_seq_dev, const uint64_t* base_seq_dev, uint64_t rel_offset, cudaStream_t stream) {
+    const size_t tot = c0 + c1;
+    if (tot == 0) return;
+    const unsigned int blks = static_cast<unsigned int>(std::clamp<size_t>((tot + 8191u) / 8192u, 1u, 16u));
+    launch_pdl(c2c_wait_add3_dual_bf16_kernel, dim3(blks), dim3(256), 0, stream,
+               dst, lo0, hi0, c0, lo1, hi1, c1, dst_rank_pos, rx_seq_dev, base_seq_dev, rel_offset);
+    SPARK_ELEM_GRAPH_CHECK();
+}
+
+void launch_c2c_wait_add2_dual_bf16_abs(
+    __nv_bfloat16* dst, const __nv_bfloat16* rx0, size_t c0,
+    const __nv_bfloat16* rx1, size_t c1, const uint64_t* rx_seq_dev,
+    uint64_t target_seq, cudaStream_t stream) {
+    const size_t tot = c0 + c1;
+    if (tot == 0) return;
+    const unsigned int blks = static_cast<unsigned int>(std::clamp<size_t>((tot + 8191u) / 8192u, 1u, 16u));
+    launch_pdl(c2c_wait_add2_dual_bf16_kernel, dim3(blks), dim3(256), 0, stream,
+               dst, rx0, c0, rx1, c1, rx_seq_dev, nullptr, target_seq);
+    SPARK_ELEM_GRAPH_CHECK();
+}
+
+void launch_c2c_wait_add3_dual_bf16_abs(
+    __nv_bfloat16* dst, const __nv_bfloat16* lo0, const __nv_bfloat16* hi0, size_t c0,
+    const __nv_bfloat16* lo1, const __nv_bfloat16* hi1, size_t c1, int dst_rank_pos,
+    const uint64_t* rx_seq_dev, uint64_t target_seq, cudaStream_t stream) {
+    const size_t tot = c0 + c1;
+    if (tot == 0) return;
+    const unsigned int blks = static_cast<unsigned int>(std::clamp<size_t>((tot + 8191u) / 8192u, 1u, 16u));
+    launch_pdl(c2c_wait_add3_dual_bf16_kernel, dim3(blks), dim3(256), 0, stream,
+               dst, lo0, hi0, c0, lo1, hi1, c1, dst_rank_pos, rx_seq_dev, nullptr, target_seq);
     SPARK_ELEM_GRAPH_CHECK();
 }
 

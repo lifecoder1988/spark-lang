@@ -346,12 +346,19 @@ void RdmaCommunicator::enqueue_c2c_stage(const void* buf, uint64_t seq, size_t t
 void RdmaCommunicator::enqueue_c2c_wait_reduce(void* buf, uint64_t seq, size_t rx_off,
                                                size_t c0, size_t c1, bool use_dual, bool is_bf16, cudaStream_t stream) {
     const auto* rx_seq_p = &c2c_proxy_->mbox_dev->async_rx_seq;
-    kernels::launch_c2c_wait_doorbell(rx_seq_p, seq, stream);
+    const bool small_bf16_fuse = (is_bf16 && (c0 + c1) * sizeof(uint16_t) <= RDMA_C2C_DOORBELL_MAX_BYTES);
+    if (!small_bf16_fuse) {
+        kernels::launch_c2c_wait_doorbell(rx_seq_p, seq, stream);
+    }
     if (world_size_ == 2) {
         PeerConn& pc = peers_[1 - rank_];
         const void* rx0 = static_cast<const uint8_t*>(pc.rails[0].recv_dev) + rx_off;
         const void* rx1 = (use_dual && c1 > 0) ? (static_cast<const uint8_t*>(pc.rails[1].recv_dev) + rx_off) : nullptr;
-        if (is_bf16) {
+        if (small_bf16_fuse) {
+            kernels::launch_c2c_wait_add2_dual_bf16_abs(
+                static_cast<__nv_bfloat16*>(buf), static_cast<const __nv_bfloat16*>(rx0), c0,
+                static_cast<const __nv_bfloat16*>(rx1), use_dual ? c1 : 0, rx_seq_p, seq, stream);
+        } else if (is_bf16) {
             kernels::launch_c2c_add2_dual_bf16_inplace(
                 static_cast<__nv_bfloat16*>(buf), static_cast<const __nv_bfloat16*>(rx0), c0,
                 static_cast<const __nv_bfloat16*>(rx1), use_dual ? c1 : 0, rx_seq_p, stream);
@@ -371,7 +378,13 @@ void RdmaCommunicator::enqueue_c2c_wait_reduce(void* buf, uint64_t seq, size_t r
     const void* rx_hi0 = static_cast<const uint8_t*>(pc_hi.rails[0].recv_dev) + rx_off;
     const void* rx_lo1 = (use_dual && c1 > 0) ? (static_cast<const uint8_t*>(pc_lo.rails[1].recv_dev) + rx_off) : nullptr;
     const void* rx_hi1 = (use_dual && c1 > 0) ? (static_cast<const uint8_t*>(pc_hi.rails[1].recv_dev) + rx_off) : nullptr;
-    if (is_bf16) {
+    if (small_bf16_fuse) {
+        kernels::launch_c2c_wait_add3_dual_bf16_abs(
+            static_cast<__nv_bfloat16*>(buf),
+            static_cast<const __nv_bfloat16*>(rx_lo0), static_cast<const __nv_bfloat16*>(rx_hi0), c0,
+            static_cast<const __nv_bfloat16*>(rx_lo1), static_cast<const __nv_bfloat16*>(rx_hi1),
+            use_dual ? c1 : 0, rank_, rx_seq_p, seq, stream);
+    } else if (is_bf16) {
         kernels::launch_c2c_add3_dual_bf16_inplace(
             static_cast<__nv_bfloat16*>(buf),
             static_cast<const __nv_bfloat16*>(rx_lo0), static_cast<const __nv_bfloat16*>(rx_hi0), c0,
@@ -390,15 +403,18 @@ void RdmaCommunicator::enqueue_c2c_wait_reduce_graph(void* buf, uint64_t rel_off
                                                      size_t c0, size_t c1, bool use_dual, bool is_bf16,
                                                      cudaStream_t stream) {
     const auto* rx_seq_p = &c2c_proxy_->mbox_dev->async_rx_seq;
-    kernels::launch_c2c_wait_doorbell_rel(rx_seq_p, gpu_graph_base_seq_dev_, rel_off, stream);
+    if (!is_bf16) {
+        kernels::launch_c2c_wait_doorbell_rel(rx_seq_p, gpu_graph_base_seq_dev_, rel_off, stream);
+    }
     if (world_size_ == 2) {
         PeerConn& pc = peers_[1 - rank_];
         const void* rx0 = static_cast<const uint8_t*>(pc.rails[0].recv_dev) + rx_off;
         const void* rx1 = (use_dual && c1 > 0) ? (static_cast<const uint8_t*>(pc.rails[1].recv_dev) + rx_off) : nullptr;
         if (is_bf16) {
-            kernels::launch_c2c_add2_dual_bf16_inplace(
+            kernels::launch_c2c_wait_add2_dual_bf16_rel(
                 static_cast<__nv_bfloat16*>(buf), static_cast<const __nv_bfloat16*>(rx0), c0,
-                static_cast<const __nv_bfloat16*>(rx1), use_dual ? c1 : 0, rx_seq_p, stream);
+                static_cast<const __nv_bfloat16*>(rx1), use_dual ? c1 : 0,
+                rx_seq_p, gpu_graph_base_seq_dev_, rel_off, stream);
         } else {
             kernels::launch_c2c_add2_dual_f32_inplace(
                 static_cast<float*>(buf), static_cast<const float*>(rx0), c0,
@@ -415,11 +431,11 @@ void RdmaCommunicator::enqueue_c2c_wait_reduce_graph(void* buf, uint64_t rel_off
     const void* rx_lo1 = (use_dual && c1 > 0) ? (static_cast<const uint8_t*>(pc_lo.rails[1].recv_dev) + rx_off) : nullptr;
     const void* rx_hi1 = (use_dual && c1 > 0) ? (static_cast<const uint8_t*>(pc_hi.rails[1].recv_dev) + rx_off) : nullptr;
     if (is_bf16) {
-        kernels::launch_c2c_add3_dual_bf16_inplace(
+        kernels::launch_c2c_wait_add3_dual_bf16_rel(
             static_cast<__nv_bfloat16*>(buf),
             static_cast<const __nv_bfloat16*>(rx_lo0), static_cast<const __nv_bfloat16*>(rx_hi0), c0,
             static_cast<const __nv_bfloat16*>(rx_lo1), static_cast<const __nv_bfloat16*>(rx_hi1),
-            use_dual ? c1 : 0, rank_, rx_seq_p, stream);
+            use_dual ? c1 : 0, rank_, rx_seq_p, gpu_graph_base_seq_dev_, rel_off, stream);
     } else {
         kernels::launch_c2c_add3_dual_f32_inplace(
             static_cast<float*>(buf),

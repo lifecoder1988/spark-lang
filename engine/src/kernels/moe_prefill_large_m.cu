@@ -638,7 +638,7 @@ __global__ void __launch_bounds__(512, 1) mxfp4_lm_w2_128x128_512t_strip_kernel(
             if (tid < 256) {
                 const bool vr = (br < m_cnt);
                 const size_t gm = static_cast<size_t>(m_start + br);
-                if (vr) lm_cp_async16_evict(&s_a[st][br][bc16], x2_act + gm * k_half + kb_off + bc16, evict_policy);
+                if (vr) moe_cp_async16(&s_a[st][br][bc16], x2_act + gm * k_half + kb_off + bc16);
                 else *reinterpret_cast<uint4*>(&s_a[st][br][bc16]) = make_uint4(0u, 0u, 0u, 0u);
                 if (bc16 == 0) {
                     s_asc[st][0][br] = vr ? __ldg(x2_sc + gm * k_blocks + ki) : 127u;
@@ -649,7 +649,7 @@ __global__ void __launch_bounds__(512, 1) mxfp4_lm_w2_128x128_512t_strip_kernel(
             const int k0 = ki << 5;
             const bool vr = (ar < m_cnt);
             const size_t gm = static_cast<size_t>(m_start + ar);
-            if (vr) lm_cp_async16_evict(&s_a[st][ar][ac], x2_act + gm * K + k0 + ac, evict_policy);
+            if (vr) moe_cp_async16(&s_a[st][ar][ac], x2_act + gm * K + k0 + ac);
             else *reinterpret_cast<uint4*>(&s_a[st][ar][ac]) = make_uint4(0u, 0u, 0u, 0u);
             if (ac == 0) s_asc[st][0][ar] = vr ? __ldg(x2_sc + gm * k_blocks + ki) : 127u;
             else if (ac == 16) s_asc[st][1][ar] = vr ? __ldg(x2_sc + gm * k_blocks + ki + 1) : 127u;
@@ -815,7 +815,7 @@ bool try_launch_moe_large_m_mxfp4_tc(
     __nv_bfloat16* out_bf16) {
     const int eff_total_exp = std::max(n_local_experts, n_total_experts);
     const int avg_slots = (n_slots + eff_total_exp - 1) / eff_total_exp;
-    if (M < 512 || avg_slots < 100 || (hidden_size % 128) != 0 || (inter_dim % 128) != 0) return false;
+    if (M < 512 || avg_slots < 60 || (hidden_size % 128) != 0 || (inter_dim % 128) != 0) return false;
     const int max_tiles = std::min(n_slots, n_local_experts + (n_slots - 1) / 128);
     if (max_tiles > 65535 || !ensure_lm_smem_attrs<false>()) return false;
 
@@ -845,7 +845,7 @@ bool try_launch_moe_large_m_mxfp4_tc(
                inter_dim, hidden_size, swiglu_limit);
 
     const int n_tiles_w2 = hidden_size / 128;
-    const int l2_tiles = static_cast<int>((16ULL * 1024 * 1024) /
+    const int l2_tiles = static_cast<int>((20ULL * 1024 * 1024) /
                                           (static_cast<size_t>(M) * 128 * sizeof(float)));
     const int strip_tiles = std::clamp(l2_tiles, 1, n_tiles_w2);
     const int strip_cols = strip_tiles * 128;
@@ -856,10 +856,15 @@ bool try_launch_moe_large_m_mxfp4_tc(
     for (int c0 = 0; c0 < hidden_size; c0 += strip_cols) {
         const int cur_cols = std::min(strip_cols, hidden_size - c0);
         const int cur_tiles = (cur_cols + 127) / 128;
-        launch_pdl(mxfp4_lm_w2_128x128_512t_strip_kernel<false>, dim3(cur_tiles, max_tiles), dim3(512), kSmemW2, stream,
-                   x2_fp8_buf, x2_sc_buf, local_experts, sc.d_tc_num_tiles,
-                   sc.d_tc_tile_e, sc.d_tc_tile_m0, sc.d_tc_tile_mc,
-                   sc.d_tc_sorted_tok, y_strip, c0, strip_cols, hidden_size, inter_dim);
+        if (!try_launch_moe_ws_w2_k768_strip(
+                false, x2_fp8_buf, x2_sc_buf, local_experts, sc.d_tc_counts, sc.d_tc_offsets,
+                sc.d_tc_sorted_tok, y_strip, n_local_experts, cur_tiles, c0, strip_cols,
+                hidden_size, inter_dim, stream)) {
+            launch_pdl(mxfp4_lm_w2_128x128_512t_strip_kernel<false>, dim3(cur_tiles, max_tiles), dim3(512), kSmemW2, stream,
+                       x2_fp8_buf, x2_sc_buf, local_experts, sc.d_tc_num_tiles,
+                       sc.d_tc_tile_e, sc.d_tc_tile_m0, sc.d_tc_tile_mc,
+                       sc.d_tc_sorted_tok, y_strip, c0, strip_cols, hidden_size, inter_dim);
+        }
         launch_moe_flush_and_zero_y_strip(y_acc_f32, y_strip, M, hidden_size, c0, strip_cols,
                                           (c0 + strip_cols < hidden_size), stream, out_bf16);
     }
@@ -885,10 +890,12 @@ bool try_launch_moe_large_m_mxf4_tc(
     int n_slots,
     cudaStream_t stream,
     int n_total_experts,
-    __nv_bfloat16* out_bf16) {
+    __nv_bfloat16* out_bf16,
+    const uint8_t* prequant_x_fp4,
+    const uint8_t* prequant_x_fp4_sc) {
     const int eff_total_exp = std::max(n_local_experts, n_total_experts);
     const int avg_slots = (n_slots + eff_total_exp - 1) / eff_total_exp;
-    if (M < 512 || avg_slots < 100 || (hidden_size % 128) != 0 || (inter_dim % 128) != 0) return false;
+    if (M < 512 || avg_slots < 60 || (hidden_size % 128) != 0 || (inter_dim % 128) != 0) return false;
     const int max_tiles = std::min(n_slots, n_local_experts + (n_slots - 1) / 128);
     if (max_tiles > 65535 || !ensure_lm_smem_attrs<true>()) return false;
 
@@ -897,22 +904,28 @@ bool try_launch_moe_large_m_mxf4_tc(
     launch_moe_tc_bucket_and_scatter(
         128, topk_indices, topk_weights, exp_start, n_local_experts, topk, n_slots, sc, stream);
 
-    sc.ensure_tc_x(static_cast<size_t>(M) * hidden_size, stream);
-    const int qblks = static_cast<int>(((static_cast<int64_t>(M) * (hidden_size >> 5)) + 63) / 64);
-    moe_lm_quant_x_fp4_row32_kernel<<<qblks, 256, 0, stream>>>(
-        x, sc.d_tc_x_fp8, sc.d_tc_x_sc, M, hidden_size);
-    SPARK_KERNEL_CHECK();
+    const uint8_t* x_fp4_use = prequant_x_fp4;
+    const uint8_t* x_sc_use = prequant_x_fp4_sc;
+    if (!x_fp4_use || !x_sc_use) {
+        sc.ensure_tc_x(static_cast<size_t>(M) * hidden_size, stream);
+        const int qblks = static_cast<int>(((static_cast<int64_t>(M) * (hidden_size >> 5)) + 63) / 64);
+        moe_lm_quant_x_fp4_row32_kernel<<<qblks, 256, 0, stream>>>(
+            x, sc.d_tc_x_fp8, sc.d_tc_x_sc, M, hidden_size);
+        SPARK_KERNEL_CHECK();
+        x_fp4_use = sc.d_tc_x_fp8;
+        x_sc_use = sc.d_tc_x_sc;
+    }
 
     constexpr int kSmemW13 = 3 * (128 * 48 + 2 * 128 * 48 + 2 * 128 + 4 * 128);
     constexpr int kSmemW2  = 3 * (128 * 48 + 128 * 48 + 2 * 128 + 2 * 128);
     launch_pdl(mxfp4_lm_w13_128x128_512t_kernel<true>, dim3(inter_dim / 128, max_tiles), dim3(512), kSmemW13, stream,
-               sc.d_tc_x_fp8, sc.d_tc_x_sc, local_experts, sc.d_tc_num_tiles,
+               x_fp4_use, x_sc_use, local_experts, sc.d_tc_num_tiles,
                sc.d_tc_tile_e, sc.d_tc_tile_m0, sc.d_tc_tile_mc,
                sc.d_tc_sorted_tok, sc.d_tc_sorted_w, x2_fp4_buf, x2_sc_buf,
                inter_dim, hidden_size, swiglu_limit);
 
     const int n_tiles_w2 = hidden_size / 128;
-    const int l2_tiles = static_cast<int>((16ULL * 1024 * 1024) /
+    const int l2_tiles = static_cast<int>((20ULL * 1024 * 1024) /
                                           (static_cast<size_t>(M) * 128 * sizeof(float)));
     const int strip_tiles = std::clamp(l2_tiles, 1, n_tiles_w2);
     const int strip_cols = strip_tiles * 128;
@@ -923,10 +936,15 @@ bool try_launch_moe_large_m_mxf4_tc(
     for (int c0 = 0; c0 < hidden_size; c0 += strip_cols) {
         const int cur_cols = std::min(strip_cols, hidden_size - c0);
         const int cur_tiles = (cur_cols + 127) / 128;
-        launch_pdl(mxfp4_lm_w2_128x128_512t_strip_kernel<true>, dim3(cur_tiles, max_tiles), dim3(512), kSmemW2, stream,
-                   x2_fp4_buf, x2_sc_buf, local_experts, sc.d_tc_num_tiles,
-                   sc.d_tc_tile_e, sc.d_tc_tile_m0, sc.d_tc_tile_mc,
-                   sc.d_tc_sorted_tok, y_strip, c0, strip_cols, hidden_size, inter_dim);
+        if (!try_launch_moe_ws_w2_k768_strip(
+                true, x2_fp4_buf, x2_sc_buf, local_experts, sc.d_tc_counts, sc.d_tc_offsets,
+                sc.d_tc_sorted_tok, y_strip, n_local_experts, cur_tiles, c0, strip_cols,
+                hidden_size, inter_dim, stream)) {
+            launch_pdl(mxfp4_lm_w2_128x128_512t_strip_kernel<true>, dim3(cur_tiles, max_tiles), dim3(512), kSmemW2, stream,
+                       x2_fp4_buf, x2_sc_buf, local_experts, sc.d_tc_num_tiles,
+                       sc.d_tc_tile_e, sc.d_tc_tile_m0, sc.d_tc_tile_mc,
+                       sc.d_tc_sorted_tok, y_strip, c0, strip_cols, hidden_size, inter_dim);
+        }
         launch_moe_flush_and_zero_y_strip(y_acc_f32, y_strip, M, hidden_size, c0, strip_cols,
                                           (c0 + strip_cols < hidden_size), stream, out_bf16);
     }

@@ -470,16 +470,23 @@ void DeepSeekV41Model::run_layer_engram(int layer_id,
         wkv_sharded, ncols, col_start, local_cols, wkv_t, out_dim, in_dim);
 
     auto* eng_kv = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(seqlen) * out_dim);
+    auto copy_h2d_staged = [&](void* dst, const void* src, size_t bytes) {
+        if (bytes <= (2ULL * 1024ULL * 1024ULL)) {
+            uint8_t* pin = alloc_batch_host_staging(bytes);
+            std::memcpy(pin, src, bytes);
+            SPARK_CUDA_CHECK(cudaMemcpyAsync(dst, pin, bytes, cudaMemcpyHostToDevice, stream_));
+        } else {
+            SPARK_CUDA_CHECK(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, stream_));
+        }
+    };
     auto run_eng_gemm_slice = [&](int s0, int cs, __nv_bfloat16* dst_kv) {
         if (res.is_mxfp8) {
             const size_t in_off = static_cast<size_t>(s0) * in_dim;
             const size_t sc_off = static_cast<size_t>(s0) * (in_dim / 32);
             auto* d_fp8 = scratch_.alloc<uint8_t>(static_cast<size_t>(cs) * in_dim);
             auto* d_sc  = scratch_.alloc<uint8_t>(static_cast<size_t>(cs) * (in_dim / 32));
-            SPARK_CUDA_CHECK(cudaMemcpyAsync(d_fp8, res.fp8.data() + in_off, static_cast<size_t>(cs) * in_dim,
-                                             cudaMemcpyHostToDevice, stream_));
-            SPARK_CUDA_CHECK(cudaMemcpyAsync(d_sc, res.sc.data() + sc_off, static_cast<size_t>(cs) * (in_dim / 32),
-                                             cudaMemcpyHostToDevice, stream_));
+            copy_h2d_staged(d_fp8, res.fp8.data() + in_off, static_cast<size_t>(cs) * in_dim);
+            copy_h2d_staged(d_sc, res.sc.data() + sc_off, static_cast<size_t>(cs) * (in_dim / 32));
             if (!kernels::launch_linear_mxfp8_prequant(d_fp8, d_sc, wkv_t, dst_kv, cs, out_dim, in_dim, false, stream_)) {
                 throw std::runtime_error("run_layer_engram: launch_linear_mxfp8_prequant failed");
             }
@@ -487,9 +494,7 @@ void DeepSeekV41Model::run_layer_engram(int layer_id,
         }
         const size_t in_off = static_cast<size_t>(s0) * in_dim;
         auto* eng_in = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(cs) * in_dim);
-        SPARK_CUDA_CHECK(cudaMemcpyAsync(eng_in, res.bf16.data() + in_off,
-                                         static_cast<size_t>(cs) * in_dim * sizeof(uint16_t),
-                                         cudaMemcpyHostToDevice, stream_));
+        copy_h2d_staged(eng_in, res.bf16.data() + in_off, static_cast<size_t>(cs) * in_dim * sizeof(uint16_t));
         kernels::launch_linear(eng_in, wkv_t, dst_kv, cs, out_dim, in_dim, false, stream_);
     };
 
@@ -564,7 +569,7 @@ DeepSeekV41Model::EngramPrefetchResult DeepSeekV41Model::fetch_layer_engram_rows
         }
     }
     EngramPrefetchResult res;
-    const bool use_raw_mxfp8 = (seqlen > 64 && wkv_t.dtype == TensorDType::MXFP8_UE8M0 &&
+    const bool use_raw_mxfp8 = (seqlen >= 32 && wkv_t.dtype == TensorDType::MXFP8_UE8M0 &&
                                 engram_tables_[eng_idx]->is_mxfp8() && (in_dim % 64) == 0 && out_dim >= 128 &&
                                 (use_bf16_rdma_ || !wkv_sharded || comm_->world_size() == 1));
     if (use_raw_mxfp8) {

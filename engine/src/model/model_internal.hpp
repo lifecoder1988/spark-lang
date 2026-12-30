@@ -120,6 +120,39 @@ inline int compute_prefill_step_end(int ppos, int seg_end, int max_prefill_chunk
     return std::min(seg_end, ppos + std::max(1, target));
 }
 
+inline bool can_skip_nonfinal_decoder_layers(const ModelConfig& cfg,
+                                             int step_end,
+                                             int seg_end,
+                                             int max_prefill_chunk,
+                                             int block_pad) {
+    if (RuntimeConfig::disable_pyramid_prefill_fast() || cfg.sliding_window <= 0 || step_end >= seg_end) {
+        return false;
+    }
+    int last_full = -1;
+    for (int id : cfg.kv_source_layer_ids) {
+        if (id >= 0 && id < cfg.num_hidden_layers) last_full = std::max(last_full, id);
+    }
+    for (int id : cfg.engram_layer_ids) {
+        if (id >= 0 && id < cfg.num_hidden_layers) last_full = std::max(last_full, id);
+    }
+    if (cfg.candidate_source_layer_id >= 0 && cfg.candidate_source_layer_id < cfg.num_hidden_layers) {
+        last_full = std::max(last_full, cfg.candidate_source_layer_id);
+    }
+    if (last_full < 0 || last_full >= cfg.num_hidden_layers - 1) return false;
+    int tail_chunk_len = seg_end - step_end;
+    int sim_pos = step_end;
+    while (sim_pos < seg_end) {
+        int nxt = compute_prefill_step_end(sim_pos, seg_end, max_prefill_chunk);
+        tail_chunk_len = nxt - sim_pos;
+        sim_pos = nxt;
+    }
+    const int tail_keep = cfg.sliding_window + std::max(4, block_pad);
+    const int64_t cone_first_dec = static_cast<int64_t>(tail_keep) +
+                                   static_cast<int64_t>(cfg.num_hidden_layers - 2 - last_full) *
+                                   static_cast<int64_t>(std::max(1, cfg.sliding_window - 1));
+    return static_cast<int64_t>(tail_chunk_len) > cone_first_dec;
+}
+
 inline void record_profile_span(bool enabled,
                                 cudaStream_t stream,
                                 double& acc,
@@ -201,6 +234,11 @@ inline size_t cand_mask_row_bytes(int comp_len, int block_size) noexcept {
     const size_t nblk = (static_cast<size_t>(comp_len) + static_cast<size_t>(block_size) - 1u) /
                         static_cast<size_t>(block_size);
     return ((nblk + 31u) / 32u) * sizeof(uint32_t);
+}
+
+inline int super_graph_comp_stride(int comp_len) noexcept {
+    if (comp_len <= 0) return 0;
+    return std::max(2048, ((comp_len + 2047) / 2048) * 2048);
 }
 
 inline int initial_comp_kv_slots(int rope_len, int ratio, int dspark_block_size) noexcept {
@@ -409,6 +447,8 @@ struct DeepSeekV41Model::DSparkDraftWorkspace {
     __nv_bfloat16* dkvn = nullptr;
     __nv_bfloat16* ao = nullptr;
     __nv_bfloat16* wom = nullptr;
+    bool deferred_embed = false;
+    bool emb_sharded = false;
 };
 
 struct DeepSeekV41Model::GenerateCtx {

@@ -54,29 +54,47 @@ struct TmaDescKey {
     const void* ptr = nullptr;
     int rows = 0;
     int cols = 0;
+    uint16_t tile_m = 128;
+    uint16_t tile_k = 64;
     bool operator==(const TmaDescKey& o) const noexcept {
-        return ptr == o.ptr && rows == o.rows && cols == o.cols;
+        return ptr == o.ptr && rows == o.rows && cols == o.cols &&
+               tile_m == o.tile_m && tile_k == o.tile_k;
     }
 };
 
 struct TmaDescCache {
-    static constexpr size_t kCap = 128;
+    static constexpr size_t kSets = 512;
+    static constexpr size_t kWays = 4;  // 2048-entry 4-way set-associative O(1) cache (zero 40-layer thrash!)
     std::mutex mu;
-    std::array<TmaDescKey, kCap> keys{};
-    std::array<CUtensorMap, kCap> vals{};
-    std::array<uint8_t, kCap> valid{};
-    size_t cursor = 0;
+    std::array<TmaDescKey, kSets * kWays> keys{};
+    std::array<CUtensorMap, kSets * kWays> vals{};
+    std::array<uint8_t, kSets * kWays> valid{};
+    std::array<uint8_t, kSets> next_way{};
 
-    bool get_or_encode(const void* ptr, int rows, int cols, CUtensorMap& out) {
+    static size_t set_index(const TmaDescKey& k) noexcept {
+        uint64_t h = reinterpret_cast<uintptr_t>(k.ptr) >> 4;
+        h ^= (static_cast<uint64_t>(static_cast<uint32_t>(k.rows)) * 0x9E3779B97F4A7C15ULL);
+        h ^= (static_cast<uint64_t>(static_cast<uint32_t>(k.cols)) * 0xBF58476D1CE4E5B9ULL);
+        h ^= (static_cast<uint64_t>(k.tile_m) << 16) ^ static_cast<uint64_t>(k.tile_k);
+        h ^= (h >> 30);
+        h *= 0xBF58476D1CE4E5B9ULL;
+        h ^= (h >> 27);
+        return static_cast<size_t>(h & (kSets - 1u));
+    }
+
+    bool get_or_encode(const void* ptr, int rows, int cols, CUtensorMap& out,
+                       uint32_t tile_m = 128u, uint32_t tile_k = 64u) {
         auto encode_fn = resolve_tma_encode_fn();
-        if (!encode_fn || !ptr || rows <= 0 || cols <= 0 || (cols % 64) != 0) return false;
+        if (!encode_fn || !ptr || rows <= 0 || cols <= 0 || (cols % static_cast<int>(tile_k)) != 0) return false;
         if ((reinterpret_cast<uintptr_t>(ptr) & 15u) != 0u) return false;
-        const TmaDescKey key{ptr, rows, cols};
+        const TmaDescKey key{ptr, rows, cols, static_cast<uint16_t>(tile_m), static_cast<uint16_t>(tile_k)};
+        const size_t set_id = set_index(key);
+        const size_t base = set_id * kWays;
         {
             std::lock_guard<std::mutex> lk(mu);
-            for (size_t i = 0; i < kCap; ++i) {
-                if (valid[i] && keys[i] == key) {
-                    out = vals[i];
+            for (size_t w = 0; w < kWays; ++w) {
+                if (valid[base + w] && keys[base + w] == key) {
+                    out = vals[base + w];
                     return true;
                 }
             }
@@ -84,7 +102,7 @@ struct TmaDescCache {
         CUtensorMap tm{};
         cuuint64_t gdim[2] = {static_cast<cuuint64_t>(cols), static_cast<cuuint64_t>(rows)};
         cuuint64_t gstr[1] = {static_cast<cuuint64_t>(cols)};
-        cuuint32_t bdim[2] = {64u, 128u};
+        cuuint32_t bdim[2] = {tile_k, tile_m};
         cuuint32_t estr[2] = {1u, 1u};
         CUresult res = encode_fn(
             &tm,
@@ -96,16 +114,20 @@ struct TmaDescCache {
             bdim,
             estr,
             CU_TENSOR_MAP_INTERLEAVE_NONE,
-            CU_TENSOR_MAP_SWIZZLE_64B,
+            (tile_k == 64u) ? CU_TENSOR_MAP_SWIZZLE_64B : CU_TENSOR_MAP_SWIZZLE_128B,
             CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
             CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
         if (res != CUDA_SUCCESS) return false;
         {
             std::lock_guard<std::mutex> lk(mu);
-            keys[cursor] = key;
-            vals[cursor] = tm;
-            valid[cursor] = 1u;
-            cursor = (cursor + 1u) % kCap;
+            size_t slot = base + (next_way[set_id] & (kWays - 1u));
+            for (size_t w = 0; w < kWays; ++w) {
+                if (!valid[base + w]) { slot = base + w; break; }
+            }
+            keys[slot] = key;
+            vals[slot] = tm;
+            valid[slot] = 1u;
+            next_way[set_id] = static_cast<uint8_t>((next_way[set_id] + 1u) & (kWays - 1u));
         }
         out = tm;
         return true;

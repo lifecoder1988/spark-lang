@@ -723,11 +723,11 @@ void launch_hc_mixes_sinkhorn(
     float* raw_mix = g_hc_scratch.ensure(n_tokens, stream);
     const int hc_dim = hc_mult * dim;
     const bool aligned16 = (((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(hc_fn)) & 15u) == 0u);
-    bool used_warp_sk = false;
+    int used_sk = kHcSplitK;
     if (n_tokens > 32 && hc_mult == 4 && (dim & 15) == 0 && aligned16) {
-        detail::launch_hc_mixes_proj_multi(x, hc_fn, raw_mix, n_tokens, dim, hc_mult, mix_hc, aligned16, stream);
+        used_sk = detail::launch_hc_mixes_proj_multi(x, hc_fn, raw_mix, n_tokens, dim, hc_mult, mix_hc, aligned16, stream);
     } else if (n_tokens >= 1 && n_tokens <= 8 && (hc_dim & 7) == 0 && aligned16) {
-        used_warp_sk = true;
+        used_sk = kHcWarpSplitK;
         dim3 pgrid((mix_hc * kHcWarpSplitK + 3) / 4);
         if (n_tokens == 1) {
             launch_pdl(hc_mixes_proj_warp_kernel<1, true>, pgrid, dim3(128), 0, stream, x, hc_fn, raw_mix, n_tokens, hc_dim, mix_hc);
@@ -741,13 +741,21 @@ void launch_hc_mixes_sinkhorn(
             launch_pdl(hc_mixes_proj_warp_kernel<8, false>, pgrid, dim3(128), 0, stream, x, hc_fn, raw_mix, n_tokens, hc_dim, mix_hc);
         }
     } else if (n_tokens >= 2) {
-        detail::launch_hc_mixes_proj_multi(x, hc_fn, raw_mix, n_tokens, dim, hc_mult, mix_hc, aligned16, stream);
+        used_sk = detail::launch_hc_mixes_proj_multi(x, hc_fn, raw_mix, n_tokens, dim, hc_mult, mix_hc, aligned16, stream);
     } else {
         hc_mixes_proj_kernel<<<dim3(mix_hc * kHcSplitK, n_tokens), 128, 0, stream>>>(
             x, hc_fn, raw_mix, dim, hc_mult, mix_hc);
         SPARK_KERNEL_CHECK();
     }
-    if (used_warp_sk) {
+    if (used_sk == 1) {
+        launch_pdl(hc_sinkhorn_finalize_kernel<1>, dim3(n_tokens), dim3(32), 0, stream,
+            raw_mix, hc_scale, hc_base, pre_out, post_out, comb_out,
+            dim, hc_mult, sinkhorn_iters, norm_eps, hc_eps);
+    } else if (used_sk == 2) {
+        launch_pdl(hc_sinkhorn_finalize_kernel<2>, dim3(n_tokens), dim3(32), 0, stream,
+            raw_mix, hc_scale, hc_base, pre_out, post_out, comb_out,
+            dim, hc_mult, sinkhorn_iters, norm_eps, hc_eps);
+    } else if (used_sk == kHcWarpSplitK) {
         launch_pdl(hc_sinkhorn_finalize_kernel<kHcWarpSplitK>, dim3(n_tokens), dim3(32), 0, stream,
             raw_mix, hc_scale, hc_base, pre_out, post_out, comb_out,
             dim, hc_mult, sinkhorn_iters, norm_eps, hc_eps);

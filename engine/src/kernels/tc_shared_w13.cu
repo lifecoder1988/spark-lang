@@ -133,7 +133,7 @@ __global__ void __launch_bounds__(256, 2) mxfp8_hw_tc_fused_w13_swiglu_64x64x64_
 
     const int ar = tid >> 2;      // 0..63
     const int ac = (tid & 3) * 16;
-    const int ac_swz = ac ^ ((ar & 3) << 4);
+    const int ac_swz = ac ^ (((ar >> 1) & 3) << 4);
     const bool valid_a = (mb + ar < M);
     const bool valid_b = (nb + ar < N);
 
@@ -194,24 +194,45 @@ __global__ void __launch_bounds__(256, 2) mxfp8_hw_tc_fused_w13_swiglu_64x64x64_
 
             #pragma unroll
             for (int mi = 0; mi < 2; ++mi) {
+                uint32_t a0, a1, a2, a3;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                const int r_a = wm + mi * 16 + (lane & 15);
+                const int c_a = (ko + (lane >> 4) * 16) ^ (((r_a >> 1) & 3) << 4);
+                moe_ldmatrix_x4(a0, a1, a2, a3, &sA[cur][r_a][c_a]);
+#else
                 const int r0 = wm + mi * 16 + grp;
                 const int r1 = r0 + 8;
-                const int swz0 = (r0 & 3) << 4;
+                const int swz0 = ((r0 >> 1) & 3) << 4;
+                const int swz1 = ((r1 >> 1) & 3) << 4;
                 const int c0 = ko + t4 * 4;
-                const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&sA[cur][r0][c0 ^ swz0]);
-                const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&sA[cur][r1][c0 ^ swz0]);
-                const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&sA[cur][r0][(c0 + 16) ^ swz0]);
-                const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&sA[cur][r1][(c0 + 16) ^ swz0]);
+                a0 = *reinterpret_cast<const uint32_t*>(&sA[cur][r0][c0 ^ swz0]);
+                a1 = *reinterpret_cast<const uint32_t*>(&sA[cur][r1][c0 ^ swz1]);
+                a2 = *reinterpret_cast<const uint32_t*>(&sA[cur][r0][(c0 + 16) ^ swz0]);
+                a3 = *reinterpret_cast<const uint32_t*>(&sA[cur][r1][(c0 + 16) ^ swz1]);
+#endif
                 const uint32_t sfa = static_cast<uint32_t>(sSA[cur][wm + mi * 16 + sf_row_off][ks]);
 
                 #pragma unroll
                 for (int ni = 0; ni < 2; ++ni) {
+                    uint32_t b1_0 = 0u, b1_1 = 0u, b3_0 = 0u, b3_1 = 0u;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                    const int r_b = wn + ni * 8 + (lane & 7);
+                    const int c_b = (ko + ((lane >> 3) & 1) * 16) ^ (((r_b >> 1) & 3) << 4);
+                    if (!zero_b1) moe_ldmatrix_x2(b1_0, b1_1, &sB1[cur][r_b][c_b]);
+                    if (!zero_b3) moe_ldmatrix_x2(b3_0, b3_1, &sB3[cur][r_b][c_b]);
+#else
                     const int n0 = wn + ni * 8 + grp;
-                    const int swzb = (n0 & 3) << 4;
-                    const uint32_t b1_0 = zero_b1 ? 0u : *reinterpret_cast<const uint32_t*>(&sB1[cur][n0][c0 ^ swzb]);
-                    const uint32_t b1_1 = zero_b1 ? 0u : *reinterpret_cast<const uint32_t*>(&sB1[cur][n0][(c0 + 16) ^ swzb]);
-                    const uint32_t b3_0 = zero_b3 ? 0u : *reinterpret_cast<const uint32_t*>(&sB3[cur][n0][c0 ^ swzb]);
-                    const uint32_t b3_1 = zero_b3 ? 0u : *reinterpret_cast<const uint32_t*>(&sB3[cur][n0][(c0 + 16) ^ swzb]);
+                    const int swzb = ((n0 >> 1) & 3) << 4;
+                    const int c0 = ko + t4 * 4;
+                    if (!zero_b1) {
+                        b1_0 = *reinterpret_cast<const uint32_t*>(&sB1[cur][n0][c0 ^ swzb]);
+                        b1_1 = *reinterpret_cast<const uint32_t*>(&sB1[cur][n0][(c0 + 16) ^ swzb]);
+                    }
+                    if (!zero_b3) {
+                        b3_0 = *reinterpret_cast<const uint32_t*>(&sB3[cur][n0][c0 ^ swzb]);
+                        b3_1 = *reinterpret_cast<const uint32_t*>(&sB3[cur][n0][(c0 + 16) ^ swzb]);
+                    }
+#endif
                     moe_mma_mxf8_m16n8k32(acc1[mi][ni][0], acc1[mi][ni][1], acc1[mi][ni][2], acc1[mi][ni][3],
                                           a0, a1, a2, a3, b1_0, b1_1, sfa, sfb1);
                     moe_mma_mxf8_m16n8k32(acc3[mi][ni][0], acc3[mi][ni][1], acc3[mi][ni][2], acc3[mi][ni][3],
@@ -364,7 +385,7 @@ bool launch_shared_w13_swiglu_mxfp8_out_tc(
     float swiglu_limit,
     cudaStream_t stream) {
     if (!x_fp8 || !x_sc || !out_fp8 || !out_sc) return false;
-    if (M <= 64 || inter_dim < 64 || (inter_dim % 32) != 0 || (hidden_size % 64) != 0 || ((M + 63) / 64 > 65535)) {
+    if (M < 16 || inter_dim < 64 || (inter_dim % 32) != 0 || (hidden_size % 64) != 0 || ((M + 63) / 64 > 65535)) {
         return false;
     }
     if (w1.dtype != TensorDType::MXFP8_UE8M0 || w3.dtype != TensorDType::MXFP8_UE8M0) return false;

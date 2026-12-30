@@ -143,12 +143,15 @@ bool DeepSeekV41Model::generate_run_prefill(const std::vector<int32_t>& prompt_t
                 const bool need_seed = ctx.use_spec && ctx.mh_stride > 0 &&
                                        (is_last_chunk || (ctx.use_radix && step_end == seg_end) ||
                                         (prompt_aligned - step_end) < cfg_.sliding_window + block_pad);
+                const bool skip_dec = (!is_last_chunk && step_end < seg_end && !need_seed &&
+                                       detail::can_skip_nonfinal_decoder_layers(
+                                           cfg_, step_end, seg_end, max_prefill_chunk, block_pad));
                 ctx.logits = forward_internal(chunk, prefill_pos, false, need_seed,
                                               (ctx.use_gpu_greedy && is_last_chunk) ? &ctx.greedy_ids : nullptr,
                                               ctx.has_images ? images : nullptr,
                                               (ctx.use_gpu_topk && is_last_chunk) ? ctx.eff_gpu_topk : 0,
                                               (ctx.use_gpu_topk && is_last_chunk) ? &ctx.topk_pairs : nullptr,
-                                              is_last_chunk);
+                                              is_last_chunk, skip_dec);
                 if (is_last_chunk && (ctx.use_gpu_greedy || ctx.use_gpu_topk) && detail::last_argmax_saw_cancel()) {
                     ctx.prefill_cancelled = true;
                 }
@@ -538,7 +541,8 @@ bool DeepSeekV41Model::generate_try_spec_step(const GenerationParams& params,
                 used_copy = true;
             }
         } else if (!drafts.empty() && ctx.use_tree_dspark && step0_alt >= 0 && step0_alt != drafts[0] &&
-                   (comm_->world_size() == 1 || !use_decode_graph_)) {
+                   (comm_->world_size() == 1 || !use_decode_graph_ ||
+                    (!step_confs.empty() && step_confs[0] < 0.65f))) {
             std::vector<int32_t> alt_branch{step0_alt};
             if (generate_verify_and_commit_tree_2branch(
                     drafts, alt_branch, /*branch_b_is_copy=*/false, params, on_token,

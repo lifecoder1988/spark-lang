@@ -171,6 +171,84 @@ static __device__ __forceinline__ void csa2_ldmatrix_x2_trans(
 #endif
 }
 
+static __device__ __forceinline__ uint32_t float_to_ordered_u32(float f) {
+    uint32_t u = __float_as_uint(f);
+    return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
+}
+
+template <typename ValidFn, typename KeyFn>
+static __device__ __forceinline__ void csa2_radix_select_kth_u32(
+    int limit, int k_keep, int tid, int* s_hist,
+    ValidFn&& is_valid, KeyFn&& get_key, uint32_t& out_thresh, int& out_rem_ties) {
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    __shared__ int s_wsum[8];
+    uint32_t prefix = 0u;
+    int rem_k = k_keep;
+    bool underfull = false;
+    for (int pass = 0; pass < 4; ++pass) {
+        const int shift = (3 - pass) * 8;
+        const uint32_t mask = (pass == 0) ? 0u : (0xFFFFFFFFu << (shift + 8));
+        s_hist[tid] = 0;
+        __syncthreads();
+        for (int i0 = 0; i0 < limit; i0 += 256) {
+            const int i = i0 + tid;
+            bool active = false;
+            uint32_t b = 0u;
+            if (i < limit && is_valid(i)) {
+                const uint32_t u = get_key(i);
+                if (pass == 0 || (u & mask) == prefix) {
+                    active = true;
+                    b = (u >> shift) & 0xFFu;
+                }
+            }
+            const uint32_t act_mask = __ballot_sync(0xFFFFFFFFu, active);
+            if (active) {
+                const uint32_t peer_mask = __match_any_sync(act_mask, b);
+                if (lane == (__ffs(peer_mask) - 1)) atomicAdd(&s_hist[b], __popc(peer_mask));
+            }
+        }
+        __syncthreads();
+        const int val = s_hist[255 - tid];
+        int inc = val;
+        #pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const int up = __shfl_up_sync(0xFFFFFFFFu, inc, off);
+            if (lane >= off) inc += up;
+        }
+        if (lane == 31) s_wsum[wid] = inc;
+        __syncthreads();
+        if (wid == 0 && lane < 8) {
+            int wv = s_wsum[lane];
+            #pragma unroll
+            for (int off = 1; off < 8; off <<= 1) {
+                const int up = __shfl_up_sync(0xFFu, wv, off);
+                if (lane >= off) wv += up;
+            }
+            s_wsum[lane] = wv;
+        }
+        __syncthreads();
+        if (tid == 0) { s_hist[2] = 0; }
+        __syncthreads();
+        const int wbase = (wid > 0) ? s_wsum[wid - 1] : 0;
+        const int tot_inc = wbase + inc;
+        const int tot_exc = tot_inc - val;
+        if (tot_exc < rem_k && tot_inc >= rem_k) {
+            s_hist[0] = 255 - tid;
+            s_hist[1] = tot_exc;
+            s_hist[2] = 1;
+        }
+        __syncthreads();
+        if (s_hist[2] == 0) { underfull = true; break; }
+        const uint32_t bucket = static_cast<uint32_t>(s_hist[0]);
+        rem_k -= s_hist[1];
+        prefix |= (bucket << shift);
+        __syncthreads();
+    }
+    out_thresh = underfull ? 0u : prefix;
+    out_rem_ties = underfull ? k_keep : rem_k;
+}
+
 bool try_launch_csa2_sparse_attn_tc(
     const __nv_bfloat16* q,
     const __nv_bfloat16* sw_kv,
@@ -186,6 +264,20 @@ bool try_launch_csa2_sparse_attn_tc(
     int sw_len,
     int comp_len,
     int total_topk,
+    int split_k,
+    float softmax_scale,
+    cudaStream_t stream);
+
+bool try_launch_csa2_batched_sparse_attn_tc(
+    const __nv_bfloat16* q,
+    const BatchAttnTokenDesc* descs,
+    const float* attn_sink,
+    __nv_bfloat16* out,
+    float* partial_o,
+    float* partial_ml,
+    int total_tokens,
+    int n_heads,
+    int max_total_topk,
     int split_k,
     float softmax_scale,
     cudaStream_t stream);

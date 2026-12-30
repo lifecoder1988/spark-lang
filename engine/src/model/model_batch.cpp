@@ -240,26 +240,13 @@ void DeepSeekV41Model::batch_build_step_slices(const std::vector<BatchRequest>& 
     logit_rows.clear();
     int off = 0;
     has_prefill_slice = false;
+    // Emit decode slices FIRST so Sarathi mixed prefill+decode batches keep decode tokens contiguous at [0..dec_tokens).
+    BatchActiveSlot* prefill_slot = nullptr;
     for (auto& a : ctx.active) {
         a.prefill_chunk_len = 0;
         a.logit_off = -1;
         if (a.is_prefilling) {
-            if (has_prefill_slice) continue;
-            has_prefill_slice = true;
-            const auto& ptoks = requests[static_cast<size_t>(a.req_idx)].prompt_tokens;
-            const int chunk = std::min(512, a.prompt_len - a.prefill_pos);
-            BatchSlice sl;
-            sl.slot_idx = a.slot_idx;
-            sl.start_pos = a.prefill_pos;
-            sl.tokens.assign(ptoks.begin() + a.prefill_pos, ptoks.begin() + a.prefill_pos + chunk);
-            a.slice_off = off;
-            a.prefill_chunk_len = chunk;
-            if (a.prefill_pos + chunk == a.prompt_len) {
-                a.logit_off = static_cast<int>(logit_rows.size());
-                logit_rows.push_back(off + chunk - 1);
-            }
-            off += chunk;
-            slices.push_back(std::move(sl));
+            if (!prefill_slot) prefill_slot = &a;
             continue;
         }
         if (!a.drafts.empty()) {
@@ -276,6 +263,24 @@ void DeepSeekV41Model::batch_build_step_slices(const std::vector<BatchRequest>& 
         a.logit_off = static_cast<int>(logit_rows.size());
         for (size_t r = 0; r < sl.tokens.size(); ++r) logit_rows.push_back(off + static_cast<int>(r));
         off += static_cast<int>(sl.tokens.size());
+        slices.push_back(std::move(sl));
+    }
+    if (prefill_slot != nullptr) {
+        auto& a = *prefill_slot;
+        has_prefill_slice = true;
+        const auto& ptoks = requests[static_cast<size_t>(a.req_idx)].prompt_tokens;
+        const int chunk = std::min(512, a.prompt_len - a.prefill_pos);
+        BatchSlice sl;
+        sl.slot_idx = a.slot_idx;
+        sl.start_pos = a.prefill_pos;
+        sl.tokens.assign(ptoks.begin() + a.prefill_pos, ptoks.begin() + a.prefill_pos + chunk);
+        a.slice_off = off;
+        a.prefill_chunk_len = chunk;
+        if (a.prefill_pos + chunk == a.prompt_len) {
+            a.logit_off = static_cast<int>(logit_rows.size());
+            logit_rows.push_back(off + chunk - 1);
+        }
+        off += chunk;
         slices.push_back(std::move(sl));
     }
 }

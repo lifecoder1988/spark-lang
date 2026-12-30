@@ -236,51 +236,65 @@ __global__ void csa2_splitk_reduce_kernel(
     __nv_bfloat16* __restrict__ out,
     int n_heads,
     int split_k) {
-    int h = blockIdx.x;
-    int s = blockIdx.y;
-    int tid = threadIdx.x;
+    const int h = blockIdx.x;
+    const int s = blockIdx.y;
+    const int tid = threadIdx.x;
 
     __shared__ float s_w[32];
     __shared__ float s_inv_l;
 
     const int eff_sk = min(split_k, 32);
-    size_t base_slot = (static_cast<size_t>(s) * n_heads + h) * split_k;
-    if (tid == 0) {
-        float m_global = -INFINITY;
-        bool any_valid = false;
-        for (int k = 0; k < eff_sk; ++k) {
-            float lk = partial_ml[(base_slot + k) * 2 + 1];
-            if (lk > 0.0f) {
-                m_global = fmaxf(m_global, partial_ml[(base_slot + k) * 2]);
-                any_valid = true;
-            }
+    const size_t base_slot = (static_cast<size_t>(s) * n_heads + h) * split_k;
+    if (tid < 32) {
+        const bool valid_k = (tid < eff_sk);
+        const float mk = valid_k ? partial_ml[(base_slot + tid) * 2] : -INFINITY;
+        const float lk = valid_k ? partial_ml[(base_slot + tid) * 2 + 1] : 0.0f;
+        float m_global = (valid_k && lk > 0.0f) ? mk : -INFINITY;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) m_global = fmaxf(m_global, __shfl_xor_sync(0xffffffff, m_global, off));
+        const float sink_val = attn_sink ? attn_sink[h] : -INFINITY;
+        const float m_fin = fmaxf(m_global, sink_val);
+        const float wk = (valid_k && lk > 0.0f && m_fin > -INFINITY) ? expf(mk - m_fin) : 0.0f;
+        s_w[tid] = wk;
+        float l_total = lk * wk;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) l_total += __shfl_xor_sync(0xffffffff, l_total, off);
+        if (tid == 0) {
+            if (attn_sink && sink_val > -INFINITY && m_fin > -INFINITY) l_total += expf(sink_val - m_fin);
+            s_inv_l = (l_total > 0.0f) ? (1.0f / l_total) : 0.0f;
         }
-        float sink_val = attn_sink ? attn_sink[h] : -INFINITY;
-        float m_fin = any_valid ? fmaxf(m_global, sink_val) : sink_val;
-        float l_total = 0.0f;
-        for (int k = 0; k < eff_sk; ++k) {
-            float mk = partial_ml[(base_slot + k) * 2];
-            float lk = partial_ml[(base_slot + k) * 2 + 1];
-            float wk = (lk > 0.0f && m_fin > -INFINITY) ? expf(mk - m_fin) : 0.0f;
-            s_w[k] = wk;
-            l_total += lk * wk;
-        }
-        if (attn_sink && sink_val > -INFINITY && m_fin > -INFINITY) {
-            l_total += expf(sink_val - m_fin);
-        }
-        s_inv_l = (l_total > 0.0f) ? (1.0f / l_total) : 0.0f;
     }
     __syncthreads();
 
-    float inv_l = s_inv_l;
+    const float inv_l = s_inv_l;
     __nv_bfloat16* o_ptr = out + (static_cast<size_t>(s) * n_heads + h) * HEAD_DIM;
+    if constexpr ((HEAD_DIM & 3) == 0) {
+        if (((reinterpret_cast<uintptr_t>(partial_o) & 15u) == 0u) &&
+            ((reinterpret_cast<uintptr_t>(o_ptr) & 7u) == 0u)) {
+            constexpr int VEC_D = HEAD_DIM >> 2;
+            for (int v = tid; v < VEC_D; v += blockDim.x) {
+                float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+                for (int k = 0; k < eff_sk; ++k) {
+                    const float wk = s_w[k];
+                    if (wk > 0.0f) {
+                        const float4 pv = __ldg(reinterpret_cast<const float4*>(partial_o + (base_slot + k) * HEAD_DIM) + v);
+                        a0 = fmaf(wk, pv.x, a0); a1 = fmaf(wk, pv.y, a1);
+                        a2 = fmaf(wk, pv.z, a2); a3 = fmaf(wk, pv.w, a3);
+                    }
+                }
+                const __nv_bfloat162 b0 = __float22bfloat162_rn(make_float2(a0 * inv_l, a1 * inv_l));
+                const __nv_bfloat162 b1 = __float22bfloat162_rn(make_float2(a2 * inv_l, a3 * inv_l));
+                *reinterpret_cast<uint2*>(o_ptr + (v << 2)) =
+                    make_uint2(*reinterpret_cast<const uint32_t*>(&b0), *reinterpret_cast<const uint32_t*>(&b1));
+            }
+            return;
+        }
+    }
     for (int d = tid; d < HEAD_DIM; d += blockDim.x) {
         float acc = 0.0f;
         for (int k = 0; k < eff_sk; ++k) {
-            float wk = s_w[k];
-            if (wk > 0.0f) {
-                acc = fmaf(wk, partial_o[(base_slot + k) * HEAD_DIM + d], acc);
-            }
+            const float wk = s_w[k];
+            if (wk > 0.0f) acc = fmaf(wk, partial_o[(base_slot + k) * HEAD_DIM + d], acc);
         }
         o_ptr[d] = __float2bfloat16(acc * inv_l);
     }
@@ -522,80 +536,6 @@ struct SplitKScratch {
     }
 };
 static SplitKScratch g_splitk_scratch;
-
-// Engram gated residual injection (exact match with model.py Engram.forward lines 355-365)
-__global__ void engram_gate_inject_kernel(
-    __nv_bfloat16* __restrict__ x,
-    const __nv_bfloat16* __restrict__ kv,
-    const __nv_bfloat16* __restrict__ q_w,
-    const __nv_bfloat16* __restrict__ k_w,
-    const uint8_t* __restrict__ image_mask,
-    int seqlen,
-    int hc_mult,
-    int dim,
-    float eps) {
-    (void)seqlen;
-    int c = blockIdx.x;
-    int s = blockIdx.y;
-    if (image_mask && image_mask[s] != 0) return;
-    int tid = threadIdx.x;
-    __shared__ float smem_h[32], smem_k[32], smem_dot[32];
-    __shared__ float s_gate;
-
-    __nv_bfloat16* x_ptr = x + (static_cast<size_t>(s) * hc_mult + c) * dim;
-    const __nv_bfloat16* key_ptr = kv + (static_cast<size_t>(s) * (hc_mult + 1) + c) * dim;
-    const __nv_bfloat16* val_ptr = kv + (static_cast<size_t>(s) * (hc_mult + 1) + hc_mult) * dim;
-    const __nv_bfloat16* qw_ptr  = q_w + static_cast<size_t>(c) * dim;
-    const __nv_bfloat16* kw_ptr  = k_w + static_cast<size_t>(c) * dim;
-
-    float h_sq = 0.0f, k_sq = 0.0f, dot = 0.0f;
-    for (int d = tid; d < dim; d += blockDim.x) {
-        float hv = __bfloat162float(x_ptr[d]);
-        float kv_v = __bfloat162float(key_ptr[d]);
-        float w = __bfloat162float(qw_ptr[d]) * __bfloat162float(kw_ptr[d]);
-        h_sq += hv * hv;
-        k_sq += kv_v * kv_v;
-        dot  += hv * w * kv_v;
-    }
-
-    int lane = tid & 31, wid = tid >> 5;
-    for (int off = 16; off > 0; off >>= 1) {
-        h_sq += __shfl_down_sync(0xffffffff, h_sq, off);
-        k_sq += __shfl_down_sync(0xffffffff, k_sq, off);
-        dot  += __shfl_down_sync(0xffffffff, dot, off);
-    }
-    if (lane == 0) {
-        smem_h[wid] = h_sq;
-        smem_k[wid] = k_sq;
-        smem_dot[wid] = dot;
-    }
-    __syncthreads();
-    if (wid == 0) {
-        int nw = blockDim.x >> 5;
-        float hs = (lane < nw) ? smem_h[lane] : 0.0f;
-        float ks = (lane < nw) ? smem_k[lane] : 0.0f;
-        float ds = (lane < nw) ? smem_dot[lane] : 0.0f;
-        for (int off = 16; off > 0; off >>= 1) {
-            hs += __shfl_down_sync(0xffffffff, hs, off);
-            ks += __shfl_down_sync(0xffffffff, ks, off);
-            ds += __shfl_down_sync(0xffffffff, ds, off);
-        }
-        if (lane == 0) {
-            float rstd = rsqrtf(hs / dim + eps) * rsqrtf(ks / dim + eps);
-            float ndot = ds * rstd * rsqrtf(static_cast<float>(dim));
-            float signed_sqrt = copysignf(sqrtf(fmaxf(fabsf(ndot), 1e-6f)), ndot);
-            s_gate = 1.0f / (1.0f + expf(-signed_sqrt));
-        }
-    }
-    __syncthreads();
-
-    float g = s_gate;
-    for (int d = tid; d < dim; d += blockDim.x) {
-        float hv = __bfloat162float(x_ptr[d]);
-        float vv = __bfloat162float(val_ptr[d]);
-        x_ptr[d] = __float2bfloat16(hv + g * vv);
-    }
-}
 
 __global__ void csa2_batched_sw_kv_kernel(
     const __nv_bfloat16* __restrict__ kv_norm,
@@ -839,31 +779,6 @@ void launch_csa2_sparse_attn(
     }
 }
 
-void launch_engram_gate_inject(
-    __nv_bfloat16* x,
-    const __nv_bfloat16* kv,
-    const __nv_bfloat16* q_w,
-    const __nv_bfloat16* k_w,
-    int seqlen,
-    int hc_mult,
-    int dim,
-    float eps,
-    cudaStream_t stream,
-    const uint8_t* image_mask) {
-    if (seqlen <= 0 || hc_mult <= 0 || dim <= 0) return;
-    for (int s0 = 0; s0 < seqlen; s0 += 65535) {
-        int cs = std::min(seqlen - s0, 65535);
-        dim3 grid(hc_mult, cs);
-        engram_gate_inject_kernel<<<grid, 256, 0, stream>>>(
-            x + static_cast<size_t>(s0) * hc_mult * dim,
-            kv + static_cast<size_t>(s0) * (hc_mult + 1) * dim,
-            q_w, k_w,
-            image_mask ? (image_mask + s0) : nullptr,
-            cs, hc_mult, dim, eps);
-        SPARK_KERNEL_CHECK();
-    }
-}
-
 void launch_csa2_batched_sw_kv(
     const __nv_bfloat16* kv_norm,
     const BatchSwSliceDesc* descs,
@@ -921,6 +836,28 @@ void launch_csa2_batched_sparse_attn(
     cudaStream_t stream) {
     if (total_tokens <= 0 || n_heads <= 0) return;
     if (head_dim == 512) {
+        if (total_tokens >= 16 && n_heads >= 16 && max_total_topk >= 16 &&
+            detail::try_launch_csa2_batched_sparse_attn_tc(
+                q, descs, attn_sink, out, nullptr, nullptr,
+                total_tokens, n_heads, max_total_topk, 1, softmax_scale, stream)) {
+            return;
+        }
+        if (total_tokens < 16 && n_heads >= 16 && max_total_topk >= 128) {
+            const int total_tiles = (max_total_topk + 31) / 32;
+            int tc_sk = (total_tokens == 1) ? 20 : (total_tokens == 2) ? 16 : (total_tokens <= 4) ? 10 : (total_tokens <= 8) ? 8 : 4;
+            tc_sk = std::min({tc_sk, total_tiles, 32});
+            float* po = nullptr;
+            float* pml = nullptr;
+            if (tc_sk > 1 &&
+                g_splitk_scratch.acquire(static_cast<size_t>(total_tokens) * n_heads * tc_sk, 512, stream, po, pml) &&
+                detail::try_launch_csa2_batched_sparse_attn_tc(
+                    q, descs, attn_sink, out, po, pml, total_tokens, n_heads, max_total_topk, tc_sk, softmax_scale, stream)) {
+                csa2_splitk_reduce_kernel<512><<<dim3(n_heads, total_tokens), 256, 0, stream>>>(
+                    po, pml, attn_sink, out, n_heads, tc_sk);
+                SPARK_KERNEL_CHECK();
+                return;
+            }
+        }
         int split_k = (max_total_topk >= 128)
                           ? ((total_tokens <= 2) ? 16 : (total_tokens <= 8) ? 8 : (total_tokens <= 16) ? 4 : 2)
                           : 1;

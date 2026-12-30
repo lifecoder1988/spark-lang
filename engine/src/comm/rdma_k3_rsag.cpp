@@ -24,6 +24,52 @@ inline void split_dual_bytes(size_t total_b, bool dual, size_t& b0, size_t& b1) 
     b1 = total_b - b0;
 }
 
+struct RsagChunk {
+    uint8_t* p_lo_ptr = nullptr;
+    uint8_t* p_hi_ptr = nullptr;
+    uint8_t* my_ptr = nullptr;
+    size_t b0[3]{};
+    size_t b1[3]{};
+    bool cdual = false;
+    uint64_t seq_rs = 0;
+    size_t rx_rs = 0;
+    uint64_t seq_ag = 0;
+    size_t rx_ag = 0;
+};
+
+inline bool make_rsag_chunk(void* buf, size_t count, size_t ci, size_t max_chunk_e, size_t elem_sz,
+                            int rank, int p_lo, int p_hi, bool use_dual, size_t dual_thresh, RsagChunk& c) {
+    const size_t elem_off = ci * max_chunk_e;
+    const size_t ce = std::min(max_chunk_e, count - elem_off);
+    const size_t align_e = 64 / elem_sz;
+    if (ce < 3 * align_e) return false;
+    const size_t s_elem = ((ce / 3) / align_e) * align_e;
+    const size_t s_off[3] = {0, s_elem, 2 * s_elem};
+    const size_t s_bytes[3] = {s_elem * elem_sz, s_elem * elem_sz, (ce - 2 * s_elem) * elem_sz};
+    c.cdual = use_dual && (std::min({s_bytes[0], s_bytes[1], s_bytes[2]}) >= dual_thresh);
+    for (int r = 0; r < 3; ++r) split_dual_bytes(s_bytes[r], c.cdual, c.b0[r], c.b1[r]);
+    uint8_t* cptr = static_cast<uint8_t*>(buf) + elem_off * elem_sz;
+    c.p_lo_ptr = cptr + s_off[p_lo] * elem_sz;
+    c.p_hi_ptr = cptr + s_off[p_hi] * elem_sz;
+    c.my_ptr = cptr + s_off[rank] * elem_sz;
+    return true;
+}
+
+inline void enqueue_rsag_finish_ag(const RsagChunk& c, int p_lo, int p_hi,
+                                   PeerConn& pc_lo, PeerConn& pc_hi,
+                                   const uint64_t* rx_seq_p, cudaStream_t stream) {
+    kernels::launch_c2c_wait_doorbell(rx_seq_p, c.seq_ag, stream);
+    kernels::launch_c2c_copy2_bytes(
+        c.p_lo_ptr, static_cast<const uint8_t*>(pc_lo.rails[0].recv_dev) + c.rx_ag, c.b0[p_lo],
+        c.p_hi_ptr, static_cast<const uint8_t*>(pc_hi.rails[0].recv_dev) + c.rx_ag, c.b0[p_hi], rx_seq_p, stream);
+    if (c.cdual) {
+        kernels::launch_c2c_copy2_bytes(
+            c.p_lo_ptr + c.b0[p_lo], static_cast<const uint8_t*>(pc_lo.rails[1].recv_dev) + c.rx_ag, c.b1[p_lo],
+            c.p_hi_ptr + c.b0[p_hi], static_cast<const uint8_t*>(pc_hi.rails[1].recv_dev) + c.rx_ag, c.b1[p_hi],
+            rx_seq_p, stream);
+    }
+}
+
 }  // namespace
 
 void RdmaCommunicator::c2c_proxy_exec_3node_rs(
@@ -152,70 +198,65 @@ bool RdmaCommunicator::try_all_reduce_3node_rsag_c2c(void* buf,
     uint32_t* blk_base = gpu_blk_cnt_dev_ ? gpu_blk_cnt_dev_ : c2c_proxy_->mbox_dev->stage_blk_cnt;
     const auto* rx_seq_p = &c2c_proxy_->mbox_dev->async_rx_seq;
 
-    for (size_t ci = 0; ci < n_chunks; ++ci) {
-        const size_t elem_off = ci * max_chunk_e;
-        const size_t ce = std::min(max_chunk_e, count - elem_off);
-        const size_t align_e = 64 / elem_sz;
-        if (ce < 3 * align_e) {
+    auto stage_rs = [&](RsagChunk& c) {
+        c.seq_rs = alloc_seq();
+        const size_t sl = static_cast<size_t>((c2c_proxy_->large_cursor++) & (RDMA_LARGE_C2C_SLOTS - 1));
+        const size_t tx = RDMA_LARGE_C2C_TX_BASE + sl * RDMA_LARGE_C2C_SLOT_BYTES;
+        c.rx_rs = RDMA_LARGE_C2C_RX_BASE + sl * RDMA_LARGE_C2C_SLOT_BYTES;
+        if (c.cdual) {
+            kernels::launch_stage_and_signal_sys(
+                c.p_lo_ptr, static_cast<uint8_t*>(pc_lo.rails[0].send_dev) + tx, c.b0[p_lo],
+                c.p_lo_ptr + c.b0[p_lo], static_cast<uint8_t*>(pc_lo.rails[1].send_dev) + tx, c.b1[p_lo],
+                nullptr, 0, stream, nullptr);
+            kernels::launch_stage_and_signal_sys(
+                c.p_hi_ptr, static_cast<uint8_t*>(pc_hi.rails[0].send_dev) + tx, c.b0[p_hi],
+                c.p_hi_ptr + c.b0[p_hi], static_cast<uint8_t*>(pc_hi.rails[1].send_dev) + tx, c.b1[p_hi],
+                &c2c_proxy_->mbox_dev->async_tx_seq, c.seq_rs, stream, &blk_base[c.seq_rs & 3u]);
+        } else {
+            kernels::launch_stage_and_signal_sys(
+                c.p_lo_ptr, static_cast<uint8_t*>(pc_lo.rails[0].send_dev) + tx, c.b0[p_lo],
+                c.p_hi_ptr, static_cast<uint8_t*>(pc_hi.rails[0].send_dev) + tx, c.b0[p_hi],
+                &c2c_proxy_->mbox_dev->async_tx_seq, c.seq_rs, stream, &blk_base[c.seq_rs & 3u]);
+        }
+        submit_desc(AsyncC2cDesc{c.seq_rs, tx, c.rx_rs, c.b0[p_lo], c.b1[p_lo], c.b0[p_hi], c.b1[p_hi],
+                                 c.b0[rank_], c.b1[rank_], AsyncC2cOp::Rs3Node, c.cdual, false, false});
+    };
+    auto reduce_and_stage_ag = [&](RsagChunk& c) {
+        enqueue_c2c_wait_reduce(c.my_ptr, c.seq_rs, c.rx_rs, c.b0[rank_] / elem_sz, c.b1[rank_] / elem_sz,
+                                c.cdual, is_bf16, stream);
+        c.seq_ag = alloc_seq();
+        const size_t sl = static_cast<size_t>((c2c_proxy_->large_cursor++) & (RDMA_LARGE_C2C_SLOTS - 1));
+        const size_t tx = RDMA_LARGE_C2C_TX_BASE + sl * RDMA_LARGE_C2C_SLOT_BYTES;
+        c.rx_ag = RDMA_LARGE_C2C_RX_BASE + sl * RDMA_LARGE_C2C_SLOT_BYTES;
+        kernels::launch_stage_and_signal_sys(
+            c.my_ptr, static_cast<uint8_t*>(pc_lo.rails[0].send_dev) + tx, c.b0[rank_],
+            c.cdual ? (c.my_ptr + c.b0[rank_]) : nullptr,
+            c.cdual ? (static_cast<uint8_t*>(pc_lo.rails[1].send_dev) + tx) : nullptr, c.b1[rank_],
+            &c2c_proxy_->mbox_dev->async_tx_seq, c.seq_ag, stream, &blk_base[c.seq_ag & 3u]);
+        submit_desc(AsyncC2cDesc{c.seq_ag, tx, c.rx_ag, c.b0[rank_], c.b1[rank_], c.b0[p_hi], c.b1[p_hi],
+                                 c.b0[p_lo], c.b1[p_lo], AsyncC2cOp::Ag3Node, c.cdual, true, false});
+    };
+
+    const size_t dual_th = dual_rail_threshold_bytes();
+    for (size_t ci = 0; ci < n_chunks; ) {
+        RsagChunk c0{}, c1{};
+        if (!make_rsag_chunk(buf, count, ci, max_chunk_e, elem_sz, rank_, p_lo, p_hi, use_dual, dual_th, c0)) {
+            const size_t elem_off = ci * max_chunk_e;
+            const size_t ce = std::min(max_chunk_e, count - elem_off);
             return (ci == 0) ? false : try_all_reduce_c2c_async(
                 static_cast<uint8_t*>(buf) + elem_off * elem_sz, ce, ce * elem_sz, is_bf16, stream);
         }
-        const size_t s_elem = ((ce / 3) / align_e) * align_e;
-        const size_t s_off[3] = {0, s_elem, 2 * s_elem};
-        const size_t s_bytes[3] = {s_elem * elem_sz, s_elem * elem_sz, (ce - 2 * s_elem) * elem_sz};
-        const bool cdual = use_dual && (std::min({s_bytes[0], s_bytes[1], s_bytes[2]}) >= dual_rail_threshold_bytes());
-        size_t b0[3], b1[3];
-        for (int r = 0; r < 3; ++r) split_dual_bytes(s_bytes[r], cdual, b0[r], b1[r]);
-
-        uint8_t* cptr = static_cast<uint8_t*>(buf) + elem_off * elem_sz;
-        uint8_t* p_lo_ptr = cptr + s_off[p_lo] * elem_sz;
-        uint8_t* p_hi_ptr = cptr + s_off[p_hi] * elem_sz;
-        uint8_t* my_ptr = cptr + s_off[rank_] * elem_sz;
-
-        // Phase 1: Reduce-Scatter
-        const uint64_t seq_rs = alloc_seq();
-        const size_t sl_rs = static_cast<size_t>((c2c_proxy_->large_cursor++) & (RDMA_LARGE_C2C_SLOTS - 1));
-        const size_t tx_rs = RDMA_LARGE_C2C_TX_BASE + sl_rs * RDMA_LARGE_C2C_SLOT_BYTES;
-        const size_t rx_rs = RDMA_LARGE_C2C_RX_BASE + sl_rs * RDMA_LARGE_C2C_SLOT_BYTES;
-        if (cdual) {
-            kernels::launch_stage_and_signal_sys(
-                p_lo_ptr, static_cast<uint8_t*>(pc_lo.rails[0].send_dev) + tx_rs, b0[p_lo],
-                p_lo_ptr + b0[p_lo], static_cast<uint8_t*>(pc_lo.rails[1].send_dev) + tx_rs, b1[p_lo],
-                nullptr, 0, stream, nullptr);
-            kernels::launch_stage_and_signal_sys(
-                p_hi_ptr, static_cast<uint8_t*>(pc_hi.rails[0].send_dev) + tx_rs, b0[p_hi],
-                p_hi_ptr + b0[p_hi], static_cast<uint8_t*>(pc_hi.rails[1].send_dev) + tx_rs, b1[p_hi],
-                &c2c_proxy_->mbox_dev->async_tx_seq, seq_rs, stream, &blk_base[seq_rs & 3u]);
+        if (ci + 1 < n_chunks &&
+            make_rsag_chunk(buf, count, ci + 1, max_chunk_e, elem_sz, rank_, p_lo, p_hi, use_dual, dual_th, c1)) {
+            stage_rs(c0); stage_rs(c1);
+            reduce_and_stage_ag(c0); reduce_and_stage_ag(c1);
+            enqueue_rsag_finish_ag(c0, p_lo, p_hi, pc_lo, pc_hi, rx_seq_p, stream);
+            enqueue_rsag_finish_ag(c1, p_lo, p_hi, pc_lo, pc_hi, rx_seq_p, stream);
+            ci += 2;
         } else {
-            kernels::launch_stage_and_signal_sys(
-                p_lo_ptr, static_cast<uint8_t*>(pc_lo.rails[0].send_dev) + tx_rs, b0[p_lo],
-                p_hi_ptr, static_cast<uint8_t*>(pc_hi.rails[0].send_dev) + tx_rs, b0[p_hi],
-                &c2c_proxy_->mbox_dev->async_tx_seq, seq_rs, stream, &blk_base[seq_rs & 3u]);
-        }
-        submit_desc(AsyncC2cDesc{seq_rs, tx_rs, rx_rs, b0[p_lo], b1[p_lo], b0[p_hi], b1[p_hi],
-                                 b0[rank_], b1[rank_], AsyncC2cOp::Rs3Node, cdual, false, false});
-        enqueue_c2c_wait_reduce(my_ptr, seq_rs, rx_rs, b0[rank_] / elem_sz, b1[rank_] / elem_sz, cdual, is_bf16, stream);
-
-        // Phase 2: All-Gather
-        const uint64_t seq_ag = alloc_seq();
-        const size_t sl_ag = static_cast<size_t>((c2c_proxy_->large_cursor++) & (RDMA_LARGE_C2C_SLOTS - 1));
-        const size_t tx_ag = RDMA_LARGE_C2C_TX_BASE + sl_ag * RDMA_LARGE_C2C_SLOT_BYTES;
-        const size_t rx_ag = RDMA_LARGE_C2C_RX_BASE + sl_ag * RDMA_LARGE_C2C_SLOT_BYTES;
-        kernels::launch_stage_and_signal_sys(
-            my_ptr, static_cast<uint8_t*>(pc_lo.rails[0].send_dev) + tx_ag, b0[rank_],
-            cdual ? (my_ptr + b0[rank_]) : nullptr,
-            cdual ? (static_cast<uint8_t*>(pc_lo.rails[1].send_dev) + tx_ag) : nullptr, b1[rank_],
-            &c2c_proxy_->mbox_dev->async_tx_seq, seq_ag, stream, &blk_base[seq_ag & 3u]);
-        submit_desc(AsyncC2cDesc{seq_ag, tx_ag, rx_ag, b0[rank_], b1[rank_], b0[p_hi], b1[p_hi],
-                                 b0[p_lo], b1[p_lo], AsyncC2cOp::Ag3Node, cdual, true, false});
-        kernels::launch_c2c_wait_doorbell(rx_seq_p, seq_ag, stream);
-        kernels::launch_c2c_copy2_bytes(
-            p_lo_ptr, static_cast<const uint8_t*>(pc_lo.rails[0].recv_dev) + rx_ag, b0[p_lo],
-            p_hi_ptr, static_cast<const uint8_t*>(pc_hi.rails[0].recv_dev) + rx_ag, b0[p_hi], rx_seq_p, stream);
-        if (cdual) {
-            kernels::launch_c2c_copy2_bytes(
-                p_lo_ptr + b0[p_lo], static_cast<const uint8_t*>(pc_lo.rails[1].recv_dev) + rx_ag, b1[p_lo],
-                p_hi_ptr + b0[p_hi], static_cast<const uint8_t*>(pc_hi.rails[1].recv_dev) + rx_ag, b1[p_hi], rx_seq_p, stream);
+            stage_rs(c0); reduce_and_stage_ag(c0);
+            enqueue_rsag_finish_ag(c0, p_lo, p_hi, pc_lo, pc_hi, rx_seq_p, stream);
+            ci += 1;
         }
     }
     c2c_proxy_->last_gpu_stream = stream;

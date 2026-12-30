@@ -25,6 +25,7 @@ namespace spark {
 namespace kernels {
 struct ArgmaxDoorbellOut;
 struct DSparkStepOut;
+struct DSparkBatchStepOut;
 struct TopKPair;
 }
 
@@ -283,7 +284,8 @@ private:
                                         bool capture_main_hidden_dev = false, std::vector<int32_t>* out_greedy_ids = nullptr,
                                         const std::vector<ImageInput>* images = nullptr, int gpu_topk = 0,
                                         std::vector<kernels::TopKPair>* out_topk_pairs = nullptr,
-                                        bool compute_logits = true);
+                                        bool compute_logits = true,
+                                        bool skip_decoder_layers = false);
     void run_layer(int layer_id, __nv_bfloat16* h_stream, float* pre_mix, int seqlen, int start_pos,
                    const std::vector<int32_t>& token_history,
                    std::vector<std::future<EngramPrefetchResult>>* engram_prefetch = nullptr,
@@ -347,16 +349,19 @@ private:
     struct SuperGraphCacheDeleter {
         void operator()(SuperGraphCache* p) const noexcept;
     };
+    struct SuperGraphSpanCfg;
 
     void init_super_graphs_and_replicated_mk_emb();
     void invalidate_super_graphs();
     void destroy_super_graphs();
     int try_run_decode_super_graph_span(int l_start, int seqlen, int start_pos,
                                         bool capture_main, int n_targets);
-    void emit_super_graph_layer(int l, int l_start, int l_end, int seqlen, int win, int win_cap,
-                                int comp_topk, int comp_cap, int comp_mode,
-                                const uint8_t* comp_fp4_ptr, const uint8_t* comp_sc_ptr,
-                                bool capture_main, int n_targets);
+    bool build_super_graph_span_cfg(int l_start, int seqlen, int start_pos, bool capture_main,
+                                    int n_targets, SuperGraphSpanCfg& sc, int& out_src_l,
+                                    int& out_comp_len, bool& out_has_idx_src, bool& out_builds_cand);
+    void emit_super_graph_index_source(int l, const SuperGraphSpanCfg& sc, const float* cos_tbl,
+                                       const float* sin_tbl, int ratio);
+    void emit_super_graph_layer(int l, const SuperGraphSpanCfg& sc);
     bool run_or_capture_dspark_whole_graph(const void* kv0_ptr, const void* logits_ptr,
                                            const std::function<void()>& body);
     void update_dspark_timing_ema(int verify_m, double elapsed_ms) noexcept;
@@ -658,7 +663,7 @@ private:
     std::vector<MoEPartition> mtp_moe_part_;
     std::vector<uint8_t> engram_wkv_sharded_;
     // Per-layer captured CUDA Graphs: single-rank M=1 FFN + multi-rank segmented M=1..kMaxGraphM!
-    static constexpr int kMaxGraphM = 24;
+    static constexpr int kMaxGraphM = 32;
     static constexpr int kMaxGpuSampleTopK = 256;
     int max_prefill_chunk_ = 2048;
     std::vector<cudaGraphExec_t> decode_ffn_graphs_;
@@ -712,9 +717,18 @@ private:
     GpuBuffer dspark_kv_cat_;
     GpuBuffer dspark_mk_e_;
     GpuBuffer dspark_mk_emb_full_;
+    GpuBuffer dspark_last_tok_dev_;
+    GpuBuffer super_comp_len_dev_;
+    GpuBuffer super_idx_q_;
+    GpuBuffer super_idx_w_;
+    GpuBuffer super_idx_q80_;
+    GpuBuffer super_idx_sc_;
     kernels::DSparkStepOut* dspark_step_host_ = nullptr;
     kernels::DSparkStepOut* dspark_step_dev_ = nullptr;
     uint64_t dspark_step_seq_ = 0;
+    kernels::DSparkBatchStepOut* dspark_batch_step_host_ = nullptr;
+    kernels::DSparkBatchStepOut* dspark_batch_step_dev_ = nullptr;
+    uint64_t dspark_batch_step_seq_ = 0;
     kernels::ArgmaxDoorbellOut* argmax_doorbell_host_ = nullptr;
     kernels::ArgmaxDoorbellOut* argmax_doorbell_dev_ = nullptr;
     uint64_t argmax_doorbell_seq_ = 0;
@@ -740,6 +754,7 @@ private:
     GpuBuffer shared_cand_mask_dev_;
     int shared_cand_seqlen_ = 0;
     int shared_candidates_width_ = 0;
+    size_t shared_candidates_row_bytes_ = 0;
     // Dedicated buffers for dual-stream Shared Expert overlap with RoCE AllReduce
     GpuBuffer shared_g_buf_, shared_u_buf_, shared_act_buf_;
 

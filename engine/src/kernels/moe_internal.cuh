@@ -951,11 +951,18 @@ bool try_launch_moe_large_m_mxfp4_tc(
     int exp_start, int n_local_experts, int topk, int hidden_size, int inter_dim, float swiglu_limit,
     int M, int n_slots, cudaStream_t stream, const uint8_t* prequant_x_fp8, const uint8_t* prequant_x_sc,
     int n_total_experts, __nv_bfloat16* out_bf16 = nullptr);
+bool try_launch_moe_ws_w2_k768_strip(
+    bool fp4_act, const uint8_t* x2_act, const uint8_t* x2_sc,
+    const ExpertWeightDesc* local_experts, const int32_t* counts,
+    const int32_t* offsets, const int32_t* sorted_tok, float* y_strip,
+    int n_local_experts, int cur_tiles, int col0, int strip_cols,
+    int N, int K, cudaStream_t stream);
 bool try_launch_moe_large_m_mxf4_tc(
     const __nv_bfloat16* x, const ExpertWeightDesc* local_experts, const int32_t* topk_indices,
     const float* topk_weights, uint8_t* x2_fp4_buf, uint8_t* x2_sc_buf, float* y_acc_f32,
     int exp_start, int n_local_experts, int topk, int hidden_size, int inter_dim, float swiglu_limit,
-    int M, int n_slots, cudaStream_t stream, int n_total_experts, __nv_bfloat16* out_bf16 = nullptr);
+    int M, int n_slots, cudaStream_t stream, int n_total_experts, __nv_bfloat16* out_bf16 = nullptr,
+    const uint8_t* prequant_x_fp4 = nullptr, const uint8_t* prequant_x_fp4_sc = nullptr);
 void release_moe_group_scratch(cudaStream_t stream);
 void release_hc_scratch(cudaStream_t stream);
 void release_gemv_splitk_scratch(cudaStream_t stream);

@@ -191,6 +191,7 @@ add_library(spark_kernels STATIC
     src/kernels/moe_decode_exl3_multi.cu
     src/kernels/moe_prefill_tc.cu
     src/kernels/moe_prefill_large_m.cu
+    src/kernels/moe_prefill_ws.cu
     src/kernels/moe_prefill_mxf4_tc.cu
     src/kernels/moe_prefill_exl3_tc.cu
     src/kernels/moe_mxfp4.cu
@@ -216,6 +217,7 @@ add_library(spark_model STATIC
     src/model/vision_encoder.cpp
     src/model/model_init.cpp
     src/model/model_decode_graph.cpp
+    src/model/model_kv_snapshot.cpp
     src/model/model_forward.cpp
     src/model/model_layers.cpp
     src/model/model_attention.cpp
@@ -285,6 +287,10 @@ target_link_libraries(spark-layer-bench PRIVATE spark_kernels)
 add_executable(test_kernels tests/test_kernels.cu)
 target_link_libraries(test_kernels PRIVATE spark_kernels)
 add_test(NAME test_kernels COMMAND test_kernels)
+
+add_executable(test_wave11_12_kernels tests/test_wave11_12_kernels.cu)
+target_link_libraries(test_wave11_12_kernels PRIVATE spark_kernels)
+add_test(NAME test_wave11_12_kernels COMMAND test_wave11_12_kernels)
 
 add_executable(test_spkw_engram tests/test_spkw_engram.cpp)
 target_link_libraries(test_spkw_engram PRIVATE spark_storage)
