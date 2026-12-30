@@ -447,6 +447,10 @@ void launch_dspark_conf_argmax_f32(const float* logits_row, int local_vocab, int
                                    DSparkStepOut* out_dev, cudaStream_t stream,
                                    uint64_t target_seq = 0);
 
+void launch_dspark_conf_scalar_f32(const __nv_bfloat16* x_col_row, const __nv_bfloat16* mk_e,
+                                   int dim, int markov_rank, const MappedTensor* conf_proj,
+                                   DSparkStepOut* out_dev, cudaStream_t stream);
+
 // ============================================================================
 // 5. 32-Layer Vision Encoder (ViT + 2D RoPE + Bidirectional SDPA + 3x3 Aligner)
 // ============================================================================

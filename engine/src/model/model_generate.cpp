@@ -59,42 +59,9 @@ int32_t DeepSeekV41Model::sample_topk_pairs(const kernels::TopKPair* row_pairs,
                                             int avail_k,
                                             const GenerationParams& params,
                                             uint64_t& rng_state) {
-    if (avail_k <= 0 || row_pairs == nullptr || row_pairs[0].idx < 0) return cfg_.eos_token_id;
-    if (params.temperature <= 0.0f || (std::isinf(row_pairs[0].val) && row_pairs[0].val > 0.0f)) {
-        return row_pairs[0].idx;
-    }
-    const int req_k = std::min(avail_k, std::max(1, params.top_k));
-    int k = 0;
-    while (k < req_k && row_pairs[k].idx >= 0) ++k;
-    if (k <= 0) return cfg_.eos_token_id;
-
-    const float max_l = row_pairs[0].val;
-    float probs[kMaxGpuSampleTopK];
-    float sum = 0.0f;
-    for (int i = 0; i < k; ++i) {
-        probs[i] = std::exp((row_pairs[i].val - max_l) / params.temperature);
-        sum += probs[i];
-    }
-    if (!(sum > 0.0f) || !std::isfinite(sum)) return row_pairs[0].idx;
-
-    float cum = 0.0f;
-    int cut = k;
-    for (int i = 0; i < k; ++i) {
-        probs[i] /= sum;
-        cum += probs[i];
-        if (cum >= params.top_p) { cut = i + 1; break; }
-    }
-    rng_state ^= rng_state >> 12;
-    rng_state ^= rng_state << 25;
-    rng_state ^= rng_state >> 27;
-    float u = static_cast<float>((rng_state * 2685821657736338717ULL) >> 40) / static_cast<float>(1ULL << 24);
-    u *= cum;
-    float acc = 0.0f;
-    for (int i = 0; i < cut; ++i) {
-        acc += probs[i];
-        if (u <= acc) return row_pairs[i].idx;
-    }
-    return row_pairs[0].idx;
+    const SparseTokenDist dist = build_sparse_dist_from_sorted_pairs(
+        row_pairs, avail_k, params.temperature, params.top_p, params.top_k);
+    return sample_sparse_dist(dist, rng_state, cfg_.eos_token_id);
 }
 
 void DeepSeekV41Model::generate_match_and_restore_radix(const std::vector<int32_t>& prompt_tokens,
@@ -344,20 +311,33 @@ void DeepSeekV41Model::generate_sample_verify_tokens(const std::vector<int32_t>&
             verify_cancelled = true;
         } else {
             const int rem_budget = ctx.eff_max_new - static_cast<int>(ctx.output.size());
+            const bool use_leviathan = (ctx.use_gpu_topk && !drafts.empty() &&
+                                        ctx.draft_dists.size() == drafts.size());
             for (size_t i = 0; i <= drafts.size(); ++i) {
                 int32_t sampled = cfg_.eos_token_id;
-                if (ctx.use_gpu_topk) {
+                bool accepted_i = false;
+                if (i < drafts.size() && use_leviathan) {
+                    const SparseTokenDist p_dist = build_sparse_dist_from_sorted_pairs(
+                        ctx.topk_pairs.data() + i * static_cast<size_t>(ctx.eff_gpu_topk),
+                        ctx.eff_gpu_topk, params.temperature, params.top_p, params.top_k);
+                    const LeviathanResult lr = leviathan_verify_step(
+                        drafts[i], ctx.draft_dists[i], p_dist, ctx.rng, cfg_.eos_token_id);
+                    sampled = lr.token;
+                    accepted_i = lr.accepted;
+                } else if (ctx.use_gpu_topk) {
                     sampled = sample_topk_pairs(
                         ctx.topk_pairs.data() + i * static_cast<size_t>(ctx.eff_gpu_topk),
                         ctx.eff_gpu_topk, params, ctx.rng);
+                    accepted_i = (i < drafts.size() && sampled == drafts[i]);
                 } else {
                     float* row_logits = all_l.data() + i * static_cast<size_t>(cfg_.vocab_size);
                     if (logit_processor) logit_processor(row_logits, cfg_.vocab_size);
                     sampled = sample_logits(row_logits, cfg_.vocab_size, params, ctx.rng);
+                    accepted_i = (i < drafts.size() && sampled == drafts[i]);
                 }
                 verify_toks[i] = sampled;
                 if (i < drafts.size()) {
-                    if (sampled != drafts[i] || sampled == cfg_.eos_token_id ||
+                    if (!accepted_i || sampled == cfg_.eos_token_id ||
                         static_cast<int>(i + 1) >= rem_budget) {
                         break;
                     }
@@ -496,6 +476,7 @@ bool DeepSeekV41Model::generate_try_spec_step(const GenerationParams& params,
     bool used_copy = false;
     int32_t step0_alt = -1;
 
+    ctx.draft_dists.clear();
     if (!can_neural) {
         if (ctx.use_copy_drafter && !copy_drafts.empty()) {
             drafts = std::move(copy_drafts);
@@ -510,9 +491,13 @@ bool DeepSeekV41Model::generate_try_spec_step(const GenerationParams& params,
         const int max_draft_fit = std::min(cfg_.dspark_block_size, rem_fit);
         const auto td0 = profile_enabled_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         std::vector<float> step_confs;
+        const bool want_stochastic = (!ctx.is_greedy && ctx.use_gpu_topk);
         drafts = run_dspark_draft_dev(ctx.next_tok, last_mh_dev_.as<__nv_bfloat16>(),
                                       ctx.cur_pos - 1, ctx.eff_conf_thresh, &step_confs, true,
-                                      ctx.use_tree_dspark ? &step0_alt : nullptr);
+                                      ctx.use_tree_dspark ? &step0_alt : nullptr,
+                                      want_stochastic ? &params : nullptr,
+                                      want_stochastic ? &ctx.draft_rng : nullptr,
+                                      want_stochastic ? &ctx.draft_dists : nullptr);
         if (profile_enabled_) {
             prof_.dspark_draft_ms += std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - td0).count();
@@ -521,9 +506,13 @@ bool DeepSeekV41Model::generate_try_spec_step(const GenerationParams& params,
             ctx.conf_sum += static_cast<double>(c);
             ++ctx.conf_cnt;
         }
-        if (static_cast<int>(drafts.size()) > max_draft_fit) drafts.resize(max_draft_fit);
+        if (static_cast<int>(drafts.size()) > max_draft_fit) {
+            drafts.resize(max_draft_fit);
+            if (static_cast<int>(ctx.draft_dists.size()) > max_draft_fit) ctx.draft_dists.resize(max_draft_fit);
+        }
 
         if (drafts.empty() && !copy_drafts.empty()) {
+            ctx.draft_dists.clear();
             drafts = std::move(copy_drafts);
             used_copy = true;
         } else if (!drafts.empty() && !copy_drafts.empty()) {
@@ -531,13 +520,20 @@ bool DeepSeekV41Model::generate_try_spec_step(const GenerationParams& params,
                                         std::equal(drafts.begin(), drafts.end(), copy_drafts.begin());
             if (prefix_matches) {
                 const int graft_cap = std::min({static_cast<int>(copy_drafts.size()), 7, rem_fit});
-                drafts.insert(drafts.end(), copy_drafts.begin() + drafts.size(), copy_drafts.begin() + graft_cap);
+                const size_t old_sz = drafts.size();
+                drafts.insert(drafts.end(), copy_drafts.begin() + old_sz, copy_drafts.begin() + graft_cap);
+                if (ctx.draft_dists.size() == old_sz) {
+                    for (int g = static_cast<int>(old_sz); g < graft_cap; ++g) {
+                        ctx.draft_dists.push_back(SparseTokenDist::point_mass(copy_drafts[static_cast<size_t>(g)]));
+                    }
+                }
             } else if (ctx.use_tree_dspark && copy_drafts.size() >= 6 &&
                        generate_verify_and_commit_tree_2branch(
                            drafts, copy_drafts, /*branch_b_is_copy=*/true, params, on_token,
                            should_stop, ctx, stop_decode_loop)) {
                 return true;
             } else if (ctx.use_copy_drafter && copy_drafts.size() >= 6) {
+                ctx.draft_dists.clear();
                 drafts = std::move(copy_drafts);
                 used_copy = true;
             }

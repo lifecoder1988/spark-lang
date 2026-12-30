@@ -7,49 +7,6 @@
 
 namespace spark {
 
-struct DeepSeekV41Model::DSparkDraftWorkspace {
-    int B = 0;
-    int D = 0;
-    int hc = 0;
-    int win = 0;
-    int v_start = 0;
-    int v_count = 0;
-    int local_v = 0;
-    int hs = 0;
-    int valid_w = 0;
-    int total_k = 0;
-    bool all_mtp_seg_ok = false;
-    bool can_graph = false;
-    bool use_fused_mtp_post = false;
-
-    __nv_bfloat16* mx_norm = nullptr;
-    __nv_bfloat16* emb0_dev = nullptr;
-    __nv_bfloat16* h_d = nullptr;
-    float* pre_d = nullptr;
-    int32_t* mpos_dev = nullptr;
-    int32_t* dpos_dev = nullptr;
-    int32_t* d_idxs_dev = nullptr;
-    float* attn_pre = nullptr;
-    float* attn_post = nullptr;
-    float* attn_comb = nullptr;
-    float* ffn_pre = nullptr;
-    float* ffn_post = nullptr;
-    float* ffn_comb = nullptr;
-    __nv_bfloat16* x_col = nullptr;
-    __nv_bfloat16* x_norm = nullptr;
-    __nv_bfloat16* sub_out = nullptr;
-    __nv_bfloat16* h_next = nullptr;
-    float* y_acc_f32 = nullptr;
-    __nv_bfloat16* kv_cat = nullptr;
-    __nv_bfloat16* qr = nullptr;
-    __nv_bfloat16* qrn = nullptr;
-    __nv_bfloat16* q = nullptr;
-    __nv_bfloat16* dkv = nullptr;
-    __nv_bfloat16* dkvn = nullptr;
-    __nv_bfloat16* ao = nullptr;
-    __nv_bfloat16* wom = nullptr;
-};
-
 void DeepSeekV41Model::invalidate_dspark_attn_graphs() {
     bool any_live = false;
     for (auto g : dspark_attn_graphs_) {
@@ -703,8 +660,12 @@ std::vector<int32_t> DeepSeekV41Model::run_dspark_draft_dev(int32_t last_tok,
                                                             float conf_threshold,
                                                             std::vector<float>* out_conf,
                                                             bool main_kv_already_seeded,
-                                                            int32_t* out_step0_alt_tok) {
+                                                            int32_t* out_step0_alt_tok,
+                                                            const GenerationParams* sample_params,
+                                                            uint64_t* draft_rng,
+                                                            std::vector<SparseTokenDist>* out_draft_dists) {
     if (out_step0_alt_tok) *out_step0_alt_tok = -1;
+    if (out_draft_dists) out_draft_dists->clear();
     if (!has_dspark_ || (!main_kv_already_seeded && mh_last_dev == nullptr)) return {};
     scratch_.reset();
 
@@ -770,6 +731,13 @@ std::vector<int32_t> DeepSeekV41Model::run_dspark_draft_dev(int32_t last_tok,
     const auto* mk_head = weights_->find(last_p + "markov_head.head.weight");
     const bool gpu_markov_fast = (!mk_head || static_cast<int>(mk_head->shape[0]) == ws.local_v);
     if (gpu_markov_fast && dspark_step_host_ != nullptr && dspark_step_dev_ != nullptr) {
+        if (sample_params != nullptr && sample_params->temperature > 0.0f &&
+            draft_rng != nullptr && out_draft_dists != nullptr &&
+            topk_doorbell_pairs_host_ != nullptr && topk_doorbell_pairs_dev_ != nullptr &&
+            topk_doorbell_seq_host_ != nullptr && topk_doorbell_seq_dev_ != nullptr) {
+            return dspark_sample_markov_stochastic_gpu(
+                last_tok, conf_threshold, out_conf, ws, *sample_params, *draft_rng, *out_draft_dists);
+        }
         return dspark_sample_markov_gpu(last_tok, conf_threshold, out_conf, ws, out_step0_alt_tok);
     }
     return dspark_sample_markov_fallback(last_tok, conf_threshold, out_conf, ws, out_step0_alt_tok);

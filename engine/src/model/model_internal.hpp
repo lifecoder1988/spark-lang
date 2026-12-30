@@ -368,11 +368,55 @@ struct DeepSeekV41Model::EngramPrefetchWorker {
     }
 };
 
+struct DeepSeekV41Model::DSparkDraftWorkspace {
+    int B = 0;
+    int D = 0;
+    int hc = 0;
+    int win = 0;
+    int v_start = 0;
+    int v_count = 0;
+    int local_v = 0;
+    int hs = 0;
+    int valid_w = 0;
+    int total_k = 0;
+    bool all_mtp_seg_ok = false;
+    bool can_graph = false;
+    bool use_fused_mtp_post = false;
+
+    __nv_bfloat16* mx_norm = nullptr;
+    __nv_bfloat16* emb0_dev = nullptr;
+    __nv_bfloat16* h_d = nullptr;
+    float* pre_d = nullptr;
+    int32_t* mpos_dev = nullptr;
+    int32_t* dpos_dev = nullptr;
+    int32_t* d_idxs_dev = nullptr;
+    float* attn_pre = nullptr;
+    float* attn_post = nullptr;
+    float* attn_comb = nullptr;
+    float* ffn_pre = nullptr;
+    float* ffn_post = nullptr;
+    float* ffn_comb = nullptr;
+    __nv_bfloat16* x_col = nullptr;
+    __nv_bfloat16* x_norm = nullptr;
+    __nv_bfloat16* sub_out = nullptr;
+    __nv_bfloat16* h_next = nullptr;
+    float* y_acc_f32 = nullptr;
+    __nv_bfloat16* kv_cat = nullptr;
+    __nv_bfloat16* qr = nullptr;
+    __nv_bfloat16* qrn = nullptr;
+    __nv_bfloat16* q = nullptr;
+    __nv_bfloat16* dkv = nullptr;
+    __nv_bfloat16* dkvn = nullptr;
+    __nv_bfloat16* ao = nullptr;
+    __nv_bfloat16* wom = nullptr;
+};
+
 struct DeepSeekV41Model::GenerateCtx {
     int prompt_len = 0;
     int eff_max_new = 0;
     int prefix_hint_len = 0;
     uint64_t rng = 42ULL;
+    uint64_t draft_rng = 0x9E3779B97F4A7C15ULL;
     bool has_images = false;
     bool use_spec = false;
     bool is_greedy = false;
@@ -408,6 +452,7 @@ struct DeepSeekV41Model::GenerateCtx {
     std::vector<float> logits;
     std::vector<int32_t> greedy_ids;
     std::vector<kernels::TopKPair> topk_pairs;
+    std::vector<SparseTokenDist> draft_dists;
     std::vector<int32_t> output;
 
     void init_for_request(int plen, const ModelConfig& cfg, const GenerationParams& params,
@@ -417,6 +462,7 @@ struct DeepSeekV41Model::GenerateCtx {
         eff_max_new = std::min(params.max_new_tokens, std::max(1, cfg.runtime_max_seq_len - plen + 1));
         prefix_hint_len = params.prefix_hint_len;
         rng = params.seed ? params.seed : 42ULL;
+        draft_rng = (rng ^ 0x9E3779B97F4A7C15ULL) ? (rng ^ 0x9E3779B97F4A7C15ULL) : 0xD1B54A32D192ED03ULL;
         has_images = has_imgs;
         use_spec = (!constrained && params.enable_dspark && has_dspark);
         is_greedy = (params.temperature <= 0.0f);

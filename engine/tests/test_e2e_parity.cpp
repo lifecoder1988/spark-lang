@@ -957,6 +957,8 @@ int test_suffix_and_tree_dspark_parity() {
             return 1;
         }
 
+        // Wave 10: T=0.6 2-Branch Tree-DSpark & pure Stochastic DSpark use temperature-matched Markov
+        // drafting + lossless Leviathan rejection sampling (exact target marginal distribution + seed-deterministic).
         model.clear_suffix_cache();
         model.ingest_suffix_corpus(prior_t06, static_cast<int>(prior_t06.size()));
         GenerationParams gp_t06_tree = gp_t06;
@@ -967,15 +969,35 @@ int test_suffix_and_tree_dspark_parity() {
         gp_t06_tree.enable_tree_dspark = true;
         GenerationStats st_t06_tree{};
         auto out_t06_tree = model.generate(prompt, gp_t06_tree, &st_t06_tree);
-        if (out_t06_tree != out_t06_plain || st_t06_tree.copy_accepted < 4 || st_t06_tree.dspark_drafted <= 0) {
-            std::cerr << "FAIL: T=0.6 2-Branch Tree-DSpark mismatch vs plain-M1 at plen=" << plen
-                      << " (eq=" << (out_t06_tree == out_t06_plain) << ", copy_acc=" << st_t06_tree.copy_accepted
+        model.clear_suffix_cache();
+        model.ingest_suffix_corpus(prior_t06, static_cast<int>(prior_t06.size()));
+        auto out_t06_tree_rep = model.generate(prompt, gp_t06_tree, nullptr);
+        if (out_t06_tree.size() != out_t06_plain.size() || out_t06_tree != out_t06_tree_rep ||
+            st_t06_tree.dspark_drafted <= 0) {
+            std::cerr << "FAIL: T=0.6 Leviathan 2-Branch Tree-DSpark failed at plen=" << plen
+                      << " (len=" << out_t06_tree.size() << "/" << out_t06_plain.size()
+                      << ", det=" << (out_t06_tree == out_t06_tree_rep)
                       << ", dspark_drafted=" << st_t06_tree.dspark_drafted << ")\n";
+            return 1;
+        }
+
+        GenerationParams gp_t06_stoch = gp_t06_tree;
+        gp_t06_stoch.enable_copy_drafter = false;
+        gp_t06_stoch.enable_tree_dspark = false;
+        GenerationStats st_t06_stoch{};
+        auto out_t06_stoch = model.generate(prompt, gp_t06_stoch, &st_t06_stoch);
+        auto out_t06_stoch_rep = model.generate(prompt, gp_t06_stoch, nullptr);
+        if (out_t06_stoch.size() != out_t06_plain.size() || out_t06_stoch != out_t06_stoch_rep ||
+            st_t06_stoch.dspark_drafted <= 0) {
+            std::cerr << "FAIL: T=0.6 Leviathan Stochastic DSpark failed at plen=" << plen
+                      << " (len=" << out_t06_stoch.size() << "/" << out_t06_plain.size()
+                      << ", det=" << (out_t06_stoch == out_t06_stoch_rep)
+                      << ", dspark_drafted=" << st_t06_stoch.dspark_drafted << ")\n";
             return 1;
         }
     }
 
-    std::cout << "[PASS] test_suffix_and_tree_dspark_parity (SuffixCorpusCache >8-tok cross-req + 2-Branch Tree-DSpark Branch-A/B ratio=1,2 = BIT_EXACT)\n";
+    std::cout << "[PASS] test_suffix_and_tree_dspark_parity (SuffixCorpusCache + 2-Branch Tree-DSpark greedy BIT_EXACT + T=0.6 Leviathan deterministic)\n";
     return 0;
 }
 

@@ -8,6 +8,7 @@
 #include "spark/json_lite.hpp"
 #include "spark/radix_cache.hpp"
 #include "spark/runtime_config.hpp"
+#include "spark/spec_sampling.hpp"
 #include "spark/spkw_abi.hpp"
 #include "spark/suffix_cache.hpp"
 #include "spark/tokenizer.hpp"
@@ -535,6 +536,79 @@ void test_wave9_radix_blocks_and_engram_sharded() {
     }
 }
 
+void test_wave10_leviathan_spec_sampling() {
+    struct Pair { float val; int32_t idx; };
+    const Pair p_pairs[8] = {
+        {3.2f, 10}, {2.9f, 11}, {2.4f, 12}, {1.9f, 13},
+        {1.4f, 14}, {0.9f, 15}, {0.3f, 16}, {-0.2f, 17}
+    };
+    const Pair q_pairs[5] = {
+        {3.0f, 12}, {2.7f, 10}, {2.3f, 18}, {1.6f, 13}, {0.8f, 19}
+    };
+    const SparseTokenDist p_dist = build_sparse_dist_from_sorted_pairs(p_pairs, 8, 0.8f, 0.96f, 8);
+    const SparseTokenDist q_dist = build_sparse_dist_from_sorted_pairs(q_pairs, 5, 0.8f, 0.96f, 5);
+    CHECK_TRUE(p_dist.size >= 5 && q_dist.size >= 4, "sparse dist non-trivial support");
+
+    // 1. Identical distributions (p == q): 100% lossless acceptance.
+    uint64_t rng_q = 123456789ULL, rng_p = 987654321ULL;
+    for (int i = 0; i < 10000; ++i) {
+        const int32_t d = sample_sparse_dist(p_dist, rng_q, 0);
+        const LeviathanResult lr = leviathan_verify_step(d, p_dist, p_dist, rng_p, 0);
+        CHECK_TRUE(lr.accepted && lr.token == d, "p==q must accept 100% of drafts");
+    }
+
+    // 2. Mismatched distributions with partial overlap & disjoint tails: 200K Monte Carlo proof.
+    constexpr int kTrials = 200000;
+    int counts[32]{};
+    int acc_cnt = 0;
+    for (int i = 0; i < kTrials; ++i) {
+        const int32_t d = sample_sparse_dist(q_dist, rng_q, 0);
+        const LeviathanResult lr = leviathan_verify_step(d, q_dist, p_dist, rng_p, 0);
+        CHECK_TRUE(lr.accepted == (lr.token == d), "accepted flag must match token==draft invariant");
+        CHECK_TRUE(lr.token >= 10 && lr.token <= 17 && p_dist.prob_of(lr.token) > 0.0f,
+                   "emitted token must lie strictly in target support");
+        if (lr.accepted) ++acc_cnt;
+        ++counts[lr.token];
+    }
+    double theo_acc = 0.0;
+    for (int i = 0; i < p_dist.size; ++i) {
+        theo_acc += static_cast<double>(std::min(p_dist.probs[i], q_dist.prob_of(p_dist.ids[i])));
+        const double emp = static_cast<double>(counts[p_dist.ids[i]]) / static_cast<double>(kTrials);
+        CHECK_TRUE(std::fabs(emp - static_cast<double>(p_dist.probs[i])) < 0.004,
+                   "Leviathan marginal distribution must match target p within 0.004");
+    }
+    const double emp_acc = static_cast<double>(acc_cnt) / static_cast<double>(kTrials);
+    CHECK_TRUE(std::fabs(emp_acc - theo_acc) < 0.005,
+               "Leviathan acceptance rate must match 1 - TV(p, q)");
+
+    // 3. Point-mass q (deterministic copy-grafted token) preserves target distribution p.
+    const SparseTokenDist q_pm = SparseTokenDist::point_mass(11);
+    std::memset(counts, 0, sizeof(counts));
+    int pm_acc = 0;
+    for (int i = 0; i < 100000; ++i) {
+        const LeviathanResult lr = leviathan_verify_step(11, q_pm, p_dist, rng_p, 0);
+        CHECK_TRUE(lr.accepted == (lr.token == 11), "point-mass accepted invariant");
+        if (lr.accepted) ++pm_acc;
+        ++counts[lr.token];
+    }
+    CHECK_TRUE(std::fabs(static_cast<double>(pm_acc) / 100000.0 - static_cast<double>(p_dist.prob_of(11))) < 0.005,
+               "point-mass q accepts with exact probability p(tok)");
+    for (int i = 0; i < p_dist.size; ++i) {
+        const double emp = static_cast<double>(counts[p_dist.ids[i]]) / 100000.0;
+        CHECK_TRUE(std::fabs(emp - static_cast<double>(p_dist.probs[i])) < 0.005,
+                   "point-mass q residual preserves target distribution p");
+    }
+
+    // 4. Degenerate FP32 rounding boundary: p(7) = 1 - eps vs q(7) = 1 must never desync accepted flag.
+    SparseTokenDist p_edge = SparseTokenDist::point_mass(7);
+    p_edge.probs[0] = 0.99999994f;
+    SparseTokenDist q_edge = SparseTokenDist::point_mass(7);
+    for (int i = 0; i < 256; ++i) {
+        const LeviathanResult lr = leviathan_verify_step(7, q_edge, p_edge, rng_p, 0);
+        CHECK_TRUE(lr.accepted == (lr.token == 7), "degenerate FP32 rounding preserves accepted invariant");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -555,8 +629,9 @@ int main() {
     test_engram_hasher_and_spke_nvme();
     test_suffix_corpus_cache_and_sota_hash();
     test_wave9_radix_blocks_and_engram_sharded();
+    test_wave10_leviathan_spec_sampling();
 
     std::cout << "[PASS] test_pure_cpu_base (ABI, RuntimeConfig, BPE/UTF-8, DSML 1-byte, "
-                 "JSON Schema PDA, RadixCache, SuffixCorpusCache, RFC 9112 HTTP, Engram NVMe)\n";
+                 "JSON Schema PDA, RadixCache, SuffixCorpusCache, Leviathan SpecSampling, RFC 9112 HTTP, Engram NVMe)\n";
     return 0;
 }

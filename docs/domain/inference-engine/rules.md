@@ -11,6 +11,7 @@ applies_to:
   - engine/include/spark/json_lite.hpp
   - engine/include/spark/radix_cache.hpp
   - engine/include/spark/suffix_cache.hpp
+  - engine/include/spark/spec_sampling.hpp
   - engine/include/spark/model.hpp
   - engine/include/spark/vision.hpp
   - engine/src/config.cpp

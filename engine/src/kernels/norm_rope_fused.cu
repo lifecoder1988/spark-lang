@@ -204,6 +204,48 @@ __global__ void csa2_gpu_topk_merge_posdev_kernel(
     pdl_trigger_next();
 }
 
+__global__ void dspark_conf_scalar_f32_kernel(
+    const __nv_bfloat16* __restrict__ x_col_row,
+    const __nv_bfloat16* __restrict__ mk_e,
+    int dim,
+    int markov_rank,
+    const void* __restrict__ conf_w,
+    const uint8_t* __restrict__ conf_scale,
+    uint32_t conf_dtype,
+    DSparkStepOut* __restrict__ out_dev) {
+    __shared__ float s_sum[8];
+    float c_acc = 0.0f;
+    const int K = dim + markov_rank;
+    if (conf_w != nullptr) {
+        auto read_x = [&](int k) -> float {
+            return __bfloat162float((k < dim) ? x_col_row[k] : mk_e[k - dim]);
+        };
+        if (conf_dtype == static_cast<uint32_t>(TensorDType::FP16)) {
+            const auto* w16 = static_cast<const __half*>(conf_w);
+            for (int k = threadIdx.x; k < K; k += blockDim.x) c_acc = fmaf(read_x(k), __half2float(w16[k]), c_acc);
+        } else if (conf_dtype == static_cast<uint32_t>(TensorDType::BF16)) {
+            const auto* wb = static_cast<const __nv_bfloat16*>(conf_w);
+            for (int k = threadIdx.x; k < K; k += blockDim.x) c_acc = fmaf(read_x(k), __bfloat162float(wb[k]), c_acc);
+        } else if (conf_dtype == static_cast<uint32_t>(TensorDType::FP32)) {
+            const auto* wf = static_cast<const float*>(conf_w);
+            for (int k = threadIdx.x; k < K; k += blockDim.x) c_acc = fmaf(read_x(k), wf[k], c_acc);
+        } else if (conf_dtype == static_cast<uint32_t>(TensorDType::MXFP8_UE8M0) && conf_scale != nullptr) {
+            const auto* w8 = static_cast<const uint8_t*>(conf_w);
+            for (int k = threadIdx.x; k < K; k += blockDim.x) {
+                const float sc = detail::ue8m0_decode(conf_scale[k >> 5]);
+                __nv_fp8_e4m3 fp8_v;
+                fp8_v.__x = w8[k];
+                c_acc = fmaf(read_x(k), static_cast<float>(fp8_v) * sc, c_acc);
+            }
+        }
+    }
+    const float tot = nr_block_reduce_sum(c_acc, s_sum);
+    if (threadIdx.x == 0) {
+        out_dev->clogit = tot;
+        __threadfence_system();
+    }
+}
+
 }  // namespace
 
 void launch_rmsnorm_rope_fp8_inplace(
@@ -305,6 +347,23 @@ void launch_csa2_gpu_topk_merge_posdev(
     if (seqlen <= 0) return;
     launch_pdl(csa2_gpu_topk_merge_posdev_kernel, dim3(seqlen), dim3(256), 0, stream,
                pos_dev, out_idxs, win, sw_len, sw_topk, comp_len, comp_topk, ratio, mode);
+}
+
+void launch_dspark_conf_scalar_f32(
+    const __nv_bfloat16* x_col_row,
+    const __nv_bfloat16* mk_e,
+    int dim,
+    int markov_rank,
+    const MappedTensor* conf_proj,
+    DSparkStepOut* out_dev,
+    cudaStream_t stream) {
+    if (!out_dev || dim <= 0) return;
+    const void* cw = conf_proj ? conf_proj->data : nullptr;
+    const uint8_t* cs = (conf_proj && conf_proj->scale) ? static_cast<const uint8_t*>(conf_proj->scale) : nullptr;
+    const uint32_t cd = conf_proj ? static_cast<uint32_t>(conf_proj->dtype) : 0u;
+    dspark_conf_scalar_f32_kernel<<<1, 256, 0, stream>>>(
+        x_col_row, mk_e, dim, markov_rank, cw, cs, cd, out_dev);
+    SPARK_KERNEL_CHECK();
 }
 
 }  // namespace kernels

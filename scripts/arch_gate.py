@@ -63,7 +63,7 @@ def _mod_of(rel_or_inc: str) -> str:
         )
     ):
         return "base"
-    if any(p.endswith(k) for k in ("radix_cache.hpp", "radix_cache.cpp", "suffix_cache.hpp", "suffix_cache.cpp")):
+    if any(p.endswith(k) for k in ("radix_cache.hpp", "radix_cache.cpp", "suffix_cache.hpp", "suffix_cache.cpp", "spec_sampling.hpp")):
         return "radix_cache"
     if "/comm/" in p or p.endswith("comm.hpp") or p.endswith("comm_internal.hpp"):
         return "comm"

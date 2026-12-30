@@ -2736,6 +2736,13 @@ int test_tp3_roofline_kernels() {
                         "dspark_conf_argmax_f32 argmax mismatch on dtype case " + std::to_string(ci));
             ASSERT_TRUE(std::fabs(step_host->clogit - ref_clogit) < 1e-4f,
                         "dspark_conf_argmax_f32 clogit mismatch on dtype case " + std::to_string(ci));
+
+            std::memset(step_host, 0, sizeof(*step_host));
+            kernels::launch_dspark_conf_scalar_f32(
+                demb.as<__nv_bfloat16>(), dnoise.as<__nv_bfloat16>(), D, MR, &cps[ci], step_dev, nullptr);
+            SPARK_CUDA_CHECK(cudaDeviceSynchronize());
+            ASSERT_TRUE(std::fabs(step_host->clogit - ref_clogit) < 1e-4f,
+                        "dspark_conf_scalar_f32 clogit mismatch on dtype case " + std::to_string(ci));
         }
         cudaFreeHost(step_host);
     }

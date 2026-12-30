@@ -674,12 +674,19 @@ bool DeepSeekV41Model::generate_verify_and_commit_tree_2branch(
                 if (should_stop && should_stop()) {
                     ev.cancelled = 1;
                 } else {
+                    const bool use_lev = (ctx.draft_dists.size() == branch_a.size());
                     ev = detail::evaluate_tree_2branch(
                         branch_a, ts.hist_b,
                         [&](int row) {
-                            return sample_topk_pairs(
-                                ctx.topk_pairs.data() + static_cast<size_t>(row) * ctx.eff_gpu_topk,
-                                ctx.eff_gpu_topk, params, ctx.rng);
+                            const auto* rp = ctx.topk_pairs.data() + static_cast<size_t>(row) * ctx.eff_gpu_topk;
+                            if (use_lev && row < static_cast<int>(branch_a.size())) {
+                                const SparseTokenDist p_dist = build_sparse_dist_from_sorted_pairs(
+                                    rp, ctx.eff_gpu_topk, params.temperature, params.top_p, params.top_k);
+                                return leviathan_verify_step(
+                                    branch_a[static_cast<size_t>(row)], ctx.draft_dists[static_cast<size_t>(row)],
+                                    p_dist, ctx.rng, cfg_.eos_token_id).token;
+                            }
+                            return sample_topk_pairs(rp, ctx.eff_gpu_topk, params, ctx.rng);
                         },
                         p, len_a, static_cast<int>(ctx.output.size()), ctx.eff_max_new, cfg_.eos_token_id);
                 }

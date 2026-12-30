@@ -443,4 +443,178 @@ bool DeepSeekV41Model::run_dspark_draft_batch_dev(const std::vector<DraftSlotReq
     return true;
 }
 
+namespace {
+
+constexpr int kDSparkStochMaxK = 32;
+
+struct DraftTopKMsg {
+    kernels::TopKPair pairs[kDSparkStochMaxK];
+    float clogit;
+    float b_ms;
+    float s_ms;
+    uint32_t pad;
+    uint64_t step_seed;
+};
+
+void gather_merge_dspark_topk(Communicator& comm,
+                              const kernels::TopKPair* local_pairs,
+                              int draft_k,
+                              bool rank_active,
+                              bool has_conf,
+                              bool sync_meta,
+                              float& clogit,
+                              float& step_ms,
+                              float& dt_moe,
+                              uint64_t& step_rng,
+                              kernels::TopKPair* merged) {
+    const int ws = comm.world_size();
+    if (ws <= 1) {
+        std::memcpy(merged, local_pairs, static_cast<size_t>(draft_k) * sizeof(kernels::TopKPair));
+        return;
+    }
+    DraftTopKMsg my_msg{};
+    for (int j = 0; j < draft_k; ++j) {
+        my_msg.pairs[j] = rank_active ? local_pairs[j] : kernels::TopKPair{-INFINITY, -1};
+    }
+    my_msg.clogit = clogit;
+    my_msg.b_ms = step_ms;
+    my_msg.s_ms = dt_moe;
+    my_msg.step_seed = step_rng;
+
+    DraftTopKMsg all_stack[16];
+    std::vector<DraftTopKMsg> all_vec;
+    DraftTopKMsg* all_ptr = (ws <= 16) ? all_stack : (all_vec.resize(static_cast<size_t>(ws)), all_vec.data());
+    comm.all_gather_bytes_host(&my_msg, all_ptr, sizeof(DraftTopKMsg));
+    if (sync_meta) {
+        step_ms = all_ptr[0].b_ms;
+        dt_moe = all_ptr[0].s_ms;
+        step_rng = all_ptr[0].step_seed;
+    }
+    if (has_conf) clogit = all_ptr[0].clogit;
+
+    int cursors[16]{};
+    std::vector<int> cur_vec;
+    int* cur_ptr = (ws <= 16) ? cursors : (cur_vec.assign(static_cast<size_t>(ws), 0), cur_vec.data());
+    for (int j = 0; j < draft_k; ++j) {
+        int best_w = -1;
+        kernels::TopKPair best{-INFINITY, -1};
+        for (int w = 0; w < ws; ++w) {
+            const int c = cur_ptr[w];
+            if (c >= draft_k) continue;
+            const auto& cand = all_ptr[w].pairs[c];
+            if (cand.idx < 0) continue;
+            if (best_w < 0 || cand.val > best.val || (cand.val == best.val && cand.idx < best.idx)) {
+                best = cand;
+                best_w = w;
+            }
+        }
+        merged[j] = best;
+        if (best_w >= 0) ++cur_ptr[best_w];
+    }
+}
+
+}  // namespace
+
+// Wave 10: Temperature-matched stochastic DSpark autoregressive drafting with global Top-K (<= 32)
+// and lockstep multi-rank seed sync, emitting exact SparseTokenDist for lossless Leviathan verification.
+std::vector<int32_t> DeepSeekV41Model::dspark_sample_markov_stochastic_gpu(
+    int32_t last_tok,
+    float conf_threshold,
+    std::vector<float>* out_conf,
+    const DSparkDraftWorkspace& ws,
+    const GenerationParams& sample_params,
+    uint64_t& draft_rng,
+    std::vector<SparseTokenDist>& out_draft_dists) {
+    out_draft_dists.clear();
+    if (ws.B <= 0 || ws.local_v <= 0) return {};
+
+    const int draft_k = std::min({cfg_.vocab_size, std::max(1, sample_params.top_k), kDSparkStochMaxK});
+    const std::string last_p = "mtp." + std::to_string(cfg_.num_nextn_predict_layers - 1) + ".";
+    const auto* mk_emb = weights_->find(last_p + "markov_head.embed.weight");
+    const auto* mk_head = weights_->find(last_p + "markov_head.head.weight");
+    const auto* conf_proj = weights_->find(last_p + "confidence_head.proj.weight");
+    const int mr = cfg_.dspark_markov_rank;
+    auto* mk_e_dev = (dspark_mk_e_.bytes() >= static_cast<size_t>(std::max(1, mr)) * sizeof(__nv_bfloat16))
+                         ? dspark_mk_e_.as<__nv_bfloat16>()
+                         : scratch_.alloc<__nv_bfloat16>(std::max(1, mr));
+
+    if (topk_pairs_dev_.requested_bytes() < static_cast<size_t>(draft_k) * sizeof(kernels::TopKPair)) {
+        topk_pairs_dev_.allocate(static_cast<size_t>(draft_k) * sizeof(kernels::TopKPair));
+    }
+    const int num_chunks = (ws.local_v + 4095) / 4096;
+    kernels::TopKPair* s1_scratch = (num_chunks > 1)
+        ? scratch_.alloc<kernels::TopKPair>(static_cast<size_t>(draft_k) * static_cast<size_t>(num_chunks))
+        : nullptr;
+
+    const bool use_opt_stop = (conf_threshold < 0.0f) || RuntimeConfig::optimal_stop_fast();
+    float step_ms = 25.0f, dt_moe = 3.5f;
+    get_dspark_optimal_stop_params(step_ms, dt_moe);
+    step_ms += 8.0f;
+    float p_cum = 1.0f, exp_toks = 1.0f;
+    uint64_t step_rng = draft_rng ? draft_rng : 0xD1B54A32D192ED03ULL;
+    const bool use_repl_mk = (dspark_mk_emb_full_.bytes() >= static_cast<size_t>(cfg_.vocab_size) * std::max(1, mr) * sizeof(__nv_bfloat16));
+    const bool rank_active = (ws.local_v < cfg_.vocab_size || comm_->rank() == 0);
+
+    std::vector<int32_t> drafted;
+    int32_t prev_id = last_tok;
+    for (int i = 0; i < ws.B; ++i) {
+        float* row_local = logits_local_.as<float>() + static_cast<size_t>(i) * ws.local_v;
+        bool has_mke = false;
+        if (mk_emb && mk_head) {
+            const bool ms = !use_repl_mk && (mk_emb->shape[0] < cfg_.vocab_size);
+            const auto* mk_ptr = use_repl_mk ? dspark_mk_emb_full_.as<__nv_bfloat16>()
+                                             : static_cast<const __nv_bfloat16*>(mk_emb->data);
+            kernels::launch_parallel_embedding_scalar(
+                prev_id, mk_ptr, mk_e_dev, mr, ms ? ws.v_start : 0, ms ? ws.v_count : cfg_.vocab_size, stream_);
+            if (ms && comm_->world_size() > 1) {
+                comm_->all_reduce_sum_bf16(reinterpret_cast<uint16_t*>(mk_e_dev), mr, stream_);
+            }
+            kernels::launch_linear_f32_out(mk_e_dev, *mk_head, row_local, 1, ws.local_v, mr, true, stream_);
+            has_mke = true;
+        }
+        const bool has_conf = (conf_proj != nullptr && has_mke);
+        kernels::launch_topk_f32(row_local, topk_pairs_dev_.as<kernels::TopKPair>(),
+                                 s1_scratch, 1, ws.local_v, ws.hs, draft_k, stream_);
+        if (has_conf && (comm_->rank() == 0 || comm_->world_size() == 1)) {
+            kernels::launch_dspark_conf_scalar_f32(
+                ws.x_col + static_cast<size_t>(i) * ws.D, mk_e_dev, ws.D, mr, conf_proj, dspark_step_dev_, stream_);
+        }
+        const uint64_t target_seq = ++topk_doorbell_seq_;
+        kernels::launch_stage_and_signal_sys(
+            topk_pairs_dev_.data(), topk_doorbell_pairs_dev_, static_cast<size_t>(draft_k) * sizeof(kernels::TopKPair),
+            nullptr, nullptr, 0, topk_doorbell_seq_dev_, target_seq, stream_);
+        detail::wait_c2c_doorbell_u64(topk_doorbell_seq_host_, target_seq, stream_);
+
+        kernels::TopKPair merged[kDSparkStochMaxK];
+        float clogit = has_conf ? dspark_step_host_->clogit : 0.0f;
+        gather_merge_dspark_topk(*comm_, topk_doorbell_pairs_host_, draft_k, rank_active, has_conf,
+                                 i == 0, clogit, step_ms, dt_moe, step_rng, merged);
+
+        const SparseTokenDist q_dist = build_sparse_dist_from_sorted_pairs(
+            merged, draft_k, sample_params.temperature, sample_params.top_p, draft_k);
+        const int32_t tok = sample_sparse_dist(q_dist, step_rng, cfg_.eos_token_id);
+        const float conf_prob = has_conf ? (1.0f / (1.0f + std::exp(-clogit))) : 1.0f;
+        if (out_conf) out_conf->push_back(conf_prob);
+        if (use_opt_stop) {
+            p_cum *= conf_prob;
+            const float dt_i = dt_moe * std::max(0.50f, 1.0f - 0.12f * static_cast<float>(i));
+            if (i == 0) {
+                if (conf_prob < 0.12f) break;
+            } else if (p_cum < (dt_i * exp_toks / step_ms)) {
+                break;
+            }
+            exp_toks += p_cum;
+            step_ms += dt_i;
+        } else if (conf_prob < conf_threshold) {
+            break;
+        }
+        drafted.push_back(tok);
+        out_draft_dists.push_back(q_dist);
+        prev_id = tok;
+        if (tok == cfg_.eos_token_id) break;
+    }
+    draft_rng = step_rng;
+    return drafted;
+}
+
 }  // namespace spark

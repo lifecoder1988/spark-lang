@@ -15,6 +15,7 @@
 #include "spark/engram.hpp"
 #include "spark/memory.hpp"
 #include "spark/radix_cache.hpp"
+#include "spark/spec_sampling.hpp"
 #include "spark/spkw_format.hpp"
 #include "spark/suffix_cache.hpp"
 #include "spark/vision.hpp"
@@ -305,7 +306,10 @@ private:
                                               float conf_threshold,
                                               std::vector<float>* out_conf = nullptr,
                                               bool main_kv_already_seeded = false,
-                                              int32_t* out_step0_alt_tok = nullptr);
+                                              int32_t* out_step0_alt_tok = nullptr,
+                                              const GenerationParams* sample_params = nullptr,
+                                              uint64_t* draft_rng = nullptr,
+                                              std::vector<SparseTokenDist>* out_draft_dists = nullptr);
     bool run_dspark_draft_batch_dev(const std::vector<DraftSlotReq>& reqs,
                                     std::vector<std::vector<int32_t>>& out_drafts,
                                     std::vector<std::vector<float>>& out_confs);
@@ -438,6 +442,13 @@ private:
     std::vector<int32_t> dspark_sample_markov_gpu(int32_t last_tok, float conf_threshold,
                                                   std::vector<float>* out_conf, const DSparkDraftWorkspace& ws,
                                                   int32_t* out_step0_alt_tok = nullptr);
+    std::vector<int32_t> dspark_sample_markov_stochastic_gpu(int32_t last_tok,
+                                                             float conf_threshold,
+                                                             std::vector<float>* out_conf,
+                                                             const DSparkDraftWorkspace& ws,
+                                                             const GenerationParams& sample_params,
+                                                             uint64_t& draft_rng,
+                                                             std::vector<SparseTokenDist>& out_draft_dists);
     std::vector<int32_t> dspark_sample_markov_fallback(int32_t last_tok, float conf_threshold,
                                                        std::vector<float>* out_conf, const DSparkDraftWorkspace& ws,
                                                        int32_t* out_step0_alt_tok = nullptr);
