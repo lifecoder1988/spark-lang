@@ -292,6 +292,10 @@ add_executable(test_wave11_12_kernels tests/test_wave11_12_kernels.cu)
 target_link_libraries(test_wave11_12_kernels PRIVATE spark_kernels)
 add_test(NAME test_wave11_12_kernels COMMAND test_wave11_12_kernels)
 
+add_executable(test_wave11_12_edge_cases tests/test_wave11_12_edge_cases.cu)
+target_link_libraries(test_wave11_12_edge_cases PRIVATE spark_kernels)
+add_test(NAME test_wave11_12_edge_cases COMMAND test_wave11_12_edge_cases)
+
 add_executable(test_spkw_engram tests/test_spkw_engram.cpp)
 target_link_libraries(test_spkw_engram PRIVATE spark_storage)
 add_test(NAME test_spkw_engram COMMAND test_spkw_engram $<TARGET_FILE:spark-repack>)
@@ -299,6 +303,10 @@ add_test(NAME test_spkw_engram COMMAND test_spkw_engram $<TARGET_FILE:spark-repa
 add_executable(test_e2e_parity tests/test_e2e_parity.cpp)
 target_link_libraries(test_e2e_parity PRIVATE spark_model)
 add_test(NAME test_e2e_parity COMMAND test_e2e_parity)
+
+add_executable(test_wave11_12_e2e tests/test_wave11_12_e2e.cpp)
+target_link_libraries(test_wave11_12_e2e PRIVATE spark_model)
+add_test(NAME test_wave11_12_e2e COMMAND test_wave11_12_e2e)
 
 add_executable(test_cuda_viterbi tests/test_cuda_viterbi.cpp)
 target_link_libraries(test_cuda_viterbi PRIVATE spark_quant)

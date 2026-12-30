@@ -359,8 +359,8 @@ void DeepSeekV41Model::moe_finish_shared_and_allreduce(const __nv_bfloat16* x_no
     kernels::launch_linear(x_norm, sh_w1, g_buf, ctx.seqlen, ctx.sh_inter, cfg_.hidden_size, false, stream_);
     kernels::launch_linear(x_norm, sh_w3, u_buf, ctx.seqlen, ctx.sh_inter, cfg_.hidden_size, false, stream_);
     kernels::launch_swiglu_clamped(g_buf, u_buf, nullptr, act_buf, ctx.seqlen, ctx.sh_inter, cfg_.swiglu_limit, stream_);
-    kernels::launch_linear(act_buf, sh_w2, moe_out, ctx.seqlen, cfg_.hidden_size, ctx.sh_inter, false, stream_);
-    kernels::launch_add_f32_to_bf16(moe_out, ctx.y_acc_f32, total_elems, stream_);
+    kernels::launch_linear_f32_out(act_buf, sh_w2, ctx.y_acc_f32, ctx.seqlen, cfg_.hidden_size, ctx.sh_inter, true, stream_);
+    kernels::launch_copy_f32_to_bf16(moe_out, ctx.y_acc_f32, total_elems, stream_);
 }
 
 void DeepSeekV41Model::run_moe(int layer_id, const __nv_bfloat16* x_norm, __nv_bfloat16* moe_out,

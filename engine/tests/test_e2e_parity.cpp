@@ -1131,7 +1131,7 @@ int test_pyramid_prefill_and_post_ttft_radix_parity() {
     auto comm = std::shared_ptr<Communicator>(create_communicator(topo));
     DeepSeekV41Model model(ws, comm);
 
-    for (int plen : {63, 95, 130, 131}) {
+    for (int plen : {63, 95, 128, 131}) {
         std::vector<int32_t> prompt(plen);
         for (int i = 0; i < plen; ++i) prompt[i] = (i * 17 + plen * 5 + 3) % (c.vocab_size - 2) + 2;
 

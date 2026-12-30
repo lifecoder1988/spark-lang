@@ -85,8 +85,8 @@ void DeepSeekV41Model::launch_decode_ffn_body(int layer_id,
     kernels::launch_linear(x_norm, sh_w1, g_buf, 1, sh_inter, D, false, stream_);
     kernels::launch_linear(x_norm, sh_w3, u_buf, 1, sh_inter, D, false, stream_);
     kernels::launch_swiglu_clamped(g_buf, u_buf, nullptr, act_buf, 1, sh_inter, cfg_.swiglu_limit, stream_);
-    kernels::launch_linear(act_buf, sh_w2, moe_out, 1, D, sh_inter, false, stream_);
-    kernels::launch_add_f32_to_bf16(moe_out, y_acc_f32, static_cast<size_t>(D), stream_);
+    kernels::launch_linear_f32_out(act_buf, sh_w2, y_acc_f32, 1, D, sh_inter, true, stream_);
+    kernels::launch_copy_f32_to_bf16(moe_out, y_acc_f32, static_cast<size_t>(D), stream_);
 
     kernels::launch_hc_post(moe_out, h_next, ffn_post, ffn_comb, h_stream, 1, D, hc, stream_);
     SPARK_CUDA_CHECK(cudaMemcpyAsync(pre_mix, ffn_pre, static_cast<size_t>(hc) * sizeof(float), cudaMemcpyDeviceToDevice, stream_));

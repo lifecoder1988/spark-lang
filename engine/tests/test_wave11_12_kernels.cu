@@ -42,28 +42,6 @@ uint16_t f32_to_bf16(float f) {
     return static_cast<uint16_t>((u + 0x7fffu + lsb) >> 16);
 }
 
-uint8_t host_quant_e2m1(float v) {
-    const uint8_t sign = (v < 0.0f) ? 8u : 0u;
-    const float a = std::fabs(v);
-    uint8_t m = 0u;
-    if (a < 0.25f) m = 0u;
-    else if (a < 0.75f) m = 1u;
-    else if (a < 1.25f) m = 2u;
-    else if (a < 1.75f) m = 3u;
-    else if (a < 2.50f) m = 4u;
-    else if (a < 3.50f) m = 5u;
-    else if (a < 5.00f) m = 6u;
-    else m = 7u;
-    return static_cast<uint8_t>(sign | m);
-}
-
-uint8_t host_ue8m0_from_amax(float amax, float denom) {
-    if (amax <= 0.0f) return 0u;
-    const float ratio = amax / denom;
-    int e = static_cast<int>(std::ceil(std::log2(static_cast<double>(ratio))));
-    return static_cast<uint8_t>(std::max(0, std::min(254, e + 127)));
-}
-
 int test_wave11b_dual_quant_and_ws_k768() {
     std::mt19937 rng(1102);
     std::normal_distribution<float> nd(0.0f, 0.5f);
@@ -525,7 +503,7 @@ int test_wave12b_csa2_devlen_and_embed_dev() {
 
     // 2. launch_parallel_embedding_scalar_dev (in-shard and out-of-shard)
     {
-        const int V = 128, D = 512, v_start = 64, v_count = 64;
+        const int D = 512, v_start = 64, v_count = 64;
         std::vector<uint16_t> hw(v_count * D);
         for (auto& v : hw) v = f32_to_bf16(nd(rng));
         GpuBuffer dw(hw.size() * 2), dtok(4), do_ref(D * 2), do_dev(D * 2);
