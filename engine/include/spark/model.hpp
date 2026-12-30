@@ -272,7 +272,8 @@ private:
     void destroy_decode_graphs();
     RadixKVSnapshot capture_kv_snapshot(int prefix_len, const std::vector<uint16_t>* last_main_hidden = nullptr,
                                         bool capture_mtp_kv = false, const RadixKVSnapshot* base_snap = nullptr);
-    void restore_kv_snapshot(const RadixKVSnapshot& snap, const std::vector<int32_t>& prefix_tokens);
+    void restore_kv_snapshot(const RadixKVSnapshot& snap, const std::vector<int32_t>& prefix_tokens,
+                             const std::vector<ImageInput>* images = nullptr);
     std::vector<CompressorCheckpoint> save_compressor_checkpoints() const;
     void rollback_compressor_after_verify(const std::vector<CompressorCheckpoint>& saved,
                                           int verify_start_pos, int accepted_tokens);
@@ -411,7 +412,8 @@ private:
                                       GenerateCtx& ctx,
                                       bool& out_stop_decode_loop);
 
-    void generate_match_and_restore_radix(const std::vector<int32_t>& prompt_tokens, GenerateCtx& ctx);
+    void generate_match_and_restore_radix(const std::vector<int32_t>& prompt_tokens,
+                                          const std::vector<ImageInput>* images, GenerateCtx& ctx);
     void generate_commit_prompt_radix(const std::vector<int32_t>& prompt_tokens, GenerateCtx& ctx);
     void generate_commit_final_radix(const GenerateCtx& ctx);
     bool generate_run_prefill(const std::vector<int32_t>& prompt_tokens, const std::vector<ImageInput>* images,

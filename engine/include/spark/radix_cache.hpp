@@ -86,6 +86,32 @@ struct RadixCacheStats {
     size_t num_entries = 0;
 };
 
+struct RadixImageSpanKey {
+    int start = 0;
+    int len = 0;
+    uint64_t hash_lo = 0;
+    uint64_t hash_hi = 0;
+};
+
+// Deterministic 128-bit content hash over preprocessed image geometry, token types, and BF16 patches.
+std::pair<uint64_t, uint64_t> hash_image_payload_128(
+    int n_vit_h,
+    int n_vit_w,
+    int n_llm_h,
+    int n_llm_w,
+    const int8_t* types,
+    size_t n_types,
+    const uint16_t* patches_bf16,
+    size_t n_patches) noexcept;
+
+// Build Radix Tree lookup/insert keys by tagging each image span [start, start + len) with
+// negative (MSB=1) position-salted 31-bit hashes strictly disjoint from non-negative vocab IDs.
+std::vector<int32_t> build_multimodal_radix_keys(
+    const std::vector<int32_t>& prompt_tokens,
+    const std::vector<RadixImageSpanKey>& image_spans);
+
+bool radix_pos_splits_image(int pos, const std::vector<RadixImageSpanKey>& image_spans) noexcept;
+
 // SGLang-inspired RadixAttention Prefix KV Cache for DeepSeek-V4.1 CSA2.
 // Organizes block-aligned token sequences into a compressed radix tree with LRU
 // eviction under a strict memory budget, enabling 10-50x TTFT speedup on shared

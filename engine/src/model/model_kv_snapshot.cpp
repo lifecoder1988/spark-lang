@@ -5,6 +5,35 @@
 
 namespace spark {
 
+namespace detail {
+
+bool prepare_multimodal_radix_keys(const std::vector<int32_t>& prompt_tokens,
+                                   const std::vector<ImageInput>* images,
+                                   std::vector<int32_t>& out_radix_tokens,
+                                   std::vector<RadixImageSpanKey>& out_span_keys) {
+    out_radix_tokens.clear();
+    out_span_keys.clear();
+    if (images == nullptr || images->empty()) return true;
+    const int plen = static_cast<int>(prompt_tokens.size());
+    out_span_keys.reserve(images->size());
+    for (const auto& img : *images) {
+        const int n_tok = img.num_llm_tokens();
+        if (img.start < 0 || n_tok <= 0 || img.start > plen - n_tok) {
+            out_span_keys.clear();
+            return false;
+        }
+        auto [h_lo, h_hi] = hash_image_payload_128(
+            img.n_vit_h, img.n_vit_w, img.n_llm_h, img.n_llm_w,
+            img.types.data(), img.types.size(),
+            img.patches_bf16.data(), img.patches_bf16.size());
+        out_span_keys.push_back(RadixImageSpanKey{img.start, n_tok, h_lo, h_hi});
+    }
+    out_radix_tokens = build_multimodal_radix_keys(prompt_tokens, out_span_keys);
+    return true;
+}
+
+}  // namespace detail
+
 std::vector<DeepSeekV41Model::CompressorCheckpoint> DeepSeekV41Model::save_compressor_checkpoints() const {
     std::vector<CompressorCheckpoint> out;
     out.reserve(cfg_.kv_source_layer_ids.size());
@@ -154,9 +183,27 @@ RadixKVSnapshot DeepSeekV41Model::capture_kv_snapshot(int prefix_len,
 }
 
 void DeepSeekV41Model::restore_kv_snapshot(const RadixKVSnapshot& snap,
-                                           const std::vector<int32_t>& prefix_tokens) {
+                                           const std::vector<int32_t>& prefix_tokens,
+                                           const std::vector<ImageInput>* images) {
     token_history_.assign(prefix_tokens.begin(), prefix_tokens.begin() + snap.prefix_len);
     image_mask_history_.clear();
+    if (images != nullptr && !images->empty()) {
+        bool any_overlap = false;
+        for (const auto& img : *images) {
+            if (img.start < snap.prefix_len && img.start + img.num_llm_tokens() > 0) {
+                any_overlap = true;
+                break;
+            }
+        }
+        if (any_overlap) {
+            image_mask_history_.assign(static_cast<size_t>(snap.prefix_len), 0);
+            for (const auto& img : *images) {
+                const int s = std::max(0, img.start);
+                const int e = std::min(snap.prefix_len, img.start + img.num_llm_tokens());
+                for (int p = s; p < e; ++p) image_mask_history_[static_cast<size_t>(p)] = 1;
+            }
+        }
+    }
     active_kv_source_layer_ = snap.active_kv_source_layer;
     shared_topk_seqlen_ = 0;
     shared_topk_sw_k_ = 0;

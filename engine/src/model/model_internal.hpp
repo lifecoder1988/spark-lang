@@ -366,6 +366,11 @@ inline void project_indexer_k(const ModelConfig& cfg, const MappedTensor& idx_wk
     }
 }
 
+bool prepare_multimodal_radix_keys(const std::vector<int32_t>& prompt_tokens,
+                                   const std::vector<ImageInput>* images,
+                                   std::vector<int32_t>& out_radix_tokens,
+                                   std::vector<RadixImageSpanKey>& out_span_keys);
+
 }  // namespace detail
 
 struct DeepSeekV41Model::EngramPrefetchWorker {
@@ -471,6 +476,8 @@ struct DeepSeekV41Model::GenerateCtx {
     bool has_last_mh = false;
     int matched_len = 0;
     std::shared_ptr<const RadixKVSnapshot> matched_snap;
+    std::vector<int32_t> radix_tokens;
+    std::vector<RadixImageSpanKey> image_span_keys;
     int pending_radix_pre_len = 0;
     int pending_radix_snap_len = 0;
     int last_cap_rows = 0;
@@ -510,7 +517,7 @@ struct DeepSeekV41Model::GenerateCtx {
         use_gpu_topk = (!is_greedy && !constrained && params.top_k >= 1 && params.top_k <= kMaxGpuSampleTopK);
         eff_gpu_topk = use_gpu_topk ? std::min(cfg.vocab_size, params.top_k) : 0;
         const auto& rcfg = RuntimeConfig::global();
-        use_radix = (!has_images && lossless_moe && model_use_radix && params.enable_radix_cache && radix_cache != nullptr);
+        use_radix = (lossless_moe && model_use_radix && params.enable_radix_cache && radix_cache != nullptr);
         use_copy_drafter = (!constrained &&
                             (params.enable_copy_drafter || rcfg.copy_drafter || rcfg.suffix_decoding));
         use_tree_dspark = ((is_greedy || use_gpu_topk) && !constrained && !has_images &&

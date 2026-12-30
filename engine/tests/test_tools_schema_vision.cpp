@@ -1115,6 +1115,78 @@ int test_32layer_vision_and_http_e2e(const std::string& tok_path) {
         return 1;
     }
 
+    // Verify Multimodal Radix Prefix Cache:
+    //  1) Same image follow-up prompt hits full cached prefix (past image span) with 100% bit-exact output!
+    //  2) Different image with identical dimensions/token count NEVER falsely hits image A's post-image KV!
+    {
+        model.clear_radix_cache();
+        const int img_tid = model.config().image_token_id;
+        std::vector<int32_t> pfx = {0, 1, 2, 3};  // 4-token aligned shared pre-image prefix
+        ImageInput im_a2 = im_a;
+        ImageInput im_b2 = im_b;
+        im_a2.start = static_cast<int>(pfx.size());
+        im_b2.start = static_cast<int>(pfx.size());
+        std::vector<int32_t> turn1 = pfx;
+        turn1.insert(turn1.end(), static_cast<size_t>(im_a2.num_llm_tokens()), img_tid);
+        turn1.push_back(4);
+        turn1.push_back(5);
+        turn1.push_back(6);
+        turn1.push_back(7);
+        std::vector<ImageInput> v_a = {im_a2};
+        std::vector<ImageInput> v_b = {im_b2};
+
+        GenerationParams gp;
+        gp.max_new_tokens = 6;
+        gp.temperature = 0.0f;
+        gp.enable_radix_cache = true;
+        gp.prefix_hint_len = static_cast<int>(pfx.size());
+
+        // Turn 1 with image A: cold prefill populates system prefix + post-image + final snapshots
+        GenerationStats st1{};
+        auto out1 = model.generate(turn1, gp, &st1, nullptr, nullptr, &v_a);
+        if (st1.cached_prompt_tokens != 0 || out1.empty()) {
+            std::cerr << "FAIL: VL Radix Turn 1 unexpected cached=" << st1.cached_prompt_tokens << "\n";
+            return 1;
+        }
+
+        // Turn 2 with SAME image A + continuation tokens -> must hit post-image cache & match uncached cold run!
+        std::vector<int32_t> turn2 = turn1;
+        turn2.insert(turn2.end(), out1.begin(), out1.end());
+        turn2.push_back(8);
+        turn2.push_back(9);
+        GenerationStats st2_cached{};
+        auto out2_cached = model.generate(turn2, gp, &st2_cached, nullptr, nullptr, &v_a);
+        const int img_end = im_a2.start + im_a2.num_llm_tokens();
+        if (st2_cached.cached_prompt_tokens < img_end) {
+            std::cerr << "FAIL: VL Radix Turn 2 failed to hit past image span (cached="
+                      << st2_cached.cached_prompt_tokens << ", img_end=" << img_end << ")\n";
+            return 1;
+        }
+
+        // Turn 2b with DIFFERENT image B (identical dims/len) -> must only hit pre-image prefix, NEVER past image!
+        GenerationStats st2_b{};
+        auto out2_b = model.generate(turn2, gp, &st2_b, nullptr, nullptr, &v_b);
+        if (st2_b.cached_prompt_tokens > im_b2.start) {
+            std::cerr << "FAIL: VL Radix falsely matched image B against image A (cached="
+                      << st2_b.cached_prompt_tokens << ", img_start=" << im_b2.start << ")\n";
+            return 1;
+        }
+
+        // Compare cached Turn 2 (image A) & Turn 2b (image B) against cold uncached baselines (bit-exact!)
+        GenerationParams gp_nocache = gp;
+        gp_nocache.enable_radix_cache = false;
+        auto out2_cold_a = model.generate(turn2, gp_nocache, nullptr, nullptr, nullptr, &v_a);
+        auto out2_cold_b = model.generate(turn2, gp_nocache, nullptr, nullptr, nullptr, &v_b);
+        if (out2_cached != out2_cold_a || out2_b != out2_cold_b) {
+            std::cerr << "FAIL: VL Radix cached output diverged from cold uncached baseline\n";
+            return 1;
+        }
+        std::cout << "[PASS] test_multimodal_radix_cache_parity (same-img hit=" << st2_cached.cached_prompt_tokens
+                  << "/" << turn2.size() << ", diff-img pre-hit=" << st2_b.cached_prompt_tokens
+                  << ", bit-exact)\n";
+        model.clear_radix_cache();
+    }
+
     // Live OpenAI HTTP server E2E test for Tools, JSON Schema, and 32-layer Vision image_url!
     Tokenizer tok;
     if (!tok.load(tok_path)) {

@@ -65,10 +65,17 @@ int32_t DeepSeekV41Model::sample_topk_pairs(const kernels::TopKPair* row_pairs,
 }
 
 void DeepSeekV41Model::generate_match_and_restore_radix(const std::vector<int32_t>& prompt_tokens,
+                                                        const std::vector<ImageInput>* images,
                                                         GenerateCtx& ctx) {
+    if (ctx.use_radix && ctx.has_images) {
+        if (!detail::prepare_multimodal_radix_keys(prompt_tokens, images, ctx.radix_tokens, ctx.image_span_keys)) {
+            ctx.use_radix = false;
+        }
+    }
+    const auto& rkeys = ctx.radix_tokens.empty() ? prompt_tokens : ctx.radix_tokens;
     std::shared_ptr<const RadixKVSnapshot> matched_snap;
     if (ctx.use_radix && ctx.prompt_len > ctx.block_toks) {
-        auto [mlen, snap] = radix_cache_->match_prefix(prompt_tokens, ctx.use_spec, cfg_.sliding_window);
+        auto [mlen, snap] = radix_cache_->match_prefix(rkeys, ctx.use_spec, cfg_.sliding_window);
         if (snap != nullptr && mlen > 0) {
             ctx.matched_len = mlen;
             matched_snap = std::move(snap);
@@ -89,7 +96,7 @@ void DeepSeekV41Model::generate_match_and_restore_radix(const std::vector<int32_
     }
     if (ctx.matched_len > 0 && matched_snap) {
         ctx.matched_snap = matched_snap;
-        restore_kv_snapshot(*matched_snap, prompt_tokens);
+        restore_kv_snapshot(*matched_snap, prompt_tokens, images);
         if (ctx.use_spec && !matched_snap->has_mtp_kv) {
             for (auto& mkv : mtp_window_kv_) mkv.zero(stream_);
         }
@@ -112,7 +119,10 @@ bool DeepSeekV41Model::generate_run_prefill(const std::vector<int32_t>& prompt_t
     std::vector<int> seg_ends;
     if (ctx.use_radix && ctx.prefix_hint_len >= ctx.block_toks) {
         const int hint_end = (ctx.prefix_hint_len / ctx.block_toks) * ctx.block_toks;
-        if (hint_end > ctx.matched_len && hint_end < ctx.prompt_len) seg_ends.push_back(hint_end);
+        if (hint_end > ctx.matched_len && hint_end < ctx.prompt_len &&
+            !radix_pos_splits_image(hint_end, ctx.image_span_keys)) {
+            seg_ends.push_back(hint_end);
+        }
     }
     seg_ends.push_back(ctx.prompt_len);
 
@@ -160,8 +170,12 @@ bool DeepSeekV41Model::generate_run_prefill(const std::vector<int32_t>& prompt_t
             const int mh_base_pos = prefill_pos + (c_len - cap_rows);
             int seed_stop = ctx.prompt_len;
             if (is_last_chunk && ctx.use_radix) {
-                const int first_snap = (pre_gen_aligned > last_saved_len) ? pre_gen_aligned : 0;
-                const int second_snap = (prompt_aligned > std::max(last_saved_len, first_snap)) ? prompt_aligned : 0;
+                const int first_snap = (pre_gen_aligned > last_saved_len &&
+                                        !radix_pos_splits_image(pre_gen_aligned, ctx.image_span_keys))
+                                           ? pre_gen_aligned : 0;
+                const int second_snap = (prompt_aligned > std::max(last_saved_len, first_snap) &&
+                                         !radix_pos_splits_image(prompt_aligned, ctx.image_span_keys))
+                                            ? prompt_aligned : 0;
                 ctx.pending_radix_pre_len = first_snap;
                 ctx.pending_radix_snap_len = second_snap;
                 ctx.last_cap_rows = cap_rows;
@@ -194,7 +208,7 @@ bool DeepSeekV41Model::generate_run_prefill(const std::vector<int32_t>& prompt_t
                                                  ctx.mh_stride * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream_));
             }
             auto stored = radix_cache_->insert_prefix(
-                prompt_tokens,
+                ctx.radix_tokens.empty() ? prompt_tokens : ctx.radix_tokens,
                 capture_kv_snapshot(prefill_pos, last_mh_snap.empty() ? nullptr : &last_mh_snap,
                                     ctx.use_spec, ctx.matched_snap.get()));
             if (stored) ctx.matched_snap = std::move(stored);
@@ -241,7 +255,7 @@ void DeepSeekV41Model::generate_commit_prompt_radix(const std::vector<int32_t>& 
                                              ctx.mh_stride * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream_));
         }
         auto stored = radix_cache_->insert_prefix(
-            prompt_tokens,
+            ctx.radix_tokens.empty() ? prompt_tokens : ctx.radix_tokens,
             capture_kv_snapshot(target_len, mh_snap.empty() ? nullptr : &mh_snap,
                                 exact_mtp, ctx.matched_snap.get()));
         if (stored) ctx.matched_snap = std::move(stored);
@@ -647,10 +661,23 @@ void DeepSeekV41Model::generate_commit_final_radix(const GenerateCtx& ctx) {
         SPARK_CUDA_CHECK(cudaMemcpy(last_mh_snap.data(), last_mh_dev_.data(),
                                     ctx.mh_stride * sizeof(uint16_t), cudaMemcpyDeviceToHost));
     }
-    radix_cache_->insert_prefix(
-        token_history_,
-        capture_kv_snapshot(final_aligned, last_mh_snap.empty() ? nullptr : &last_mh_snap,
-                            save_mtp, ctx.matched_snap.get()));
+    if (ctx.radix_tokens.empty()) {
+        radix_cache_->insert_prefix(
+            token_history_,
+            capture_kv_snapshot(final_aligned, last_mh_snap.empty() ? nullptr : &last_mh_snap,
+                                save_mtp, ctx.matched_snap.get()));
+    } else {
+        std::vector<int32_t> final_keys = ctx.radix_tokens;
+        if (static_cast<int>(final_keys.size()) < final_aligned) {
+            final_keys.insert(final_keys.end(),
+                              token_history_.begin() + static_cast<ptrdiff_t>(final_keys.size()),
+                              token_history_.begin() + static_cast<ptrdiff_t>(final_aligned));
+        }
+        radix_cache_->insert_prefix(
+            final_keys,
+            capture_kv_snapshot(final_aligned, last_mh_snap.empty() ? nullptr : &last_mh_snap,
+                                save_mtp, ctx.matched_snap.get()));
+    }
 }
 
 std::vector<int32_t> DeepSeekV41Model::generate(
@@ -691,7 +718,7 @@ std::vector<int32_t> DeepSeekV41Model::generate(
     ctx.init_for_request(prompt_len, cfg_, params, constrained, lossless_moe, use_radix_cache_,
                          has_dspark_, radix_cache_.get(), images != nullptr && !images->empty());
 
-    generate_match_and_restore_radix(prompt_tokens, ctx);
+    generate_match_and_restore_radix(prompt_tokens, images, ctx);
     if (!generate_run_prefill(prompt_tokens, images, should_stop, ctx)) {
         const auto t_abort = std::chrono::steady_clock::now();
         if (stats) {

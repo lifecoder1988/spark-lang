@@ -609,6 +609,72 @@ void test_wave10_leviathan_spec_sampling() {
     }
 }
 
+void test_multimodal_radix_keys_and_isolation() {
+    const std::vector<int8_t> types = {0, 1, 1, 2, 1, 1, 2, 3};
+    std::vector<uint16_t> patches_a(64, 0x3C00u);
+    std::vector<uint16_t> patches_b = patches_a;
+    patches_b[37] ^= 0x0001u;  // 1-bit pixel delta must completely separate hashes
+
+    auto [ha_lo, ha_hi] = hash_image_payload_128(2, 2, 2, 2, types.data(), types.size(),
+                                                 patches_a.data(), patches_a.size());
+    auto [ha2_lo, ha2_hi] = hash_image_payload_128(2, 2, 2, 2, types.data(), types.size(),
+                                                   patches_a.data(), patches_a.size());
+    auto [hb_lo, hb_hi] = hash_image_payload_128(2, 2, 2, 2, types.data(), types.size(),
+                                                 patches_b.data(), patches_b.size());
+    CHECK_TRUE(ha_lo == ha2_lo && ha_hi == ha2_hi, "image payload 128-bit hash must be deterministic");
+    CHECK_TRUE(ha_lo != hb_lo || ha_hi != hb_hi, "1-bit image patch change must alter 128-bit hash");
+
+    // Prompt: [0..7] system text (8 tok) + [8..15] image span (8 tok) + [16..19] user text (4 tok)
+    std::vector<int32_t> base_toks = {10, 11, 12, 13, 14, 15, 16, 17,
+                                      99, 99, 99, 99, 99, 99, 99, 99,
+                                      20, 21, 22, 23};
+    std::vector<RadixImageSpanKey> sp_a = {{8, 8, ha_lo, ha_hi}};
+    std::vector<RadixImageSpanKey> sp_b = {{8, 8, hb_lo, hb_hi}};
+    auto keys_a = build_multimodal_radix_keys(base_toks, sp_a);
+    auto keys_b = build_multimodal_radix_keys(base_toks, sp_b);
+
+    CHECK_TRUE(keys_a.size() == base_toks.size(), "multimodal radix key length matches prompt");
+    for (int i = 0; i < 8; ++i) CHECK_TRUE(keys_a[i] == base_toks[i], "pre-image text keys preserved");
+    for (int i = 8; i < 16; ++i) {
+        CHECK_TRUE(keys_a[i] < 0 && keys_b[i] < 0, "image span keys must be negative (disjoint from vocab)");
+        CHECK_TRUE(keys_a[i] != keys_b[i], "distinct images must produce distinct radix keys");
+    }
+    for (int i = 16; i < 20; ++i) CHECK_TRUE(keys_a[i] == base_toks[i], "post-image text keys preserved");
+    CHECK_TRUE(!radix_pos_splits_image(8, sp_a) && !radix_pos_splits_image(16, sp_a), "span boundaries do not split");
+    CHECK_TRUE(radix_pos_splits_image(12, sp_a), "interior position splits image span");
+
+    // Verify RadixPrefixCache matches shared system prefix for different images, and full post-image prefix for same image.
+    RadixPrefixCache cache(4, 65536);
+    RadixKVSnapshot sys_snap;
+    sys_snap.prefix_len = 8;
+    sys_snap.layers.resize(1);
+    sys_snap.layers[0].window_kv_bytes.assign(64, 1);
+    CHECK_TRUE(cache.insert_prefix(keys_a, sys_snap) != nullptr, "insert system prefix");
+
+    RadixKVSnapshot full_a;
+    full_a.prefix_len = 20;
+    full_a.layers.resize(1);
+    full_a.layers[0].window_kv_bytes.assign(64, 2);
+    CHECK_TRUE(cache.insert_prefix(keys_a, full_a) != nullptr, "insert post-image prefix for image A");
+
+    auto next_a = keys_a;
+    next_a.push_back(30);
+    auto [ma_len, ma_snap] = cache.match_prefix(next_a);
+    CHECK_TRUE(ma_len == 20 && ma_snap != nullptr, "same image follow-up must hit full post-image prefix");
+
+    auto next_b = keys_b;
+    next_b.push_back(30);
+    auto [mb_len, mb_snap] = cache.match_prefix(next_b);
+    CHECK_TRUE(mb_len == 8 && mb_snap != nullptr,
+               "different image must NOT collide past image start, but still hit shared pre-image prefix");
+
+    auto next_text = base_toks;
+    next_text.push_back(30);
+    auto [mt_len, mt_snap] = cache.match_prefix(next_text);
+    CHECK_TRUE(mt_len == 8 && mt_snap != nullptr,
+               "raw text tokens with image_token_id must NOT match hashed multimodal entry");
+}
+
 }  // namespace
 
 int main() {
@@ -630,6 +696,7 @@ int main() {
     test_suffix_corpus_cache_and_sota_hash();
     test_wave9_radix_blocks_and_engram_sharded();
     test_wave10_leviathan_spec_sampling();
+    test_multimodal_radix_keys_and_isolation();
 
     std::cout << "[PASS] test_pure_cpu_base (ABI, RuntimeConfig, BPE/UTF-8, DSML 1-byte, "
                  "JSON Schema PDA, RadixCache, SuffixCorpusCache, Leviathan SpecSampling, RFC 9112 HTTP, Engram NVMe)\n";

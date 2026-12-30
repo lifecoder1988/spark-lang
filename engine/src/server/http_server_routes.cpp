@@ -573,12 +573,13 @@ bool OpenAIServer::build_chat_prompt_ids(int client_fd,
         int32_t img_tid = tokenizer_.token_id("<\xEF\xBD\x9C" "deepseek_image\xEF\xBD\x9C>");
         if (img_tid < 0) img_tid = model_.config().image_token_id;
         auto base_ids = tokenizer_.format_chat_ids(messages, render_opts, img_tid);
-        if (pr.images.empty() && messages.size() >= 2 &&
+        if (messages.size() >= 2 &&
             (messages[0].role == "system" || messages[0].role == "developer")) {
             int32_t user_tid = tokenizer_.token_id("<\xEF\xBD\x9C" "User\xEF\xBD\x9C>");
             if (user_tid >= 0) {
                 auto it_u = std::find(base_ids.begin(), base_ids.end(), user_tid);
-                if (it_u != base_ids.end()) {
+                if (it_u != base_ids.end() &&
+                    (pr.images.empty() || std::find(base_ids.begin(), it_u, img_tid) == it_u)) {
                     pr.params.prefix_hint_len = static_cast<int>(std::distance(base_ids.begin(), it_u));
                 }
             }
